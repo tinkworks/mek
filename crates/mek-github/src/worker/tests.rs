@@ -4014,7 +4014,13 @@ const ALL_MACHINES: &str = "await Promise.all([format(), goFormat(), goTest(), s
 /// Pull request 5 judged on `sha(9)` with `program`, on machines that pass it, and the queue's group `sha(0x30)` of it
 /// alone on main at `sha(3)`, which has the tree of the tested merge. Returns what the pull request started.
 async fn queued_app(program: &str) -> (App, Arc<Scripted>) {
-    let (app, machines) = archiving_app(program, false, |_| Some(mek_machines::job::Ending::Passed));
+    queued_app_on(program, Arc::new(MemStore::default())).await
+}
+
+/// [`queued_app`] whose runs are in `runs`.
+async fn queued_app_on(program: &str, runs: Arc<MemStore>) -> (App, Arc<Scripted>) {
+    let (mut app, machines) = archiving_app(program, false, |_| Some(mek_machines::job::Ending::Passed));
+    app.worker.runs = runs;
     app.github.file_at(&sha(3), crate::pipeline::FILE, program);
     app.github.main_line(&[sha(3), sha(0x30)]);
     app.github.lock_at(&sha(0x30), &lockfile("three"));

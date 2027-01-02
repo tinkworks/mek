@@ -356,10 +356,14 @@ are reused like any other, and its open jobs are cancelled, which is no answer: 
 pull request is opened again, or the branch is set back), they get a new round, which runs those jobs. A merge group's
 files do too. Main's own run gets none: the next push runs its jobs.
 
-What a run's machines do then: a [sweep](#the-sweep) follows at once. A machine of an earlier start it stops. A job that
-this mek started it tells to end, and the job's own end then stops the machine and pays for what it ran, as always. A job on
-a warm slot works to its end instead: the slot's volume outlives it. A checkout that was cut off is made good by the next
-job, but nobody has shown that of a toolchain's install or a build tool's own state. So does one this mek took over, whose machine may be a slot's.
+What a run's machines do then: a [sweep](#the-sweep) follows at once. A machine of an earlier start that no run took over it
+stops, on a slot too. A job that this mek started it tells to end, and the job's own end then stops the machine and pays for
+what it ran, as always; one that still waits for its start gets no machine. Three kinds work to their end instead:
+
+- A job of main's run: it may keep main's crates for later runs.
+- A job on a warm slot: the slot's volume outlives it. A checkout that was cut off is made good by the next job, but nobody
+  has shown that of a toolchain's install or a build tool's own state.
+- A job this mek took over, whose machine may be a slot's.
 
 ## The monthly limit
 
@@ -1000,7 +1004,7 @@ booking whose machine has ended by itself is closed the same way, with nothing t
 | --- | --- |
 | of a run this mek took over | the run is open in the database |
 | that another mek waits for, while two run side by side | the same: its run is open, whichever mek has it |
-| that this mek waits for | its job is on this mek's board; if its run has ended, the job is told to end ([above](#when-nobody-waits-for-a-run)) |
+| that this mek waits for | its job is on this mek's board; if its run has ended and wasn't main's, the job is told to end ([above](#when-nobody-waits-for-a-run)) |
 | booked, but on no list yet | its run is open; or it ended less than 15 minutes ago, so the start may still be on its way |
 | an idle warm slot or spare | it is stopped, and the sweep only stops what runs |
 | a slot that has gone on to another job | its label names that job: mek reads it again just before the stop, and no job of this mek can start on that machine in between (another mek's can: see the limits below) |

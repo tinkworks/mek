@@ -149,6 +149,51 @@ fn a_newer_push_stops_the_old_commits_machine() {
     });
 }
 
+/// A first try took a merge group for another pull request's, and its machine still works when a later try has judged the
+/// group: mek ends that run, stops its machine and pays for what it ran.
+#[test]
+fn a_merge_groups_run_that_mek_ends_leaves_no_machine() {
+    let w = Outside::new();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().expect("a runtime");
+    let (app, boot, spec, receiver) = runtime.block_on(async {
+        // The pull request's pass is in the store that this mek goes on with.
+        let (mut app, machines) = super::queued_app_on("await shellTest();", w.runs.clone()).await;
+        let spec = mek_core::clock::lock(&machines.specs)[0].clone();
+        let boot = *app.worker.boot.get_or_try_init(|| w.runs.boot()).await.expect("a boot");
+        let other = app.another();
+        let receiver = std::mem::replace(&mut app.receiver, other.receiver);
+        (app, boot, spec, receiver)
+    });
+    let github = app.github.clone();
+    let start = w.start();
+    w.mek(app, Arc::new(start.machines.clone()), async {
+        // The start's own takeover is over, which ends every merge group's run.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let about = mek_runs::NewRun {
+            repository: mek_runs::Repository { id: crate::fake::REPOSITORY_ID, name: crate::fake::REPOSITORY.to_owned() },
+            scope: mek_runs::Scope::Group(0),
+            files: super::commit(&sha(0x30)),
+            head: Some(super::commit(&sha(0x30))),
+            round: 1,
+        };
+        let Ok(mek_runs::Opened::New(held)) = w.runs.open(boot, &about).await else { panic!("a new run") };
+        let call = mek_runs::Call::new("shellTest", serde_json::json!([]), true, None).expect("a call");
+        let job = w.runs.call(held, &call).await.expect("the job").id.to_string();
+        let size = mek_machines::Size::PERFORMANCE_8X;
+        let _job = tokio::spawn(crate::Machines::run(&start.machines, "octo".to_owned(), None, job, size, spec));
+        let (machine, booking) = w.running(None).await;
+        w.clock.advance(Duration::from_mins(10));
+        github.trouble(crate::fake::Trouble::Status(502));
+        let body = super::group_delivery_of(&sha(0x30), &sha(3), 5);
+        let signature = Signature::parse(sign(&body).as_bytes()).expect("a signature");
+        assert_eq!(receiver.receive(&signature, Some(b"merge_group"), &body), Answer::Queued);
+        let (_, its) = w.running(Some(&machine)).await;
+        assert!(start.board.finish(&its, report(Ending::Passed)));
+        assert_eq!(w.closed(&booking).await, Some(ten_minutes()));
+        assert!(!w.provider.running().contains(&machine));
+    });
+}
+
 /// mek restarts and nothing was pushed: the resumed run takes its machine's report, and the sweep leaves it alone.
 #[test]
 fn a_resumed_run_keeps_its_machine() {

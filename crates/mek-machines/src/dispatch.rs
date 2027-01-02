@@ -481,7 +481,7 @@ impl<P: List> Dispatcher<P> {
         let job = Job { id: id.clone(), size: request.size, time_limit: limit, env, pool: request.pool };
         let (started, steps) = crate::provider::START_STEPS
             .scope(std::cell::RefCell::new(Vec::new()), async {
-                let started = self.provider.start(&job).await;
+                let started = crate::provider::UNWANTED.scope(posted.unwanted(), self.provider.start(&job)).await;
                 (started, crate::provider::START_STEPS.with(std::cell::RefCell::take))
             })
             .await;
@@ -535,7 +535,7 @@ impl<P: List> Dispatcher<P> {
         // A job whose run has ended is stopped now, not at its end, so that its machine is free for others. Not on a slot,
         // whose volume the next jobs read, nor on a machine an earlier start made, which may be one.
         let stops = attempt != Attempt::Adopted && !self.provider.keeps_volume(&machine);
-        let report = if stops { posted.wanted_report(limit).await } else { posted.report(limit).await };
+        let report = if stops { posted.wanted_report(&id, limit).await } else { posted.report(limit).await };
         let report_ms = ms(self.clock.now().saturating_duration_since(waiting));
         let settling = self.clock.now();
         let (log, dropped) = self.board.log(&id).unwrap_or_default();
@@ -603,7 +603,7 @@ fn ms(d: Duration) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use mek_core::clock::Fake;
     use mek_core::idgen::Sequence;
 
@@ -645,7 +645,7 @@ mod tests {
         }
     }
 
-    fn request(limit_secs: u64) -> Request {
+    pub(crate) fn request(limit_secs: u64) -> Request {
         let spec = Spec {
             id: String::new(),
             function: "test".to_owned(),

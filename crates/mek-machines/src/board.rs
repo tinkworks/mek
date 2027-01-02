@@ -78,13 +78,21 @@ impl Posted {
     }
 
     /// [`Posted::report`], or `None` as soon as nobody wants it ([`Board::unwant`]). A report that came counts all the same.
-    pub(crate) async fn wanted_report(self, limit: Duration) -> Option<Report> {
-        let mut unwanted = self.unwanted.clone();
+    pub(crate) async fn wanted_report(self, id: &str, limit: Duration) -> Option<Report> {
+        let mut unwanted = self.unwanted();
         tokio::select! {
             biased;
             report = self.report(limit) => report,
-            Ok(_) = unwanted.wait_for(|unwanted| *unwanted) => None,
+            Ok(_) = unwanted.wait_for(|unwanted| *unwanted) => {
+                tracing::info!(booking = id, "a job's run has ended: its machine is stopped");
+                None
+            }
         }
+    }
+
+    /// Turns true once nobody wants the job ([`Board::unwant`]).
+    pub(crate) fn unwanted(&self) -> watch::Receiver<bool> {
+        self.unwanted.clone()
     }
 
     /// The report, or `None` when `limit` passes first or the job is forgotten.
@@ -282,11 +290,11 @@ impl Board {
         lock(&self.jobs).get(id).map(|e| (e.log.clone(), e.dropped))
     }
 
-    /// Notes that nobody waits for job `id`'s answer any more: its run has ended. True the first time, and only while it has
-    /// no report.
-    pub(crate) fn unwant(&self, id: &str) -> bool {
-        let jobs = lock(&self.jobs);
-        jobs.get(id).is_some_and(|e| e.report.borrow().is_none() && !e.unwanted.send_replace(true))
+    /// Notes that nobody waits for job `id`'s answer any more: its run has ended.
+    pub(crate) fn unwant(&self, id: &str) {
+        if let Some(e) = lock(&self.jobs).get(id) {
+            e.unwanted.send_replace(true);
+        }
     }
 
     /// Forgets job `id`: its machine's later calls are refused, and a machine seated for it is no longer.

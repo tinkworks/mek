@@ -122,7 +122,11 @@ async fn states(runs: &dyn Store, jobs: Vec<String>) -> Result<BTreeMap<String, 
     }
     let found = runs.runs_of(&ids).await.map_err(|e| e.to_string())?;
     let at = |ms: i64| u64::try_from(ms).ok().map(Duration::from_millis);
-    let state = |of: mek_runs::RunOf| if of.open { RunState::Open(of.run) } else { RunState::Ended(of.ended_ms.and_then(at)) };
+    let state = |of: mek_runs::RunOf| match (of.open, of.main) {
+        (true, _) => RunState::Open(of.run),
+        (false, false) => RunState::Ended(of.ended_ms.and_then(at)),
+        (false, true) => RunState::EndedMain(of.ended_ms.and_then(at)),
+    };
     Ok(found.into_iter().map(|(id, of)| (id.to_string(), state(of))).collect())
 }
 
@@ -132,9 +136,6 @@ fn log(swept: &Swept) {
     }
     for (booking, cost) in &swept.closed {
         tracing::info!(booking, %cost, "closed the booking of a job nobody waits for");
-    }
-    for booking in &swept.unwanted {
-        tracing::info!(booking, "a job's run has ended: it is told to end");
     }
     for (what, why) in &swept.unsure {
         tracing::info!(booking = what, why, "left a machine or a booking as it is");

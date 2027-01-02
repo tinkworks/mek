@@ -714,6 +714,7 @@ impl<S: Sleeper> Worker<S> {
             for about in &left {
                 if let Opened::Mine(held) = self.runs.open(boot, about).await? {
                     self.end_left(held, why).await;
+                    self.sweeping.nobody_waits();
                 }
             }
             Ok::<_, mek_runs::Error>(())

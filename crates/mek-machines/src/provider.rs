@@ -12,6 +12,27 @@ tokio::task_local! {
     /// The provider's calls while a machine starts, each with what it was and how long it took in milliseconds: what
     /// a job's `start` time is made of. Set only around [`Provider::start`] by the dispatcher.
     pub static START_STEPS: std::cell::RefCell<Vec<(&'static str, u64)>>;
+    /// Turns true once nobody wants the job that starts. Set only around [`Provider::start`] by the dispatcher.
+    pub(crate) static UNWANTED: tokio::sync::watch::Receiver<bool>;
+}
+
+/// Refuses a start that nobody wants any more, before a call that would start a machine.
+pub(crate) fn wanted() -> Result<(), ProviderError> {
+    if UNWANTED.try_with(|unwanted| *unwanted.borrow()).unwrap_or(false) { Err(unwanted()) } else { Ok(()) }
+}
+
+/// `wait`, which starts nothing, or a refusal as soon as nobody wants the job that waits.
+pub(crate) async fn while_wanted<T>(wait: impl Future<Output = T>) -> Result<T, ProviderError> {
+    let Ok(mut told) = UNWANTED.try_with(Clone::clone) else { return Ok(wait.await) };
+    tokio::select! {
+        biased;
+        Ok(_) = told.wait_for(|unwanted| *unwanted) => Err(unwanted()),
+        waited = wait => Ok(waited),
+    }
+}
+
+fn unwanted() -> ProviderError {
+    ProviderError::Refused("the job's run has ended, so nobody waits for it".to_owned())
 }
 
 /// Notes a provider call of `ms` milliseconds as one of the start's steps, when a start is being timed.
