@@ -3281,9 +3281,7 @@ mod server {
         assert!(matches!(Reply::answered(404, String::new()), Reply::Failed(_)));
         // As `mek_server` answers where it serves nothing, such as the app's own routes without a database.
         let unrouted = r#"{"error":{"code":"not_found","message":"no route"}}"#;
-        assert!(
-            matches!(Reply::answered(404, unrouted.into()), Reply::Failed(why) if why.contains("needs a database and Cloudflare Access"))
-        );
+        assert!(matches!(Reply::answered(404, unrouted.into()), Reply::Failed(why) if why.contains("doesn't have that")));
         assert!(matches!(Reply::answered(503, String::new()), Reply::Failed(why) if why.contains("503")));
     }
 
@@ -3342,6 +3340,24 @@ mod server {
         );
     }
 
+    /// A server leaves out the routes that would have nothing to answer with: each screen names what its own need.
+    #[test]
+    fn a_screen_that_isnt_served_says_what_the_server_needs() {
+        let repo = || "octo/repo".to_owned();
+        for (page, needs) in [
+            (Page::Repositories, "doesn't answer the app. For that it needs a database and Cloudflare Access"),
+            (Page::Run { repo: repo(), run: 7 }, "needs a database and Cloudflare Access"),
+            (Page::Code { repo: repo(), at: None, view: Code::Refs }, "doesn't show code. For that it needs its own copies"),
+            (Page::Pulls { repo: repo(), closed: false }, "doesn't show pull requests. For that it needs its GitHub App"),
+            (Page::Issues { repo: repo(), closed: false }, "doesn't show issues. For that it needs its GitHub App"),
+        ] {
+            let mut rt = open_at((1440.0, 900.0), page.clone());
+            answer(&mut rt, Reply::answered(404, r#"{"error":{"code":"not_found","message":"no route"}}"#.into()));
+            let said = rt.elements().into_iter().filter_map(|e| e.text).collect::<String>();
+            assert!(said.contains(needs), "{page:?}: {said}");
+        }
+    }
+
     /// Each job's row has when it ran within the run, and the summary doesn't list the jobs again.
     #[test]
     fn a_run_shows_where_its_time_went() {
@@ -3366,11 +3382,16 @@ mod server {
             let (row, time) = (rect(&format!("job-{id}")), rect(&format!("time-{id}")));
             assert!(time[0] >= row[0] && time[0] + time[2] <= row[0] + row[2], "{id}: {time:?} in {row:?}");
         }
+        // From the start, over the second half, and at the very end, wide enough to see.
+        for (id, start, width) in [(1, 0.0, 3.0), (2, 80.0, 80.0), (3, 157.0, 3.0)] {
+            let (time, ran) = (rect(&format!("time-{id}")), rect(&format!("ran-{id}")));
+            assert!((ran[0] - time[0] - start).abs() < 0.5 && (ran[2] - width).abs() < 0.5, "{id}: {ran:?} in {time:?}");
+        }
         assert!(texts(&rt).contains("mek refused a call.") && !texts(&rt).contains("test: failed"), "{}", texts(&rt));
-        // Nothing else says that a job is advisory.
+        // As `findings` in mek-github ends a list that is too long.
         press(&mut rt, "real-refresh");
-        answer(&mut rt, detail(list("fmt (advisory)")));
-        assert!(texts(&rt).contains("fmt (advisory): passed"), "{}", texts(&rt));
+        answer(&mut rt, detail(list("fmt") + "And 12 more.\n\n"));
+        assert!(texts(&rt).contains("test: failed") && texts(&rt).contains("And 12 more."), "{}", texts(&rt));
 
         let mut phone = open_at((390.0, 844.0), Page::Run { repo: "octo/repo".into(), run: 7 });
         answer(&mut phone, detail(String::new()));

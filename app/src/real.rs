@@ -301,6 +301,31 @@ fn leave_sample() {
     }
 }
 
+/// A [`Reply::Failed`] of an address that the server doesn't serve.
+const UNSERVED: &str = "This mek server doesn't have that.";
+
+/// What a server needs that doesn't serve `page`: it leaves out the routes that would have nothing to answer with
+/// (`repository_routes` in mek-server). An older one may not have them yet, as while a new one is deployed.
+fn unserved(page: &Page) -> String {
+    let (what, needs) = match page {
+        Page::Repositories | Page::Runs { .. } | Page::Run { .. } | Page::Log { .. } => {
+            ("answer the app", "a database and Cloudflare Access")
+        }
+        Page::Code { .. } => ("show code", "its own copies of the repositories (MEK_GIT_DIR), or a newer mek"),
+        Page::Issues { .. } | Page::Issue { .. } | Page::Milestones { .. } | Page::Milestone { .. } => {
+            ("show issues", "its GitHub App and a database, or a newer mek")
+        }
+        Page::Pulls { .. }
+        | Page::Pull { .. }
+        | Page::Checks { .. }
+        | Page::Stack { .. }
+        | Page::Files { .. }
+        | Page::Diff { .. }
+        | Page::Conversation { .. } => ("show pull requests", "its GitHub App, or a newer mek"),
+    };
+    format!("This mek server doesn't {what}. For that it needs {needs}: docs/hosting.md in mek's repository says how to set it up.")
+}
+
 /// What came back for a request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reply {
@@ -339,10 +364,8 @@ impl Reply {
             return Reply::Held(None);
         }
         Reply::Failed(match said("message") {
-            // What the server says of every address that it doesn't serve: it leaves the app's own out without what they need.
-            Some("no route") => "This mek server doesn't answer the app. For that it needs a database and Cloudflare Access: \
-                                 docs/hosting.md in mek's repository says how to set them up."
-                .to_owned(),
+            // What the server says of every address that it doesn't serve ([`unserved`]).
+            Some("no route") => UNSERVED.to_owned(),
             Some(message) => format!("mek couldn't answer: {message} (status {status})."),
             None if status == 404 => "mek has nothing at this address.".to_owned(),
             None => format!("mek couldn't answer (status {status})."),
@@ -609,6 +632,7 @@ impl Real {
                 // So does one GitHub's budget has no room for.
                 Reply::Held(wait) if older => Err(Load::Failed(pulls::held(wait))),
                 Reply::Held(wait) => Err(Load::Held(wait)),
+                Reply::Failed(why) if why == UNSERVED => Err(Load::Failed(unserved(&self.page))),
                 Reply::Failed(why) => Err(Load::Failed(why)),
                 Reply::Posted { .. } => Err(Load::Failed("mek's answer couldn't be read.".to_owned())),
             };
@@ -857,17 +881,18 @@ fn when(job: &wire::Job, span: (Option<i64>, Option<i64>), now: i64) -> Option<(
 }
 
 /// [`when`] as a bar on a track.
-fn bar((start, length): (f32, f32), status: Status, p: &Pal) -> El {
+fn bar(id: i64, (start, length): (f32, f32), status: Status, p: &Pal) -> El {
     // Wide enough to see, and within the track.
     let w = (length * TIME_W).max(3.0);
     let color = if status == Status::Error { p.bad } else { p.accent.alpha(0.7) };
     row()
+        .key(format!("time-{id}"))
         .w(TIME_W)
         .h(6.0)
         .radius(3.0)
         .fill(p.ink.alpha(0.06))
         .child(el().w((start * TIME_W).min(TIME_W - w)).h(6.0))
-        .child(el().w(w).h(6.0).radius(3.0).fill(color))
+        .child(el().key(format!("ran-{id}")).w(w).h(6.0).radius(3.0).fill(color))
 }
 
 /// A row that leads to `page`: its state, a name and one line.
@@ -1016,7 +1041,7 @@ fn run_page(real: &Real, repo: &str, detail: &wire::RunDetail, p: &Pal) -> El {
         let to = Page::Log { repo: repo.to_owned(), run: run.id, job: job.id };
         let mut row = link(format!("job-{}", job.id), &job.conclusion, job.name.clone(), line, to, p);
         if timed && let Some(time) = when(job, (run.started_ms, run.ended_ms), real.now_ms) {
-            row = row.child(bar(time, status_of(&job.conclusion), p).key(format!("time-{}", job.id)));
+            row = row.child(bar(job.id, time, status_of(&job.conclusion), p));
         }
         c = c.child(row);
     }
@@ -1027,13 +1052,12 @@ fn run_page(real: &Real, repo: &str, detail: &wire::RunDetail, p: &Pal) -> El {
     c
 }
 
-/// A run's summary without the list of its jobs that ends it, which the rows above say already. Only the list says which
-/// jobs are advisory: with one of those it stays.
+/// A run's summary without the list of its jobs that ends it, which the rows above say already. One
+/// that was cut off ends with how many more there are, and stays.
 fn besides_jobs(mut said: Vec<(Kind, String)>, jobs: usize) -> Vec<(Kind, String)> {
     if jobs > 0
-        && let [.., (Kind::Heading, heading), (Kind::Code, list)] = said.as_slice()
+        && let [.., (Kind::Heading, heading), (Kind::Code, _)] = said.as_slice()
         && heading == "Jobs"
-        && !list.contains(" (advisory): ")
     {
         said.truncate(said.len() - 2);
     }
