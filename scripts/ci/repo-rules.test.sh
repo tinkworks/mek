@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# repo-rules.sh against a fake `curl`: a failed download warns and passes, a wrong SHA-256 fails,
+# repo-rules.sh against a fake `curl`: a failed download fails, a wrong SHA-256 fails,
 # the binary is downloaded once, its exit code is passed on, and the base is the commit before HEAD.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -38,8 +38,9 @@ commit first
 check() { scripts/ci/repo-rules.sh "$@" 2>&1; }
 
 touch "$tmp/offline"
-out=$(check) || fail "a failed download failed the job: $out"
-grep -q '^::warning title=repo-rules' <<<"$out" || fail "a failed download gave no warning: $out"
+if out=$(check); then fail "a failed download passed: $out"; fi
+grep -q '^::error title=repo-rules' <<<"$out" || fail "a failed download gave no error: $out"
+if grep -q '^ran ' <<<"$out"; then fail "ran without a download: $out"; fi
 rm "$tmp/offline" "$tmp/downloads"
 
 [[ "$(check)" == "ran check --base HEAD" ]] || fail "the first commit isn't compared with itself"
