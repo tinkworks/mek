@@ -39,7 +39,8 @@ impl Mirror {
 
     /// Notes a failed `read`: its caller asks the API.
     fn noted<T>(&self, read: Result<T, mek_git::Error>) -> Result<T, mek_git::Error> {
-        if read.is_err() {
+        // A listing that is too long is no failure, and the API isn't asked for it.
+        if read.as_ref().is_err_and(|error| !matches!(error, mek_git::Error::TooMany { .. })) {
             self.failed.store(true, Ordering::Relaxed);
         }
         read
