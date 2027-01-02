@@ -971,6 +971,13 @@ impl<S: Sleeper> Worker<S> {
         })
     }
 
+    /// How long run `id` took by the store's times: one that an earlier start of mek left open began then, not when this
+    /// start queued it again.
+    async fn took(&self, id: RunId) -> Option<i64> {
+        let times = self.runs.one(id).await.ok()??.times;
+        Some(times.ended_ms?.saturating_sub(times.started_ms?))
+    }
+
     /// The run of these files: this mek runs the program unless the run has ended or a later mek has it.
     /// `None` for the timing when the run had already ended and wasn't run here: then its timing was
     /// recorded when it first ended, or can't be measured. Last, why it read from GitHub's API although mek keeps
@@ -1075,17 +1082,13 @@ impl<S: Sleeper> Worker<S> {
             repository_id: subject.repository_id,
         };
         stages.planned(&*self.clock);
-        let ran = context.run(&files.source).await;
+        let ran = Box::pin(context.run(&files.source)).await;
         let fell_back = mirror::note_fallback(mirror.clone(), stages);
         stages.answered(&*self.clock);
         self.run_ended(held.run());
         let (run, mut timing) = ran?;
-        // A run that an earlier start of mek left open began when the store says, not when this start queued it again.
-        if !began_here
-            && let Ok(Some(mek_runs::Listed { times: mek_runs::Times { started_ms: Some(from), ended_ms: Some(to) }, .. })) =
-                self.runs.one(run.id).await
-        {
-            timing.run_ms = timing.run_ms.max(to.saturating_sub(from));
+        if !began_here {
+            timing.run_ms = timing.run_ms.max(self.took(run.id).await.unwrap_or(0));
         }
         Ok((run.id, Some(timing), fell_back))
     }

@@ -156,6 +156,14 @@ enum Attempt {
     Adopted,
 }
 
+/// Who began a job that mek waits for.
+#[derive(Clone, Copy)]
+enum Began {
+    Here,
+    /// An earlier start of mek, which booked it then, if that is known.
+    Earlier(Option<Duration>),
+}
+
 /// A job whose machine has started, until its booking is settled.
 struct Started {
     id: String,
@@ -167,8 +175,7 @@ struct Started {
     over: Option<Over>,
     start_ms: u64,
     start_steps: String,
-    /// For a job an earlier start of mek began: when it was booked, if that is known.
-    taken_over: Option<Option<Duration>>,
+    began: Began,
     reported: Option<oneshot::Sender<Done>>,
 }
 
@@ -426,7 +433,7 @@ impl<P: List> Dispatcher<P> {
             over: None,
             start_ms: 0,
             start_steps: String::new(),
-            taken_over: Some(booked),
+            began: Began::Earlier(booked),
             reported: request.reported,
         })
         .await
@@ -530,7 +537,7 @@ impl<P: List> Dispatcher<P> {
         let start_steps = crate::provider::steps_text(&steps);
         let (size, reported) = (request.size, request.reported);
         Ok(self
-            .finish(Started { id, machine, posted, size, limit, attempt, over, start_ms, start_steps, taken_over: None, reported })
+            .finish(Started { id, machine, posted, size, limit, attempt, over, start_ms, start_steps, began: Began::Here, reported })
             .await)
     }
 
@@ -549,18 +556,18 @@ impl<P: List> Dispatcher<P> {
     /// The job stays on the board until then: the sweep leaves its booking alone, and a job with its key doesn't take its
     /// machine for one that still works.
     async fn finish(&self, job: Started) -> Done {
-        let Started { id, machine, posted, size, limit, attempt, over, start_ms, start_steps, taken_over, reported } = job;
-        let started = taken_over.flatten().unwrap_or_else(|| self.clock.unix());
+        let Started { id, machine, posted, size, limit, attempt, over, start_ms, start_steps, began, reported } = job;
+        let started = if let Began::Earlier(Some(booked)) = began { booked } else { self.clock.unix() };
         let waiting = self.clock.now();
         // A job whose run has ended is stopped now, not at its end, so that its machine is free for others. Not on a slot,
         // whose volume the next jobs read, nor on a machine an earlier start made, which may be one.
         let stops = attempt != Attempt::Adopted && !self.provider.keeps_volume(&machine);
         let report = if stops { posted.wanted_report(&id, limit).await } else { posted.report(limit).await };
         let waited = self.clock.now().saturating_duration_since(waiting);
-        let (report_ms, taken_over) = match taken_over {
-            None => (ms(waited), None),
-            Some(Some(booked)) => (ms(self.clock.unix().saturating_sub(booked).max(waited)), Some(TakenOver::Booked)),
-            Some(None) => (ms(waited).max(report.as_ref().map_or(0, |r| r.phases.on_machine_ms())), Some(TakenOver::Unknown)),
+        let (report_ms, taken_over) = match began {
+            Began::Here => (ms(waited), None),
+            Began::Earlier(Some(booked)) => (ms(self.clock.unix().saturating_sub(booked).max(waited)), Some(TakenOver::Booked)),
+            Began::Earlier(None) => (ms(waited).max(report.as_ref().map_or(0, |r| r.phases.on_machine_ms())), Some(TakenOver::Unknown)),
         };
         let settling = self.clock.now();
         let (log, dropped) = self.board.log(&id).unwrap_or_default();
