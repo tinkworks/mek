@@ -101,12 +101,12 @@ pub struct Timing {
     /// Stopping the machine, asking what it cost and settling the booking; 0 when the answer didn't wait for it
     /// ([`Request::reported`]).
     pub settle_ms: u64,
-    /// Whether an earlier start of mek began the job, and what `report_ms` is then.
+    /// Whether an earlier attempt began the job, and what `report_ms` is then.
     pub taken_over: Option<TakenOver>,
 }
 
-/// What [`Timing::report_ms`] counts from for a job that runs over a restart of mek. Its `start_ms` is 0: how long
-/// the start took went with the mek that made it.
+/// What [`Timing::report_ms`] counts from for a job that an earlier attempt began: one of a mek that stopped since, or
+/// one of this mek whose start got no clear answer. Its `start_ms` is 0: how long the start took went with that attempt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TakenOver {
@@ -160,7 +160,7 @@ enum Attempt {
 #[derive(Clone, Copy)]
 enum Began {
     Here,
-    /// An earlier start of mek, which booked it then, if that is known.
+    /// An earlier attempt, of this mek or one before it, which booked it then, if that is known.
     Earlier(Option<Duration>),
 }
 
@@ -564,15 +564,17 @@ impl<P: List> Dispatcher<P> {
         let stops = attempt != Attempt::Adopted && !self.provider.keeps_volume(&machine);
         let report = if stops { posted.wanted_report(&id, limit).await } else { posted.report(limit).await };
         let waited = self.clock.now().saturating_duration_since(waiting);
+        // No less than the machine's own phases: this host's clock can be behind the one that booked the job.
+        let least = ms(waited).max(report.as_ref().map_or(0, |r| r.phases.on_machine_ms()));
         let (report_ms, taken_over) = match began {
             Began::Here => (ms(waited), None),
-            Began::Earlier(Some(booked)) => (ms(self.clock.unix().saturating_sub(booked).max(waited)), Some(TakenOver::Booked)),
-            Began::Earlier(None) => (ms(waited).max(report.as_ref().map_or(0, |r| r.phases.on_machine_ms())), Some(TakenOver::Unknown)),
+            Began::Earlier(Some(booked)) => (ms(self.clock.unix().saturating_sub(booked)).max(least), Some(TakenOver::Booked)),
+            Began::Earlier(None) => (least, Some(TakenOver::Unknown)),
         };
         let settling = self.clock.now();
         let (log, dropped) = self.board.log(&id).unwrap_or_default();
         // The price for the time mek saw it run, which is no less than it ran.
-        let seen = || size.cost(self.clock.unix().saturating_sub(started)).unwrap_or(Cents(u64::MAX));
+        let seen = || size.cost(self.clock.unix().saturating_sub(started).max(Duration::from_millis(report_ms))).unwrap_or(Cents(u64::MAX));
         let timing = Timing { start_ms, start_steps, report_ms, settle_ms: 0, taken_over };
         let mut done = Done { id, machine, report, log, dropped, cost: seen(), over, timing };
         let answered = done.report.is_some() && reported.is_some_and(|reported| reported.send(done.clone()).is_ok());
@@ -1128,6 +1130,31 @@ pub(crate) mod tests {
         let early = early.await.expect("told");
         assert_eq!((early.cost, early.timing.report_ms), (Cents(9), 3_600_000));
         assert_eq!(run.await.expect("joined").expect("resumed").cost, Cents(9));
+    }
+
+    /// The next mek is on another host, whose clock can be behind.
+    #[tokio::test(start_paused = true)]
+    async fn a_job_taken_over_by_a_host_whose_clock_is_behind_took_no_less_than_its_phases() {
+        let w = world(100).await;
+        let id = left_running(&w, "k").await;
+        let board = Arc::new(Board::new(b"a secret of thirty-two characters".to_vec()));
+        let behind = Arc::new(Fake::at_unix(T0 - 7_200));
+        let ids: Arc<dyn IdGen> = Arc::new(Sequence::new("job"));
+        let next = Dispatcher::new(w.provider.clone(), w.bookings.clone(), board.clone(), behind, ids, "https://mek.example");
+        let (reported, early) = oneshot::channel();
+        let run = tokio::spawn({
+            let id = id.clone();
+            async move { next.resume(id, Request { reported: Some(reported), ..request(3_600) }, false).await }
+        });
+        while !board.has(&id) {
+            tokio::task::yield_now().await;
+        }
+        let phases = Phases { fetch_ms: 600_000, run_ms: 3_000_000, ..Phases::default() };
+        assert!(board.finish(&id, Report { phases, ..passed() }));
+        let early = early.await.expect("told");
+        assert_eq!((early.timing.report_ms, early.timing.taken_over), (3_600_000, Some(TakenOver::Booked)));
+        assert_eq!(early.cost, Cents(9), "an hour's price");
+        run.await.expect("joined").expect("resumed");
     }
 
     #[tokio::test(start_paused = true)]
