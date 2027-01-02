@@ -193,7 +193,7 @@ impl Trial {
 
     async fn tried(self, counted: &Done) -> Result<Option<Compared>, String> {
         // A machine for a set that isn't there would compare nothing.
-        let manifest = self.spec.fetch.built.as_ref().and_then(|b| b.get.as_ref()).map(|get| get.manifest.clone()).unwrap_or_default();
+        let manifest = self.spec.fetch.built.as_ref().and_then(|b| b.get.as_ref()).map_or_default(|get| get.manifest.clone());
         if self.presence.text(manifest).await?.is_none() {
             return Ok(None);
         }
@@ -306,7 +306,7 @@ fn compare(counted: &Done, tried: &Done) -> Compared {
     }
     let mut figures = format!("{} tests, {} own crates", without.tests.len(), without.own.len());
     for (which, done, did) in [("without", counted, &without), ("with", tried, &with)] {
-        let phases = done.report.as_ref().map(|r| r.phases).unwrap_or_default();
+        let phases = done.report.as_ref().map_or_default(|r| r.phases);
         let _ = write!(
             figures,
             "; {which}: {} crates from elsewhere compiled, fetch {} ms (the set {} ms), command {} ms, start {} ms, {}",
@@ -355,7 +355,7 @@ mod tests {
         let set = "mek job: main's compiled dependencies are in target/: 30 MB\n";
         let with = LOG.replace("   Compiling serde v1.0.1\n", set).replace("0.004", "0.914").replace("(1/2)", "(2/2)");
         let same = compare(&done(LOG), &done(&with));
-        assert!(same.differs.is_empty(), "{same}");
+        assert_eq!(same.differs, Vec::<String>::new(), "{same}");
         assert!(same.to_string().contains("without: 1 crates") && same.to_string().contains("with: 0 crates"), "{same}");
         assert!(same.to_string().contains("30 MB"), "{same}");
         for (from, to, what) in [
@@ -379,6 +379,6 @@ mod tests {
         for other in [cut, failed, none] {
             assert_eq!(compare(&done(LOG), &other).differs.len(), 1);
         }
-        assert!(!compare(&done(""), &done("")).differs.is_empty(), "no test in either");
+        assert_ne!(compare(&done(""), &done("")).differs, Vec::<String>::new(), "no test in either");
     }
 }

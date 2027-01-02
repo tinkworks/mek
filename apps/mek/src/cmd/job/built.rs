@@ -380,13 +380,12 @@ fn pack_set(dir: &Path, mut set: Manifest, pack: &Path) -> anyhow::Result<(Manif
     }
     let of = set.of();
     let packed = std::thread::scope(|scope| {
-        let pack_one = |n: usize, paths: Vec<PathBuf>| pack_part(dir, &format!("{MADE}{n}"), &of, &paths, pack);
         let running: Vec<_> = shares
             .into_iter()
             .enumerate()
             .map(|(n, (_, paths))| {
-                let pack_one = &pack_one;
-                scope.spawn(move || pack_one(n, paths))
+                let of = &of;
+                scope.spawn(move || pack_part(dir, &format!("{MADE}{n}"), of, &paths, pack))
             })
             .collect();
         running.into_iter().map(|t| t.join().unwrap_or_else(|_| Err(anyhow::anyhow!("a part's thread died")))).collect::<Vec<_>>()

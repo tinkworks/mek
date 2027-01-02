@@ -2972,6 +2972,7 @@ async fn mek_job_refuses_a_download_that_isnt_the_pinned_file() {
         }],
         cache: None,
         remote_cache: None,
+        ..Fetch::default()
     };
     let posted = board.post(spec);
     let out = run_job(&server, &scratch, "aaaaaaa5", &posted.token.clone()).await;

@@ -1696,7 +1696,7 @@ impl Context<'_> {
         }
         let Some(bucket) = self.fetch_cache.as_deref().filter(|_| self.push) else { return false };
         let writes_built = self.writes_built(&job.function, &job.arguments);
-        if writes_built && !self.built_kept(&job.function, &job.arguments).await {
+        if writes_built && !Box::pin(self.built_kept(&job.function, &job.arguments)).await {
             return false;
         }
         if writes_built && !self.writes_crates(&job.function, &job.arguments) {

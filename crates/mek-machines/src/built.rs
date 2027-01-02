@@ -332,7 +332,7 @@ mod tests {
             &|m| m.machine.place.push('x'),
             &|m| m.machine.cpu.push('x'),
         ];
-        assert!(made().differs(&made()).is_empty());
+        assert_eq!(made().differs(&made()), Vec::<&str>::new());
         for change in change {
             let mut other = made();
             change(&mut other);
@@ -380,7 +380,7 @@ mod tests {
     }
 
     #[test]
-    fn cargo_says_which_crates_are_the_repositorys_own() {
+    fn cargo_says_which_crates_are_of_the_repository() {
         let own = |line| compiled(line).map(|c| (c.name, c.own));
         assert_eq!(own("   Compiling serde v1.0.230"), Some(("serde", false)));
         assert_eq!(own("    Checking tot-core v0.1.0 (https://github.com/o/tot?rev=1#1)"), Some(("tot-core", false)));
