@@ -34,7 +34,6 @@ use mek_machines::job::{self as machine, Handoff, Spec, Splitting};
 use mek_machines::provider::{Pool, Wait};
 use mek_runs::{Answer, Call, Ending, File as InputFile, Held, Inputs, Job, JobId, Kind, Log, Outcome, Run, Source, Store, Timing};
 use psychoscript::{Data, DurableFunction, HostError, HostValue, Limits, ProgramOptions, Runtime};
-use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -55,7 +54,7 @@ type Waiting = std::pin::Pin<Box<dyn Future<Output = (JobId, Instant, Reply, Res
 type Polling<'a> = std::pin::Pin<Box<dyn Future<Output = (JobId, Instant, Result<Answer, Error>)> + Send + 'a>>;
 
 /// The functions without a machine that wait for something else: a GitHub run, or their turn to parse.
-const SLOW: &[&str] = &["a11yLint", "actions", "nagz"];
+const SLOW: &[&str] = &["a11yLint", "actions", "nagz", "repoRules"];
 
 /// mek's version, one of a job's inputs: its tools, and the words of its answers, are fixed by it.
 const MEK_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -133,15 +132,15 @@ const MAX_MANIFESTS: usize = 300;
 /// several MiB (simee's method table is 680 KiB), and a large workspace's Rust is tens of MiB: read from the
 /// mirror, that is well under a second (#217, #218).
 pub(crate) const MAX_TEXT: usize = 8 << 20;
-const MAX_REPO_TEXT: usize = 128 << 20;
+pub(crate) const MAX_REPO_TEXT: usize = 128 << 20;
 /// The most files `repoRules()` looks at in one call when it reads them from GitHub's API, one call each.
-const MAX_REPO_FILES: usize = 5_000;
+pub(crate) const MAX_REPO_FILES: usize = 5_000;
 /// The most it looks at when it reads from mek's mirror: one `git cat-file --batch` for every read, so only
 /// the names grow with this (simee's whole tree is 15,234 entries; its rules scope about 10,000 paths).
-const MAX_MIRROR_FILES: usize = 50_000;
+pub(crate) const MAX_MIRROR_FILES: usize = 50_000;
 /// The most files one call reads from GitHub's API when the mirror can't answer: past it the call fails
 /// instead of making thousands of calls (#217).
-const MAX_API_READS: usize = 300;
+pub(crate) const MAX_API_READS: usize = 300;
 
 /// docs/design.md, "Limits". A pipeline that needs no machine has seconds of work; one that waits on a
 /// machine waits up to its limit and grace. The program's own compute stays bounded by its steps and slices.
@@ -1297,28 +1296,6 @@ pub(crate) enum RulesFile {
     Text(String),
 }
 
-/// The files an `agree` rule reads, named in the rules text. `Rules::scope` does not select them (they are
-/// read by name, whenever the check runs), so a job's inputs must name them another way: they are what the
-/// answer depends on besides the scoped files. A text this cannot read gives no inputs, and nothing is reused.
-fn agree_files(text: &str) -> Option<Vec<String>> {
-    #[derive(Deserialize)]
-    struct At {
-        file: String,
-    }
-    #[derive(Deserialize)]
-    struct Agree {
-        #[serde(default)]
-        at: Vec<At>,
-    }
-    #[derive(Deserialize)]
-    struct Rules {
-        #[serde(default)]
-        agree: Vec<Agree>,
-    }
-    let rules: Rules = toml::from_str(text).ok()?;
-    Some(rules.agree.iter().flat_map(|agree| agree.at.iter().map(|at| at.file.clone())).collect())
-}
-
 /// SHA-256 of what a machine's tools come from, as this mek was built: `ci/tools.txt` and `ci/tools.sha256` (the
 /// pinned tools), the machine image's Dockerfile, packages and default toolchains, and `mek tool`'s code. mek's
 /// version stays 0.1.0 across deploys, so it can't stand for these. Read through the links in `machine/`.
@@ -1432,7 +1409,8 @@ pub(crate) struct Context<'a> {
     /// ([`crate::group`]).
     pub(crate) proof: Option<mek_runs::RunId>,
     /// Trees already listed in this run, by commit: naming inputs and doing the job list the same tree once.
-    pub(crate) trees: Mutex<BTreeMap<String, Vec<TreeEntry>>>,
+    /// One that is longer than mek reads is kept as why.
+    pub(crate) trees: Mutex<BTreeMap<String, Result<Vec<TreeEntry>, String>>>,
     /// `repo-rules.toml` as first read in this run, so naming `repoRules` inputs and checking them read it once.
     pub(crate) rules_file: Mutex<Option<RulesFile>>,
     /// What `release()` read, so naming its inputs and deciding read it once.
@@ -2045,6 +2023,7 @@ impl Context<'_> {
         match job.function.as_str() {
             "a11yLint" => self.a11y_lint(job).await,
             "actions" => self.actions(job).await,
+            "repoRules" => self.repo_rules().await,
             _ => self.nagz(job).await,
         }
     }
@@ -2301,7 +2280,6 @@ impl Context<'_> {
                 f if SLOW.contains(&f) => self.slow(&job).await,
                 "lockRules" => self.lock_rules(&job).await,
                 "plan" => self.plan(&job).await,
-                "repoRules" => self.repo_rules().await,
                 "provenance" => self.provenance().await,
                 "release" => self.release(&job).await,
                 f if commands::is_machine(f) => match ran.machines.remove(&job.id) {
@@ -2325,6 +2303,14 @@ impl Context<'_> {
     /// Stores `job`'s answer and gives the program its value; "no answer" on a first attempt starts a second, which is to be
     /// waited for: `None`.
     async fn conclude(&self, job: &Job, answer: Result<Answer, Error>, ran: &mut Ran) -> Option<Result<Value, String>> {
+        let answer = match answer {
+            // An answer, as another attempt finds the same.
+            Err(error @ Error::TooManyFiles(_)) => {
+                let value = json!({"ok": false, "conclusion": "failure", "title": "Couldn't check: too many files"});
+                Answer::new(Outcome::Failed, value, &findings(&[("Why", &[error.to_string()])])).map_err(Error::Runs)
+            }
+            answer => answer,
+        };
         let done = match answer {
             Ok(answer) => self.store.finish(self.held, job.id, job.attempt, &answer).await.map_err(Error::Runs),
             Err(error) => Err(error),
@@ -2361,7 +2347,11 @@ impl Context<'_> {
         {
             return Ok(None);
         }
-        self.inputs(function, arguments).await
+        match self.inputs(function, arguments).await {
+            // The job says so.
+            Err(Error::TooManyFiles(_)) => Ok(None),
+            named => named,
+        }
     }
 
     /// The inputs a call's answer depends on, named before the job is made so the store can reuse an
@@ -2435,7 +2425,7 @@ impl Context<'_> {
             function if commands::is_neutral(function) => {
                 let entries = match self.tree_entries(self.merge).await {
                     Ok(entries) => entries,
-                    Err(Error::Answer { .. }) => return Ok(None),
+                    Err(Error::Answer { .. } | Error::TooManyFiles(_)) => return Ok(None),
                     Err(error) => return Err(error),
                 };
                 // A runner's `mek job` can be older than this mek, and lint the whole tree.
@@ -2520,17 +2510,12 @@ impl Context<'_> {
             }
             RulesFile::TooLarge | RulesFile::NotText => return Ok(None),
         };
-        let Ok(rules) = repo_rules::Rules::parse(&text) else { return Ok(None) };
-        let Ok(scope) = rules.scope(&[]) else { return Ok(None) };
-        let Some(agree) = agree_files(&text) else { return Ok(None) };
-        let read = |entry: &TreeEntry| entry.path == "repo-rules.toml" || scope.has(&entry.path) || agree.contains(&entry.path);
-        let listed: std::collections::HashSet<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
-        let follows =
-            entries.iter().any(|entry| entry.kind == Kind::Link && read(entry)) || agree.iter().any(|path| !listed.contains(path.as_str()));
+        let Some(read) = self.rules_read(text, &entries).await else { return Ok(None) };
         let slots: Vec<(String, Kind, String)> = entries
             .iter()
-            .filter(|entry| follows || read(entry))
-            .map(|entry| (entry.path.clone(), entry.kind, entry.sha.clone()))
+            .zip(read)
+            .filter(|(_, read)| *read)
+            .map(|(entry, _)| (entry.path.clone(), entry.kind, entry.sha.clone()))
             .collect();
         Ok(Some(digest("repoRules", arguments, &facts, &slots)))
     }
@@ -2546,21 +2531,31 @@ impl Context<'_> {
 
     /// The tree of `at`, listed once in this run.
     pub(crate) async fn tree_entries(&self, at: &Sha) -> Result<Vec<TreeEntry>, Error> {
-        if let Some(entries) = lock(&self.trees).get(at.as_str()).cloned() {
-            return Ok(entries);
+        if let Some(listed) = lock(&self.trees).get(at.as_str()).cloned() {
+            return listed.map_err(Error::TooManyFiles);
         }
-        let entries = match &self.mirror {
+        let listed = self.list_tree(at).await;
+        let kept = match &listed {
+            Ok(entries) => Ok(entries.clone()),
+            Err(Error::TooManyFiles(why)) => Err(why.clone()),
+            Err(_) => return listed,
+        };
+        lock(&self.trees).insert(at.as_str().to_owned(), kept);
+        listed
+    }
+
+    async fn list_tree(&self, at: &Sha) -> Result<Vec<TreeEntry>, Error> {
+        match &self.mirror {
             Some(mirror) => match mirror.tree(at).await {
-                Ok(entries) => entries,
+                Ok(entries) => Ok(entries),
+                Err(error @ mek_git::Error::TooMany { .. }) => Err(Error::TooManyFiles(error.to_string())),
                 Err(error) => {
                     tracing::warn!(%error, "the mirror couldn't list the tree; asking GitHub");
-                    self.github.tree_entries(at).await?
+                    self.github.tree_entries(at).await
                 }
             },
-            None => self.github.tree_entries(at).await?,
-        };
-        lock(&self.trees).insert(at.as_str().to_owned(), entries.clone());
-        Ok(entries)
+            None => self.github.tree_entries(at).await,
+        }
     }
 
     /// The changed files, listed once in this run.
@@ -2580,9 +2575,16 @@ impl Context<'_> {
 
     /// The files that differ between the target's newest commit and the merge.
     async fn compared(&self) -> Result<Vec<String>, Error> {
+        if self.mirror.is_some() {
+            // First, as `mek_git::Store::changed` asks.
+            if let Err(error @ Error::TooManyFiles(_)) = self.tree_entries(self.merge).await {
+                return Err(error);
+            }
+        }
         let changed = match &self.mirror {
             Some(mirror) => match mirror.changed(self.base, self.merge).await {
                 Ok(changed) => changed,
+                Err(error @ mek_git::Error::TooMany { .. }) => return Err(Error::TooManyFiles(error.to_string())),
                 Err(error) => {
                     tracing::warn!(%error, "the mirror couldn't list the changed files; asking GitHub");
                     self.github.changed_files(self.base, self.merge).await?
@@ -2606,7 +2608,7 @@ impl Context<'_> {
     }
 
     /// `repo-rules.toml` at the merge, read once in this run.
-    async fn rules_file(&self) -> Result<RulesFile, Error> {
+    pub(crate) async fn rules_file(&self) -> Result<RulesFile, Error> {
         if let Some(file) = lock(&self.rules_file).clone() {
             return Ok(file);
         }
@@ -2899,7 +2901,9 @@ impl Context<'_> {
         }
         let entries = match self.tree_entries(self.merge).await {
             Ok(entries) => entries,
-            Err(Error::Answer { .. } | Error::Transport { source: mek_client::Error::TooLarge(_), .. }) => return Ok(Strict::Unlisted),
+            Err(Error::Answer { .. } | Error::TooManyFiles(_) | Error::Transport { source: mek_client::Error::TooLarge(_), .. }) => {
+                return Ok(Strict::Unlisted);
+            }
             Err(error) => return Err(error),
         };
         let there: BTreeSet<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
@@ -2961,9 +2965,6 @@ impl Context<'_> {
         Answer::new(outcome, Value::Object(value), &summary).map_err(Error::Runs)
     }
 
-    /// `repo-rules.toml` at the merge, checked by repo-rules on the merge's files; the base a ratchet
-    /// compares with is the target's newest commit. No such file: nothing to check, so the job is
-    /// skipped (neutral) and the run can still be green.
     /// `actions()`: the repository's workflow, started at the merge and waited for (`crate::actions`).
     async fn actions(&self, job: &Job) -> Result<Answer, Error> {
         if let Some(workflows) = self.workflows {
@@ -3078,76 +3079,6 @@ impl Context<'_> {
             Ok(_) => unanswered("Not linted", "the mirror couldn't read every file"),
         }
     }
-
-    async fn repo_rules(&self) -> Result<Answer, Error> {
-        let failed = |title: &str, lines: &[String]| {
-            let summary = findings(&[("Why", lines)]);
-            let value = json!({"ok": false, "conclusion": "failure", "title": title});
-            Answer::new(Outcome::Failed, value, &summary).map_err(Error::Runs)
-        };
-        let text = match self.rules_file().await? {
-            RulesFile::Missing => {
-                let value = json!({"skipped": true, "conclusion": "neutral", "title": "No repo-rules.toml"});
-                return Answer::new(Outcome::Skipped, value, "There is no `repo-rules.toml`, so there are no rules to check.")
-                    .map_err(Error::Runs);
-            }
-            RulesFile::TooLarge => {
-                return failed(
-                    "Too large to check",
-                    &[format!("`repo-rules.toml` is over {} KiB, the most mek reads of it.", MAX_TEXT >> 10)],
-                );
-            }
-            RulesFile::Text(text) => text,
-            RulesFile::NotText => return failed("Not text", &["`repo-rules.toml` isn't UTF-8 text.".to_owned()]),
-        };
-        let rules = match repo_rules::Rules::parse(&text) {
-            Ok(rules) => rules,
-            Err(error) => return failed("Rules can't be parsed", &[format!("{error:#}")]),
-        };
-        let scope = match rules.scope(&[]) {
-            Ok(scope) => scope,
-            Err(error) => return failed("Rules can't be checked", &[format!("{error:#}")]),
-        };
-        let listed = self.tree_entries(self.merge).await?;
-        let paths: Vec<String> =
-            listed.iter().filter(|entry| entry.kind != Kind::Submodule && scope.has(&entry.path)).map(|entry| entry.path.clone()).collect();
-        let most = if self.mirror.is_some() { MAX_MIRROR_FILES } else { MAX_REPO_FILES };
-        if paths.len() > most {
-            if paths.len() <= MAX_MIRROR_FILES {
-                return unanswered(
-                    "Rules not checked",
-                    &format!("mek has no mirror now, and the rules look at over {most} files, more than it reads from GitHub."),
-                );
-            }
-            return failed("Too many files to check", &[format!("The rules look at over {most} files, more than mek checks.")]);
-        }
-        let checked = repo_check(self.github, self.mirror.clone(), self.base, self.merge, rules, paths, listed).await;
-        let checked = match checked {
-            Ok(checked) => checked,
-            Err(Unchecked::Unread(error)) => return unanswered("Rules not checked", &error),
-            Err(Unchecked::Refused(error)) => return failed("Rules can't be checked", &[error]),
-        };
-        let problems: Vec<String> = checked.problems.iter().map(ToString::to_string).collect();
-        let notes: Vec<String> = checked.notes.clone();
-        if problems.is_empty() {
-            // The line count of rules, for the title: `list` is every rule's id and reason.
-            let value = json!({"ok": true, "conclusion": "success", "title": "Rules hold", "notes": notes});
-            let summary = if checked.notes.is_empty() {
-                "Every rule in `repo-rules.toml` holds.".to_owned()
-            } else {
-                findings(&[("Notes", &checked.notes)])
-            };
-            Answer::new(Outcome::Passed, value, &summary).map_err(Error::Runs)
-        } else {
-            let title = format!("{} problem{}", problems.len(), if problems.len() == 1 { "" } else { "s" });
-            let mut sections: Vec<(&str, &[String])> = vec![("Problems", &problems)];
-            if !notes.is_empty() {
-                sections.push(("Notes", &notes));
-            }
-            let value = json!({"ok": false, "conclusion": "failure", "title": title, "notes": notes});
-            Answer::new(Outcome::Failed, value, &findings(&sections)).map_err(Error::Runs)
-        }
-    }
 }
 
 impl Context<'_> {
@@ -3236,248 +3167,10 @@ enum Text {
     Read(String),
 }
 
-/// Where a file that `repoRules()` asks for is.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum ReadFrom {
-    Merge,
-    /// The base a ratchet compares with.
-    Base,
-    /// The blob with this id: a symbolic link's target. Asked for by its path, GitHub answers with the file it leads to.
-    Blob,
-}
-
-/// One file `repoRules()` asked for, from the blocking checker to the async worker that fetches it.
-struct Fetch {
-    from: ReadFrom,
-    /// The file's path, or a blob's id.
-    path: String,
-    reply: std::sync::mpsc::SyncSender<Result<Option<String>, String>>,
-}
-
-/// Fetches one file for the blocking checker, once per path and commit.
-fn fetch_cached(
-    sender: &mpsc::UnboundedSender<Fetch>,
-    cache: &mut BTreeMap<(ReadFrom, String), Result<Option<String>, String>>,
-    from: ReadFrom,
-    path: &str,
-) -> Result<Option<String>, String> {
-    let key = (from, path.to_owned());
-    if !cache.contains_key(&key) {
-        let (reply, answered) = std::sync::mpsc::sync_channel(1);
-        sender.send(Fetch { from, path: path.to_owned(), reply }).map_err(|_| "mek stopped reading files".to_owned())?;
-        let fetched = answered.recv().map_err(|_| "mek stopped reading files".to_owned())?;
-        cache.insert(key.clone(), fetched);
-    }
-    cache.get(&key).cloned().unwrap_or(Ok(None))
-}
-
-/// Why repo-rules came to no answer on the rules.
-enum Unchecked {
-    /// mek couldn't read a file, or stopped: nothing is known of the code.
-    Unread(String),
-    /// The files themselves can't be checked.
-    Refused(String),
-}
-
 /// No answer: what went wrong is mek's or GitHub's, not the code's. The job gets its second attempt.
-fn unanswered(title: &str, why: &str) -> Result<Answer, Error> {
+pub(crate) fn unanswered(title: &str, why: &str) -> Result<Answer, Error> {
     let value = json!({"ok": false, "conclusion": "failure", "title": title});
     Answer::new(Outcome::NoAnswer, value, &findings(&[("Why", &[why.to_owned()])])).map_err(Error::Runs)
-}
-
-/// A tree as repo-rules takes it, and its symbolic links apart, by path with the id of the blob that holds the target.
-fn entries_and_links(listed: Vec<TreeEntry>) -> (Vec<(String, repo_rules::Entry)>, BTreeMap<String, String>) {
-    let (mut entries, mut links) = (Vec::with_capacity(listed.len()), BTreeMap::new());
-    for entry in listed {
-        match entry.kind {
-            Kind::File | Kind::Executable => entries.push((entry.path, repo_rules::Entry::File)),
-            Kind::Submodule => entries.push((entry.path, repo_rules::Entry::Submodule)),
-            Kind::Link => {
-                links.insert(entry.path, entry.sha);
-            }
-        }
-    }
-    (entries, links)
-}
-
-/// The longest target of a symbolic link that mek follows, in bytes: the longest path Linux takes.
-const MAX_TARGET: usize = 4096;
-/// The most names in one target.
-const MAX_TARGET_NAMES: usize = 64;
-/// The most symbolic links that the rules of one call may come to.
-const MAX_RULE_LINKS: usize = 10_000;
-/// Stands for a target over [`MAX_TARGET`] or [`MAX_TARGET_NAMES`]. No file has this name, so the link leads nowhere, and
-/// repo-rules shows it as the target.
-const TARGET_TOO_LONG: &str = "(a target too long to follow)";
-
-/// The tree that repo-rules follows links by. `read` gives a target by its blob's id, and is asked for each link once,
-/// when a rule comes to it.
-fn links_followed<'a>(
-    entries: Vec<(String, repo_rules::Entry)>,
-    links: &'a BTreeMap<String, String>,
-    mut read: impl FnMut(&str) -> Result<Option<String>, String> + 'a,
-) -> repo_rules::Tree<'a> {
-    let mut followed = 0usize;
-    repo_rules::Tree::new(entries).asking(move |path| {
-        // The link there, or one below: a folder that holds only links is a folder too.
-        let below = format!("{path}/");
-        let first_below = || links.range(below.clone()..).next().filter(|(link, _)| link.starts_with(&below));
-        let Some((link, id)) = links.get_key_value(path).or_else(first_below) else { return Ok(Vec::new()) };
-        followed = followed.saturating_add(1);
-        anyhow::ensure!(followed <= MAX_RULE_LINKS, "the rules come to over {MAX_RULE_LINKS} symbolic links, more than mek follows");
-        let target = read(id).map_err(anyhow::Error::msg)?.ok_or_else(|| anyhow::anyhow!("no target of the symbolic link {link}"))?;
-        let long = target.len() > MAX_TARGET || target.split('/').count() > MAX_TARGET_NAMES;
-        let target = if long { TARGET_TOO_LONG.to_owned() } else { target };
-        Ok(vec![(link.clone(), repo_rules::Entry::Symlink(target))])
-    })
-}
-
-/// Runs repo-rules' check on a blocking thread, whose synchronous reads this worker — async, holding
-/// GitHub's token — answers one by one over a channel, with the sizes bounded. The thread is one
-/// `spawn_blocking`, so the check itself needs no thread of its own per file and no runtime is nested
-/// inside another; pre-reading was the other way, but the crate's `agree` rules name their files in
-/// fields it doesn't expose, so only the channel learns every path it asks for.
-/// It follows symbolic links as the command line does, by `listed`, the merge's tree; a link's target is read only when
-/// a rule comes to the link.
-async fn repo_check(
-    github: &InstallationApi<'_>,
-    mirror: Option<crate::mirrored::Mirror>,
-    base: &Sha,
-    merge: &Sha,
-    rules: repo_rules::Rules,
-    paths: Vec<String>,
-    listed: Vec<TreeEntry>,
-) -> Result<repo_rules::Checked, Unchecked> {
-    let (sender, mut asked) = mpsc::unbounded_channel();
-    let base_rev = base.as_str().to_owned();
-    let merge_rev = merge.as_str().to_owned();
-    let handle = tokio::task::spawn_blocking(move || -> anyhow::Result<repo_rules::Checked> {
-        let read_sender = sender.clone();
-        let mut read_cache = BTreeMap::new();
-        let mirrored = Mirrored { mirror, total: std::cell::Cell::new(0) };
-        let mut read = |path: &str| -> anyhow::Result<String> {
-            let found = match mirrored.read(&merge_rev, path) {
-                Some(found) => found,
-                None => fetch_cached(&read_sender, &mut read_cache, ReadFrom::Merge, path),
-            };
-            match found {
-                Ok(Some(text)) => Ok(text),
-                Ok(None) => Err(anyhow::anyhow!("no {path}")),
-                Err(error) => Err(anyhow::anyhow!(error)),
-            }
-        };
-        let mut base_cache = BTreeMap::new();
-        let mut at_base = |path: &str| -> anyhow::Result<Option<String>> {
-            match mirrored.read(&base_rev, path) {
-                Some(found) => found,
-                None => fetch_cached(&sender, &mut base_cache, ReadFrom::Base, path),
-            }
-            .map_err(anyhow::Error::msg)
-        };
-        let base = repo_rules::Base { rev: &base_rev, read: &mut at_base };
-        let (entries, links) = entries_and_links(listed);
-        let mut link_cache = BTreeMap::new();
-        let tree = links_followed(entries, &links, |id| match mirrored.target(id) {
-            Some(found) => found,
-            None => fetch_cached(&sender, &mut link_cache, ReadFrom::Blob, id),
-        });
-        // As the command line: a link to a folder is no file, and no `files` pattern reads it.
-        let (mut files, mut notes) = (Vec::with_capacity(paths.len()), Vec::new());
-        for path in paths {
-            if links.contains_key(&path) && matches!(tree.resolve(&path)?, repo_rules::Found::Dir(_)) {
-                notes.push(format!("{path} is a symlink to a folder, so no `files` pattern reads it"));
-            } else {
-                files.push(path);
-            }
-        }
-        let mut checked = rules.check(&[], &files, &tree, &mut read, Some(base))?;
-        checked.notes.splice(0..0, notes);
-        Ok(checked)
-    });
-    let mut total = 0usize;
-    let mut calls = 0usize;
-    let mut unread = None;
-    while let Some(fetch) = asked.recv().await {
-        calls = calls.saturating_add(1);
-        if calls > MAX_API_READS {
-            let why = format!(
-                "mek's mirror couldn't answer, and reading over {MAX_API_READS} files from GitHub's API one call each is more than mek does for one check"
-            );
-            unread.get_or_insert_with(|| why.clone());
-            let _ = fetch.reply.send(Err(why));
-            continue;
-        }
-        let what = "reading a file for repo-rules";
-        let file = match fetch.from {
-            ReadFrom::Merge => github.file(what, merge, &fetch.path, MAX_TEXT).await,
-            ReadFrom::Base => github.file(what, base, &fetch.path, MAX_TEXT).await,
-            ReadFrom::Blob => github.blob(what, &fetch.path, MAX_TARGET).await,
-        };
-        let result = match file {
-            Ok(File::Bytes(bytes)) => {
-                total = total.saturating_add(bytes.len());
-                if total > MAX_REPO_TEXT {
-                    Err(format!("mek read over {} MiB of files for this call, the most it checks", MAX_REPO_TEXT >> 20))
-                } else {
-                    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
-                }
-            }
-            Ok(File::Missing) => Ok(None),
-            Ok(File::TooLarge) if fetch.from == ReadFrom::Blob => Ok(Some(TARGET_TOO_LONG.to_owned())),
-            Ok(File::TooLarge) => Err(format!("`{}` is over {} KiB, the most mek reads of it.", fetch.path, MAX_TEXT >> 10)),
-            Err(error) => Err(unread.get_or_insert_with(|| error.to_string()).clone()),
-        };
-        let _ = fetch.reply.send(result);
-    }
-    // First: the checker takes a file it couldn't get for a rule that is broken.
-    if let Some(why) = unread {
-        return Err(Unchecked::Unread(why));
-    }
-    match handle.await {
-        Ok(Ok(checked)) => Ok(checked),
-        Ok(Err(error)) => Err(Unchecked::Refused(format!("{error:#}"))),
-        Err(_) => Err(Unchecked::Unread("mek's checker stopped".to_owned())),
-    }
-}
-
-/// `repoRules()`' reads from the mirror, on the checker's own thread, within the same limits as the API's.
-struct Mirrored {
-    mirror: Option<crate::mirrored::Mirror>,
-    total: std::cell::Cell<usize>,
-}
-
-impl Mirrored {
-    /// The file at `path` in `rev`; `None` when there is no mirror or it failed, for the caller to ask GitHub.
-    fn read(&self, rev: &str, path: &str) -> Option<Result<Option<String>, String>> {
-        self.text(path, self.mirror.as_ref()?.read(rev, path, MAX_TEXT))
-    }
-
-    /// The target of the symbolic link whose blob has this id, as [`Mirrored::read`].
-    fn target(&self, id: &str) -> Option<Result<Option<String>, String>> {
-        match self.mirror.as_ref()?.blobs(&[id], MAX_TARGET).map(|blobs| blobs.into_iter().next()) {
-            Ok(Some(mek_git::Blob::TooLarge(_))) => Some(Ok(Some(TARGET_TOO_LONG.to_owned()))),
-            blob => self.text(id, blob.map(|blob| blob.unwrap_or(mek_git::Blob::Missing))),
-        }
-    }
-
-    fn text(&self, path: &str, read: Result<mek_git::Blob, mek_git::Error>) -> Option<Result<Option<String>, String>> {
-        match read {
-            Ok(mek_git::Blob::Missing) => Some(Ok(None)),
-            Ok(mek_git::Blob::TooLarge(_)) => Some(Err(format!("`{path}` is over {} KiB, the most mek reads of it.", MAX_TEXT >> 10))),
-            Ok(mek_git::Blob::Bytes(bytes)) => {
-                let total = self.total.get().saturating_add(bytes.len());
-                self.total.set(total);
-                if total > MAX_REPO_TEXT {
-                    return Some(Err(format!("mek read over {} MiB of files for this call, the most it checks", MAX_REPO_TEXT >> 20)));
-                }
-                Some(Ok(Some(String::from_utf8_lossy(&bytes).into_owned())))
-            }
-            Err(error) => {
-                tracing::warn!(%error, "the mirror couldn't read a file for repo-rules; asking GitHub");
-                None
-            }
-        }
-    }
 }
 
 /// What [`VERDICT`] says: why the run isn't green, then each job. The program's error and the refusals quote the
@@ -3526,78 +3219,6 @@ fn pool_for(repository: &str, function: &str, arguments: &Value) -> Option<Pool>
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Every link leads to `loops`, whose target is `target`: what each of `links` links says, how many targets were
-    /// read, and the most names that the tree got in one.
-    fn many_to_one(links: usize, target: &str) -> (Vec<Result<repo_rules::Found, String>>, usize, usize) {
-        let mut listed: BTreeMap<String, String> = (0..links).map(|n| (format!("l{n}"), "to".to_owned())).collect();
-        listed.insert("loops".to_owned(), "long".to_owned());
-        let (reads, names) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
-        let tree = links_followed(Vec::new(), &listed, |id| {
-            reads.update(|n: usize| n.saturating_add(1));
-            Ok(Some(if id == "to" { "loops".to_owned() } else { target.to_owned() }))
-        });
-        let found = (0..links).map(|n| tree.resolve(&format!("l{n}")).map_err(|e| e.to_string())).collect();
-        if let Ok(repo_rules::Found::Loop(shown)) = tree.resolve("loops") {
-            names.set(shown.split('/').count());
-        }
-        (found, reads.get(), names.get())
-    }
-
-    #[test]
-    fn a_links_target_has_a_longest_length_and_a_most_names() {
-        let loops = |names: usize| format!("loops{}", "/x".repeat(names - 1));
-        let (found, _, names) = many_to_one(1, &loops(MAX_TARGET_NAMES));
-        assert!(matches!(&found[0], Ok(repo_rules::Found::Loop(_))), "{found:?}");
-        assert_eq!(names, MAX_TARGET_NAMES);
-        for long in [loops(MAX_TARGET_NAMES + 1), loops(1 << 20), "y".repeat(MAX_TARGET + 1)] {
-            let (found, _, names) = many_to_one(1, &long);
-            let says = format!("loops -> {TARGET_TOO_LONG}");
-            assert_eq!((&found[0], names), (&Ok(repo_rules::Found::Missing(Some(says))), 0));
-        }
-    }
-
-    /// From the mirror, a target over the limit isn't read whole. A target is a blob like a file's, so files stand for links.
-    #[test]
-    fn a_target_from_the_mirror_has_the_same_longest_length() {
-        let scratch = mek_testkit::Scratch::new("link-target");
-        let source = scratch.join("remote");
-        std::fs::create_dir(&source).expect("dir");
-        let git = |args: &[&str]| {
-            #[expect(clippy::disallowed_methods, reason = "a real repository for the mirror to fetch")]
-            let mut command = std::process::Command::new("git");
-            command.arg("-C").arg(&source).args(["-c", "user.name=t", "-c", "user.email=t@example.com"]).args(args);
-            let output = command.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").output().expect("git");
-            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-            String::from_utf8_lossy(&output.stdout).trim().to_owned()
-        };
-        git(&["init", "--quiet", "--initial-branch=main"]);
-        let (most, over) = ("y".repeat(MAX_TARGET), "y".repeat(MAX_TARGET + 1));
-        std::fs::write(source.join("most"), &most).expect("write");
-        std::fs::write(source.join("over"), over).expect("write");
-        git(&["add", "."]);
-        git(&["commit", "--quiet", "-m", "two targets"]);
-        let store = mek_git::Store::new(scratch.join("mirror"));
-        let name = mek_git::Name::parse(crate::fake::REPOSITORY).expect("a name");
-        store.fetch(&mek_core::clock::System, &name, source.to_str().expect("UTF-8"), None).expect("mirror");
-        let mirror = Some(crate::mirrored::Mirror::new(Arc::new(store), name));
-        let mirrored = Mirrored { mirror, total: std::cell::Cell::new(0) };
-        assert_eq!(mirrored.target(&git(&["rev-parse", "HEAD:most"])), Some(Ok(Some(most))));
-        assert_eq!(mirrored.target(&git(&["rev-parse", "HEAD:over"])), Some(Ok(Some(TARGET_TOO_LONG.to_owned()))));
-    }
-
-    /// Each link is read once, and no more links than the limit.
-    #[test]
-    fn a_link_is_read_once_and_no_more_links_than_the_limit() {
-        let target = format!("loops{}", "/x".repeat(MAX_TARGET_NAMES - 1));
-        let (found, reads, names) = many_to_one(200, &target);
-        assert!(found.iter().all(|found| matches!(found, Ok(repo_rules::Found::Loop(_)))), "{found:?}");
-        assert_eq!((reads, names), (201, MAX_TARGET_NAMES));
-
-        let (found, reads, _) = many_to_one(MAX_RULE_LINKS + 50, "gone");
-        assert_eq!(reads, MAX_RULE_LINKS);
-        assert!(found.last().is_some_and(|found| found.as_ref().is_err_and(|why| why.contains("symbolic links"))), "{:?}", found.last());
-    }
 
     /// An earlier `nagz()` answer is reused only for the same nagz, options, files, links and submodules, files in
     /// `target/` among them; a file it never reads isn't.
