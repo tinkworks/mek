@@ -2859,6 +2859,8 @@ async fn a_run_reads_its_files_from_the_mirror() {
     std::fs::write(source.join("Cargo.lock"), lockfile("three")).expect("write");
     std::fs::create_dir_all(source.join("src")).expect("dir");
     std::fs::write(source.join("src/lib.rs"), "fn a() {}\n").expect("write");
+    std::fs::write(source.join("linked.txt"), "forbidden_call\n").expect("write");
+    std::os::unix::fs::symlink("../linked.txt", source.join("src/link.rs")).expect("link");
     git(&["add", "."]);
     git(&["commit", "--quiet", "-m", "base"]);
     let base = git(&["rev-parse", "HEAD"]);
@@ -2883,6 +2885,7 @@ async fn a_run_reads_its_files_from_the_mirror() {
     assert_eq!(app.named(), ["mek / repoRules failure", "mek / lockRules success", "mek failure"], "{:?}", app.github.reads());
     let found = app.started("mek / repoRules").2;
     assert!(found.contains("src/methods.rs") && !found.contains("KiB"), "the long file was read and judged: {found}");
+    assert!(found.contains("src/link.rs"), "a link is judged by the file it leads to: {found}");
     let reads = app.github.reads();
     let from_api: Vec<&String> =
         reads.iter().filter(|read| read.contains(merge.as_str()) && !read.starts_with(crate::pipeline::FILE)).collect();
@@ -3722,6 +3725,65 @@ async fn repo_rules_hold_for_this_repository() {
     app.work().await;
     assert_eq!(app.started("mek / repoRules").1, "success", "{}", app.started("mek / repoRules").2);
     assert_eq!(app.named().last().map(String::as_str), Some("mek success"), "{:?}", app.named());
+}
+
+/// A new repo-rules may judge the same files differently, so the inputs name the one the workspace locks.
+#[test]
+fn the_repo_rules_inputs_name_the_crate_the_workspace_locks() {
+    let locked = format!("name = \"repo-rules\"\nversion = \"{}\"\n", crate::pipeline::REPO_RULES);
+    assert!(include_str!("../../workspace-Cargo.lock").contains(&locked), "{locked}");
+}
+
+/// repo-rules follows symbolic links by what the tree says: a link to a file is judged by the file it leads to, one
+/// to a folder is no file, and one that leads nowhere can't be checked.
+#[tokio::test]
+async fn repo_rules_follow_symbolic_links() {
+    let rules = "[[forbid]]\nid = \"calls\"\nwhy = \"no\"\nfiles = [\"src/**\"]\npattern = 'forbidden_call'\n";
+    for (target, text, conclusion, says) in [
+        ("../other/code.txt", "fine\n", "success", "src/folder is a symlink to a folder"),
+        ("../other/code.txt", "forbidden_call\n", "failure", "src/a.rs"),
+        ("../gone", "fine\n", "failure", "leads nowhere"),
+    ] {
+        let app = pipeline_app("await repoRules();", &lockfile("three"));
+        app.github.file_at(&sha(9), "repo-rules.toml", rules);
+        app.github.file_at(&sha(9), "other/code.txt", text);
+        app.github.link_at(&sha(9), "src/a.rs", target);
+        app.github.link_at(&sha(9), "src/folder", "../other");
+        app.deliver("opened");
+        app.work().await;
+        let (_, ended, summary) = app.started("mek / repoRules");
+        assert_eq!(ended, conclusion, "{target}: {summary}");
+        assert!(summary.contains(says), "{target}: {summary}");
+    }
+}
+
+/// The file a link in the rules' scope leads to is an input, also outside the scope.
+#[tokio::test]
+async fn reporules_runs_again_when_the_file_behind_a_link_changed() {
+    let rules = "[[forbid]]\nid = \"calls\"\nwhy = \"no\"\nfiles = [\"src/**\"]\npattern = 'forbidden_call'\n";
+    let store: Arc<dyn Store> = Arc::new(MemStore::default());
+    let mut app = pipeline_app("await repoRules();", &lockfile("three"));
+    app.worker = app.worker.with_runs(store);
+    for (at, text) in [(&sha(9), "fine\n"), (&sha(10), "fine\n"), (&sha(12), "forbidden_call\n")] {
+        app.github.file_at(at, crate::pipeline::FILE, "await repoRules();");
+        app.github.lock_at(at, &lockfile("three"));
+        app.github.file_at(at, "repo-rules.toml", rules);
+        app.github.file_at(at, "other/code.txt", text);
+        app.github.link_at(at, "src/a.rs", "../other/code.txt");
+    }
+    app.deliver("opened");
+    app.work().await;
+    let first = jobs_of(&app, 5, &sha(9), &sha(2)).await;
+    let first = job_of(&first, "repoRules").id;
+    for (head, merge, conclusion, from) in [(4, 10, "success", Some(first)), (6, 12, "failure", None)] {
+        app.github.pull(5, &sha(head), &sha(3), &sha(1));
+        app.github.merge(5, &sha(merge));
+        app.deliver("synchronize");
+        app.work().await;
+        assert_eq!(app.started("mek / repoRules").1, conclusion, "{:?}", app.named());
+        let jobs = jobs_of(&app, 5, &sha(merge), &sha(head)).await;
+        assert_eq!(job_of(&jobs, "repoRules").answer_from, from);
+    }
 }
 
 #[tokio::test]

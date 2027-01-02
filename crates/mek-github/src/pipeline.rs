@@ -60,6 +60,10 @@ const SLOW: &[&str] = &["a11yLint", "actions", "nagz"];
 /// mek's version, one of a job's inputs: its tools, and the words of its answers, are fixed by it.
 const MEK_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// The repo-rules that `repoRules()` links, one of its inputs: another one may judge the same files differently, and
+/// mek's own version is the same across deploys.
+pub(crate) const REPO_RULES: &str = "0.5.3";
+
 /// The one-unit that `plan({ reach: true })` answers with, one of that job's inputs: the version the workspace pins
 /// (`Cargo.lock` has it; a test compares them).
 const ONE_UNIT: &str = "one-unit 0.3.7";
@@ -2445,13 +2449,18 @@ impl Context<'_> {
 
     /// `repoRules` inputs: `repo-rules.toml`'s blob at the merge, every file in the rules' scope at the
     /// merge by path, kind and blob id, and the files an `agree` rule reads by name (its scope does not
-    /// select them, but the check reads them). The base commit is a fact, because a ratchet compares with
-    /// it: its id fixes everything read there. No rules file: its absence is the fact, and the job is
+    /// select them, but the check reads them). Where a symbolic link is among them, or an `agree` file is at no
+    /// path of the tree (it may be below a linked folder), every entry is an input: the check follows links, to
+    /// files outside the scope too. Plus who judges, [`REPO_RULES`]. The base commit is a fact, because a ratchet
+    /// compares with it: its id fixes everything read there. No rules file: its absence is the fact, and the job is
     /// skipped — a skipped answer is not passed, so the store reuses nothing from it.
     async fn repo_inputs(&self, arguments: &Value) -> Result<Option<Inputs>, Error> {
         let entries = self.tree_entries(self.merge).await?;
-        let mut facts: Vec<(String, String)> =
-            vec![("mek".to_owned(), MEK_VERSION.to_owned()), ("base".to_owned(), self.base.as_str().to_owned())];
+        let mut facts: Vec<(String, String)> = vec![
+            ("mek".to_owned(), MEK_VERSION.to_owned()),
+            ("repo-rules".to_owned(), REPO_RULES.to_owned()),
+            ("base".to_owned(), self.base.as_str().to_owned()),
+        ];
         let text = match self.rules_file().await? {
             RulesFile::Text(text) => text,
             RulesFile::Missing => {
@@ -2463,12 +2472,15 @@ impl Context<'_> {
         let Ok(rules) = repo_rules::Rules::parse(&text) else { return Ok(None) };
         let Ok(scope) = rules.scope(&[]) else { return Ok(None) };
         let Some(agree) = agree_files(&text) else { return Ok(None) };
-        let mut slots: Vec<(String, Kind, String)> = Vec::new();
-        for entry in &entries {
-            if entry.path == "repo-rules.toml" || scope.has(&entry.path) || agree.contains(&entry.path) {
-                slots.push((entry.path.clone(), entry.kind, entry.sha.clone()));
-            }
-        }
+        let read = |entry: &TreeEntry| entry.path == "repo-rules.toml" || scope.has(&entry.path) || agree.contains(&entry.path);
+        let listed: std::collections::HashSet<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
+        let follows =
+            entries.iter().any(|entry| entry.kind == Kind::Link && read(entry)) || agree.iter().any(|path| !listed.contains(path.as_str()));
+        let slots: Vec<(String, Kind, String)> = entries
+            .iter()
+            .filter(|entry| follows || read(entry))
+            .map(|entry| (entry.path.clone(), entry.kind, entry.sha.clone()))
+            .collect();
         Ok(Some(digest("repoRules", arguments, &facts, &slots)))
     }
 
@@ -3037,7 +3049,7 @@ impl Context<'_> {
         };
         let listed = self.tree_entries(self.merge).await?;
         let paths: Vec<String> =
-            listed.into_iter().filter(|entry| entry.kind != Kind::Submodule && scope.has(&entry.path)).map(|entry| entry.path).collect();
+            listed.iter().filter(|entry| entry.kind != Kind::Submodule && scope.has(&entry.path)).map(|entry| entry.path.clone()).collect();
         let most = if self.mirror.is_some() { MAX_MIRROR_FILES } else { MAX_REPO_FILES };
         if paths.len() > most {
             if paths.len() <= MAX_MIRROR_FILES {
@@ -3048,7 +3060,7 @@ impl Context<'_> {
             }
             return failed("Too many files to check", &[format!("The rules look at over {most} files, more than mek checks.")]);
         }
-        let checked = repo_check(self.github, self.mirror.clone(), self.base, self.merge, rules, paths).await;
+        let checked = repo_check(self.github, self.mirror.clone(), self.base, self.merge, rules, paths, listed).await;
         let checked = match checked {
             Ok(checked) => checked,
             Err(Unchecked::Unread(error)) => return unanswered("Rules not checked", &error),
@@ -3163,10 +3175,20 @@ enum Text {
     Read(String),
 }
 
+/// Where a file that `repoRules()` asks for is.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ReadFrom {
+    Merge,
+    /// The base a ratchet compares with.
+    Base,
+    /// The blob with this id: a symbolic link's target. Asked for by its path, GitHub answers with the file it leads to.
+    Blob,
+}
+
 /// One file `repoRules()` asked for, from the blocking checker to the async worker that fetches it.
 struct Fetch {
-    /// At the merge commit, or at the base a ratchet compares with.
-    at_merge: bool,
+    from: ReadFrom,
+    /// The file's path, or a blob's id.
     path: String,
     reply: std::sync::mpsc::SyncSender<Result<Option<String>, String>>,
 }
@@ -3174,14 +3196,14 @@ struct Fetch {
 /// Fetches one file for the blocking checker, once per path and commit.
 fn fetch_cached(
     sender: &mpsc::UnboundedSender<Fetch>,
-    cache: &mut BTreeMap<(bool, String), Result<Option<String>, String>>,
-    at_merge: bool,
+    cache: &mut BTreeMap<(ReadFrom, String), Result<Option<String>, String>>,
+    from: ReadFrom,
     path: &str,
 ) -> Result<Option<String>, String> {
-    let key = (at_merge, path.to_owned());
+    let key = (from, path.to_owned());
     if !cache.contains_key(&key) {
         let (reply, answered) = std::sync::mpsc::sync_channel(1);
-        sender.send(Fetch { at_merge, path: path.to_owned(), reply }).map_err(|_| "mek stopped reading files".to_owned())?;
+        sender.send(Fetch { from, path: path.to_owned(), reply }).map_err(|_| "mek stopped reading files".to_owned())?;
         let fetched = answered.recv().map_err(|_| "mek stopped reading files".to_owned())?;
         cache.insert(key.clone(), fetched);
     }
@@ -3207,6 +3229,8 @@ fn unanswered(title: &str, why: &str) -> Result<Answer, Error> {
 /// `spawn_blocking`, so the check itself needs no thread of its own per file and no runtime is nested
 /// inside another; pre-reading was the other way, but the crate's `agree` rules name their files in
 /// fields it doesn't expose, so only the channel learns every path it asks for.
+/// It follows symbolic links as the command line does, by `listed`, the merge's tree; a link's target is read only when
+/// a rule comes to the link.
 async fn repo_check(
     github: &InstallationApi<'_>,
     mirror: Option<crate::mirrored::Mirror>,
@@ -3214,18 +3238,19 @@ async fn repo_check(
     merge: &Sha,
     rules: repo_rules::Rules,
     paths: Vec<String>,
+    listed: Vec<TreeEntry>,
 ) -> Result<repo_rules::Checked, Unchecked> {
     let (sender, mut asked) = mpsc::unbounded_channel();
     let base_rev = base.as_str().to_owned();
     let merge_rev = merge.as_str().to_owned();
-    let handle = tokio::task::spawn_blocking(move || {
+    let handle = tokio::task::spawn_blocking(move || -> anyhow::Result<repo_rules::Checked> {
         let read_sender = sender.clone();
         let mut read_cache = BTreeMap::new();
         let mirrored = Mirrored { mirror, total: std::cell::Cell::new(0) };
         let mut read = |path: &str| -> anyhow::Result<String> {
             let found = match mirrored.read(&merge_rev, path) {
                 Some(found) => found,
-                None => fetch_cached(&read_sender, &mut read_cache, true, path),
+                None => fetch_cached(&read_sender, &mut read_cache, ReadFrom::Merge, path),
             };
             match found {
                 Ok(Some(text)) => Ok(text),
@@ -3237,18 +3262,52 @@ async fn repo_check(
         let mut at_base = |path: &str| -> anyhow::Result<Option<String>> {
             match mirrored.read(&base_rev, path) {
                 Some(found) => found,
-                None => fetch_cached(&sender, &mut base_cache, false, path),
+                None => fetch_cached(&sender, &mut base_cache, ReadFrom::Base, path),
             }
             .map_err(anyhow::Error::msg)
         };
         let base = repo_rules::Base { rev: &base_rev, read: &mut at_base };
-        rules.check(&[], &paths, &mut read, Some(base))
+        let mut links = BTreeMap::new();
+        let mut entries = Vec::with_capacity(listed.len());
+        for entry in listed {
+            match entry.kind {
+                Kind::File | Kind::Executable => entries.push((entry.path, repo_rules::Entry::File)),
+                Kind::Submodule => entries.push((entry.path, repo_rules::Entry::Submodule)),
+                Kind::Link => {
+                    links.insert(entry.path, entry.sha);
+                }
+            }
+        }
+        let mut link_cache = BTreeMap::new();
+        let tree = repo_rules::Tree::new(entries).asking(|path| {
+            // The link there, or one below: a folder that holds only links is a folder too.
+            let below = format!("{path}/");
+            let first_below = || links.range(below.clone()..).next().filter(|(link, _)| link.starts_with(&below));
+            let Some((link, id)) = links.get_key_value(path).or_else(first_below) else { return Ok(Vec::new()) };
+            let target = match mirrored.blob(id) {
+                Some(found) => found,
+                None => fetch_cached(&sender, &mut link_cache, ReadFrom::Blob, id),
+            };
+            let target = target.map_err(anyhow::Error::msg)?.ok_or_else(|| anyhow::anyhow!("no target of the symbolic link {link}"))?;
+            Ok(vec![(link.clone(), repo_rules::Entry::Symlink(target))])
+        });
+        // As the command line: a link to a folder is no file, and no `files` pattern reads it.
+        let (mut files, mut notes) = (Vec::with_capacity(paths.len()), Vec::new());
+        for path in paths {
+            if links.contains_key(&path) && matches!(tree.resolve(&path)?, repo_rules::Found::Dir(_)) {
+                notes.push(format!("{path} is a symlink to a folder, so no `files` pattern reads it"));
+            } else {
+                files.push(path);
+            }
+        }
+        let mut checked = rules.check(&[], &files, &tree, &mut read, Some(base))?;
+        checked.notes.splice(0..0, notes);
+        Ok(checked)
     });
     let mut total = 0usize;
     let mut calls = 0usize;
     let mut unread = None;
     while let Some(fetch) = asked.recv().await {
-        let at = if fetch.at_merge { merge } else { base };
         calls = calls.saturating_add(1);
         if calls > MAX_API_READS {
             let why = format!(
@@ -3258,7 +3317,13 @@ async fn repo_check(
             let _ = fetch.reply.send(Err(why));
             continue;
         }
-        let result = match github.file("reading a file for repo-rules", at, &fetch.path, MAX_TEXT).await {
+        let what = "reading a file for repo-rules";
+        let file = match fetch.from {
+            ReadFrom::Merge => github.file(what, merge, &fetch.path, MAX_TEXT).await,
+            ReadFrom::Base => github.file(what, base, &fetch.path, MAX_TEXT).await,
+            ReadFrom::Blob => github.blob(what, &fetch.path, MAX_TEXT).await,
+        };
+        let result = match file {
             Ok(File::Bytes(bytes)) => {
                 total = total.saturating_add(bytes.len());
                 if total > MAX_REPO_TEXT {
@@ -3293,8 +3358,17 @@ struct Mirrored {
 impl Mirrored {
     /// The file at `path` in `rev`; `None` when there is no mirror or it failed, for the caller to ask GitHub.
     fn read(&self, rev: &str, path: &str) -> Option<Result<Option<String>, String>> {
-        let mirror = self.mirror.as_ref()?;
-        match mirror.read(rev, path, MAX_TEXT) {
+        self.text(path, self.mirror.as_ref()?.read(rev, path, MAX_TEXT))
+    }
+
+    /// The blob with this id, as [`Mirrored::read`].
+    fn blob(&self, id: &str) -> Option<Result<Option<String>, String>> {
+        let blob = self.mirror.as_ref()?.blobs(&[id], MAX_TEXT);
+        self.text(id, blob.map(|blobs| blobs.into_iter().next().unwrap_or(mek_git::Blob::Missing)))
+    }
+
+    fn text(&self, path: &str, read: Result<mek_git::Blob, mek_git::Error>) -> Option<Result<Option<String>, String>> {
+        match read {
             Ok(mek_git::Blob::Missing) => Some(Ok(None)),
             Ok(mek_git::Blob::TooLarge(_)) => Some(Err(format!("`{path}` is over {} KiB, the most mek reads of it.", MAX_TEXT >> 10))),
             Ok(mek_git::Blob::Bytes(bytes)) => {

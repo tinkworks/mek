@@ -279,6 +279,8 @@ struct State {
     branches: BTreeMap<String, String>,
     /// The files at each commit, by commit and path.
     files: BTreeMap<(String, String), Vec<u8>>,
+    /// Which of the files are symbolic links: the text is the target.
+    links: BTreeSet<(String, String)>,
     /// The repository's tags, by name.
     tags: BTreeSet<String>,
     /// Each commit's parents, for those that tests make.
@@ -667,6 +669,12 @@ impl FakeGithub {
     /// Gives a commit this file.
     pub fn file_at(&self, at: &str, path: &str, text: &str) {
         self.file_bytes_at(at, path, text.as_bytes());
+    }
+
+    /// Gives a commit a symbolic link at `path`.
+    pub fn link_at(&self, at: &str, path: &str, target: &str) {
+        self.file_at(at, path, target);
+        lock(&self.state).links.insert((at.to_owned(), path.to_owned()));
     }
 
     /// Gives a commit this file, byte for byte: also what isn't text.
@@ -1397,6 +1405,11 @@ impl State {
         if let Some(answered) = self.git_object(path) {
             return answered;
         }
+        if let Some(id) = path.strip_prefix("/git/blobs/") {
+            self.reads.push(format!("blob@{id}"));
+            let found = self.files.values().find(|bytes| blob_id(bytes) == id);
+            return found.map_or_else(missing, |bytes| (StatusCode::OK, HeaderMap::new(), bytes.clone()));
+        }
         if let Some(tree) = path.strip_prefix("/git/trees/").and_then(|p| p.strip_suffix("?recursive=1")) {
             self.reads.push(format!("tree@{tree}"));
             // A commit that has the tree of another lists its files.
@@ -1407,7 +1420,10 @@ impl State {
             // The blob id is a digest of the contents, as Git's is: the same contents, the same id.
             let listed: Vec<Value> = entries
                 .iter()
-                .map(|(file, bytes)| json!({"path": *file, "type": "blob", "mode": "100644", "sha": blob_id(bytes)}))
+                .map(|(file, bytes)| {
+                    let link = self.links.contains(&(held.to_owned(), (*file).clone()));
+                    json!({"path": *file, "type": "blob", "mode": if link { "120000" } else { "100644" }, "sha": blob_id(bytes)})
+                })
                 .collect();
             return ok(&json!({"sha": tree, "tree": listed, "truncated": self.truncated}));
         }
