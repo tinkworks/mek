@@ -109,7 +109,8 @@ impl Archive {
         super::make_private(t.scratch)?;
         let config = config(t.scratch, "handoff-get", &self.url).map_err(failed)?;
         let as_job = t.host.switches_user();
-        let tar = t.host.as_job(&["tar", "-xf", "-", "--no-same-owner", "-C"].map(str::to_owned));
+        let mut tar = t.host.switch();
+        tar.extend(t.host.tools(&["tar", "-xf", "-", "--no-same-owner", "-C"]));
         let unpacking = async {
             let got = tries(&config, &self.root, &tar, as_job, stop, sleeper).await.map(|bytes| (bytes, began.elapsed()));
             let _ = std::fs::remove_file(&config);
@@ -242,7 +243,7 @@ fn pipes(child: &Mutex<Child>) -> (Option<ChildStdout>, Option<ChildStderr>) {
 #[expect(clippy::disallowed_methods, reason = "once per share: curl, zstd and tar unpack the archive as it arrives")]
 fn unpack_into(config: &Path, dir: &Path, tar: &[String], limits: &[String], stop: &Stop) -> anyhow::Result<u64> {
     let (program, args) = tar.split_first().context("no tar")?;
-    let mut curl = Command::new("curl");
+    let mut curl = Command::new(super::own("curl"));
     curl.args(["-fsS", "--max-filesize", &MAX_HANDOFF.to_string()]).args(STALLED).args(limits).args(STATUS).arg("-K").arg(config);
     let curl = stop.start(curl.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())).context("starting curl")?;
     let (came, curl_said) = pipes(&curl);
@@ -254,7 +255,7 @@ fn unpack_into(config: &Path, dir: &Path, tar: &[String], limits: &[String], sto
         said
     });
     // One that doesn't start closes the pipe of the one before it, which then ends.
-    let zstd = stop.start(Command::new("zstd").args(UNPACK).stdin(came).stdout(Stdio::piped()).stderr(Stdio::piped()));
+    let zstd = stop.start(Command::new(super::own("zstd")).args(UNPACK).stdin(came).stdout(Stdio::piped()).stderr(Stdio::piped()));
     let zstd = zstd.context("starting zstd").and_then(|zstd| {
         let (out, said) = pipes(&zstd);
         Ok((zstd, out.context("zstd's stdout")?, listen(said)))
@@ -372,7 +373,7 @@ mod tests {
         sleeper: &NoWait,
     ) -> anyhow::Result<PathBuf> {
         let root = scratch.path().join("cache");
-        let host = Host { mac: false, mac_network: false, linux_root: false, unshare: false, ip: false, setpriv: false, job_user: false };
+        let host = Host::default();
         let mek = Mek::new("http://127.0.0.1:9", "1", "t").expect("a client");
         let tools = Tools { host: &host, mek: &mek, home: scratch.path(), scratch: &scratch.path().join("private") };
         let archive = Archive { url: url.to_owned(), path: "mek-tests.tar.zst".to_owned(), root: root.clone() };

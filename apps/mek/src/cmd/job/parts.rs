@@ -142,10 +142,10 @@ async fn prepare<'a>(part: &'a Part, with: &With<'_>, output: &mut Output, ran: 
 
 /// Runs a part's command, cut off from the network as a job's is.
 async fn command(part: &Part, with: &With<'_>, output: &mut Output) -> PartReport {
-    let (argv, note) = with.host.jailed(&part.argv);
+    let (wrapped, note) = with.host.jailed(&part.argv);
     output.add(note.as_bytes());
     let function = &part.function;
-    let (ending, exit, summary, took) = match one(&argv, &part.argv, part, with, output).await {
+    let (ending, exit, summary, took) = match one(&wrapped, &part.argv, part, with, output).await {
         Ok(Ended { exit: Some(0), took, .. }) => (Ending::Passed, Some(0), format!("{function} passed"), took),
         Ok(Ended { timed_out: true, took, .. }) => {
             (Ending::TimedOut, None, format!("{function} hadn't ended when the time these checks share was over: it was killed"), took)
@@ -159,15 +159,15 @@ async fn command(part: &Part, with: &With<'_>, output: &mut Output) -> PartRepor
 
 /// Runs one command of `part` to its end or the deadline, its output into `output`.
 #[expect(clippy::disallowed_methods, reason = "the job's commands: the children this program is for")]
-async fn one(argv: &[String], shown: &[String], part: &Part, with: &With<'_>, output: &mut Output) -> anyhow::Result<Ended> {
+async fn one(wrapped: &Wrapped, shown: &[String], part: &Part, with: &With<'_>, output: &mut Output) -> anyhow::Result<Ended> {
     let began = Instant::now();
-    let argv: Vec<String> = argv.iter().map(|a| expand(a, with.home)).collect();
+    let (argv, vars) = wrapped.start(environment(&part.env, with.home, with.slot.as_deref()), with.home)?;
     let (program, args) = argv.split_first().context("an empty command")?;
     let mut child = Command::new(program)
         .args(args)
         .current_dir(with.src.join(&part.workspace))
         .env_clear()
-        .envs(environment(&part.env, with.home, with.slot.as_deref()))
+        .envs(vars)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
