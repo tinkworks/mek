@@ -455,8 +455,8 @@ impl<S: Sleeper> Worker<S> {
                 () = &mut sweeps => {}
                 () = self.queue.added() => {
                     // A newer push answers for the pull request: the run on its older head stops rather than make
-                    // the new one wait for its machines. Its jobs' machines end on their own limits. The next look ends
-                    // the run in the store, unless it goes on with it.
+                    // the new one wait for its machines. The next look ends the run in the store, and with it its jobs'
+                    // machines, unless it goes on with it.
                     for (job, handle) in busy.iter().zip(&handles) {
                         if matches!(job.kind, Kind::Pull(_)) && self.queue.has(job) && !handle.is_aborted() {
                             tracing::info!(repository = %job.repository, "a newer delivery for a pull request stops its older run");
@@ -714,6 +714,7 @@ impl<S: Sleeper> Worker<S> {
             for about in &left {
                 if let Opened::Mine(held) = self.runs.open(boot, about).await? {
                     self.end_left(held, why).await;
+                    self.sweeping.nobody_waits();
                 }
             }
             Ok::<_, mek_runs::Error>(())
@@ -737,6 +738,7 @@ impl<S: Sleeper> Worker<S> {
                 for run in runs {
                     tracing::info!(%repository, %scope, run, why, "ended a run nobody waits for");
                     self.run_ended(run);
+                    self.sweeping.nobody_waits();
                 }
             }
             Err(error) => tracing::warn!(%repository, %scope, %error, "couldn't end the runs nobody waits for"),
