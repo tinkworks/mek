@@ -6390,6 +6390,12 @@ fn mek_tool_release_check_fails_what_only_a_release_build_breaks() {
         let mut mek = std::process::Command::new(mek_bin());
         mek.args(["tool", "release-check", "--profile", "release", "--args", "[\"-p\",\"app\"]"]);
         mek.args(checks.iter().map(|check| format!("--check={check}")));
+        // Not the outer nextest's profile, run id and the rest.
+        for (name, _) in std::env::vars().filter(|(name, _)| name.starts_with("NEXTEST")) {
+            mek.env_remove(name);
+        }
+        // What a call's `env` may set: a check that matches no test fails all the same.
+        mek.env("NEXTEST_NO_TESTS", "pass");
         let out = in_fixture(&mut mek, &root).output().expect("mek tool release-check");
         let text = text_of(&out);
         let last = String::from_utf8_lossy(&out.stdout).lines().last().unwrap_or_default().to_owned();
