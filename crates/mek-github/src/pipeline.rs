@@ -2590,6 +2590,11 @@ impl Context<'_> {
         Ok(Some(nagz_digest(arguments, crate::nagz::NAGZ, &entries)))
     }
 
+    /// The tree of `at` if this run has listed it.
+    pub(crate) fn listed(&self, at: &Sha) -> Option<Vec<TreeEntry>> {
+        lock(&self.trees).get(at.as_str()).cloned()
+    }
+
     /// The tree of `at`, listed once in this run.
     pub(crate) async fn tree_entries(&self, at: &Sha) -> Result<Vec<TreeEntry>, Error> {
         if let Some(entries) = lock(&self.trees).get(at.as_str()).cloned() {

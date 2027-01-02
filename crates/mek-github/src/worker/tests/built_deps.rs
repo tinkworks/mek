@@ -48,6 +48,15 @@ fn manifest(lock: &str, built: &Built) -> String {
     Manifest { made, by: "1".to_owned(), parts: vec![PartOf { packed: 1, unpacked: 1, sha256: of("5a") }] }.text()
 }
 
+/// What main's run asks a job to keep for [`ONE`].
+async fn built() -> Built {
+    let machines = passing();
+    let (app, _) = app(&machines, ONE, "octo/repo", None);
+    app.deliver_push("refs/heads/trunk");
+    app.work().await;
+    sets(&specs(&machines))[0].clone()
+}
+
 /// Main's run has one job for each set, which compiles and runs nothing, and its answer is no pass.
 #[tokio::test]
 async fn mains_run_makes_each_set_once_and_says_nothing_of_the_code() {
@@ -72,12 +81,7 @@ async fn mains_run_makes_each_set_once_and_says_nothing_of_the_code() {
 /// Main makes a set again only when its own is of other files or another image, and once for the same ones.
 #[tokio::test]
 async fn mains_run_makes_a_set_again_only_for_other_files_or_another_image() {
-    let machines = passing();
-    let (app_of_first, _) = app(&machines, ONE, "octo/repo", None);
-    app_of_first.deliver_push("refs/heads/trunk");
-    app_of_first.work().await;
-    let first = specs(&machines);
-    let built = sets(&first)[0].clone();
+    let built = built().await;
     let other_image = Built { image: "other".to_owned(), ..built.clone() };
     for (kept, started) in [
         (Some(manifest(&lockfile("three"), &built)), 0),
@@ -102,10 +106,16 @@ async fn mains_run_makes_a_set_again_only_for_other_files_or_another_image() {
 }
 
 /// A pull request's job has no set and counts. Then it runs again with main's, with no URL that writes, and the checks are
-/// those of the first alone.
+/// those of the first alone. No machine starts for a set of other files.
 #[tokio::test]
 async fn a_pull_requests_job_counts_without_a_set_and_is_tried_with_it() {
-    for (kept, runs) in [(Some("a manifest".to_owned()), 2), (None, 1)] {
+    let built = built().await;
+    for (kept, runs) in [
+        (Some(manifest(&lockfile("three"), &built)), 2),
+        (Some(manifest(&lockfile("two"), &built)), 1),
+        (Some("a manifest".to_owned()), 1),
+        (None, 1),
+    ] {
         let machines = passing();
         let (app, _) = app(&machines, "await coverage({ floor: 5, report: \"cover\" });", "octo/repo", kept.clone());
         app.deliver("opened");

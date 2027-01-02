@@ -13,13 +13,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mek_core::clock::lock;
-use mek_machines::built::{self, Built, Files, Manifest, NO_SET, compiled};
+use mek_machines::built::{self, Built, Files, Made, Manifest, NO_SET, compiled};
 use mek_machines::dispatch::Done;
 use mek_machines::job::{Ending, Spec};
 use mek_machines::{Size, fetch};
 use mek_runs::Job;
 use serde_json::Value;
 
+use crate::api::TreeEntry;
 use crate::archive::{self, Mint};
 use crate::commands::{self, Command};
 use crate::machines::Machines;
@@ -122,12 +123,14 @@ impl Context<'_> {
             spec,
             mint: self.mint.clone(),
             presence: self.presence.clone(),
+            // Naming the call's inputs listed it.
+            files: self.listed(self.merge).map(files_of),
         })
     }
 
     async fn built_files(&self) -> Result<Files, String> {
         let entries = self.tree_entries(self.merge).await.map_err(|e| e.to_string())?;
-        Ok(Files::of(entries.into_iter().map(|entry| (entry.path, entry.sha))))
+        Ok(files_of(entries))
     }
 
     /// Whether main's set `name` is whole, and of `files` and this image. What only a machine can tell isn't asked.
@@ -154,6 +157,10 @@ impl Context<'_> {
     }
 }
 
+fn files_of(entries: Vec<TreeEntry>) -> Files {
+    Files::of(entries.into_iter().map(|entry| (entry.path, entry.sha)))
+}
+
 /// A second run of a job whose answer counts, with main's compiled dependencies. It posts nothing and answers nothing.
 pub(crate) struct Trial {
     known: Arc<Known>,
@@ -165,6 +172,8 @@ pub(crate) struct Trial {
     spec: Spec,
     mint: Mint,
     presence: Arc<dyn archive::Presence>,
+    /// What the job's set would be made of, when that is known without a machine.
+    files: Option<Files>,
 }
 
 /// Ends the one trial at a time.
@@ -177,7 +186,7 @@ impl Drop for Trying {
 }
 
 impl Trial {
-    /// Runs the job again and logs what differs from `counted`, unless another trial runs or main has no set.
+    /// Runs the job again and logs what differs from `counted`, unless another trial runs or main has no set for it.
     pub(crate) async fn run(self, counted: Done) {
         let (repository, function) = (self.repository.clone(), self.spec.function.clone());
         if self.known.trying.swap(true, SeqCst) {
@@ -185,17 +194,21 @@ impl Trial {
         }
         let _trying = Trying(self.known.clone());
         match self.tried(&counted).await {
-            Ok(Some(said)) => tracing::info!(repository, function, same = said.differs.is_empty(), "compiled dependencies tried: {said}"),
-            Ok(None) => tracing::info!(repository, function, "no trial of compiled dependencies: main has none"),
-            Err(why) => tracing::warn!(repository, function, why, "a trial of compiled dependencies didn't run"),
+            Ok(said) => tracing::info!(repository, function, same = said.differs.is_empty(), "compiled dependencies tried: {said}"),
+            Err(why) => tracing::info!(repository, function, why, "no trial of compiled dependencies"),
         }
     }
 
-    async fn tried(self, counted: &Done) -> Result<Option<Compared>, String> {
-        // A machine for a set that isn't there would compare nothing.
-        let manifest = self.spec.fetch.built.as_ref().and_then(|b| b.get.as_ref()).map_or_default(|get| get.manifest.clone());
-        if self.presence.text(manifest).await?.is_none() {
-            return Ok(None);
+    async fn tried(self, counted: &Done) -> Result<Compared, String> {
+        // A machine for a set that isn't there, or is another's, would compare nothing.
+        let built = self.spec.fetch.built.as_ref().ok_or("its job has no set")?;
+        let manifest = built.get.as_ref().map_or_default(|get| get.manifest.clone());
+        let set = Manifest::read(&self.presence.text(manifest).await?.ok_or("main has no set")?)?;
+        // The rest only a machine can tell.
+        let mine = Made { files: self.files.unwrap_or_else(|| set.made.files.clone()), image: built.image.clone(), ..set.made.clone() };
+        let differs = mine.differs(&set.made);
+        if !differs.is_empty() {
+            return Err(format!("main's is for another: {}", differs.join(", ")));
         }
         let spec = archive::minted(self.spec, &self.mint).await?;
         // Never on a warm slot, whose own `target/` is what would be tried.
@@ -203,7 +216,7 @@ impl Trial {
         if let Some(why) = done.report.as_ref().filter(|r| r.ending == Ending::Broken && r.summary.contains(NO_SET)) {
             return Err(shown(&why.summary));
         }
-        Ok(Some(compare(counted, &done)))
+        Ok(compare(counted, &done))
     }
 }
 
