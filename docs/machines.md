@@ -580,7 +580,9 @@ target's jobs, whose cache is cargo-xwin's SDK, and the checks of a `together`.
 - **One copy** for each workspace, main's newest, as `fetch/<owner>/<repo>/main/crates-<hash of the workspace>`. Its manifest
   names the SHA-256 of the `Cargo.lock` it is of, and the digest's first digit is in the part's name, so that two saves of main for other lockfiles
   write one part only when that digit agrees (1 in 16); the checks below then apply. A pull request that changes `Cargo.lock` restores the same copy. A job that reads while
-  main writes finds a part of another length than the manifest says and fetches everything.
+  main writes finds a part of another length or SHA-256 than the manifest says and fetches everything. The SHA-256 is compared
+  once the archive is unpacked and before anything of it is used; a copy whose manifest has none is saved anew. It is no protection
+  from who can write the bucket, as the manifest is beside the part.
 - **Who writes it:** main's own run alone ([design.md](design.md#mains-own-run)), from its first call that fetches the workspace's crates, and only when
   main's `Cargo.lock` isn't the copy's. That job takes no slot, restores nothing and saves before its command runs. Its command then runs too, so
   a changed `Cargo.lock` costs a whole `lint` or `test` more for each workspace. When saving fails, mek tries again for another

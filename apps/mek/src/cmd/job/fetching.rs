@@ -19,6 +19,7 @@ use mek_machines::fetch::{
 use ring::digest;
 
 use super::Tools;
+use super::beside::hashed;
 
 /// zstd packs on every core, in a pipe of its own after `tar`, never through tar's own options: macOS's
 /// bsdtar reads `-I` as a list of files, and pads what its compressor writes to whole records, which
@@ -127,8 +128,16 @@ pub(super) async fn restore(cache: &Cache, t: &Tools<'_>) -> anyhow::Result<Opti
 /// Reads a level's manifest, then streams its parts in order into one `tar`.
 fn restore_level(level: &Object, cache: &Cache, t: &Tools<'_>) -> Result<(u64, usize), Missed> {
     let text = read_manifest(&level.manifest, t.scratch, if cache.crates { CRATES_MANIFEST } else { "" })?;
-    let of_lock = || manifest_lock(&text).and_then(|lock| level.of_lock(lock)).context("the manifest names no lockfile");
-    let level = if cache.crates { &of_lock().map_err(Missed::Broken)? } else { level };
+    let of_lock = || {
+        let (lock, sha256) = manifest_lock(&text)?;
+        Some((level.of_lock(lock)?, sha256))
+    };
+    let of_lock = if cache.crates {
+        Some(of_lock().context("the manifest names no lockfile with its part's SHA-256").map_err(Missed::Broken)?)
+    } else {
+        None
+    };
+    let (level, sha256) = of_lock.as_ref().map_or((level, None), |(level, sha256)| (level, Some(*sha256)));
     let lengths = parse_manifest(&text, cache.part_bytes).map_err(|e| Missed::Broken(anyhow::anyhow!("the manifest: {e}")))?;
     if lengths.len() > level.parts.len() {
         return Err(Missed::Broken(anyhow::anyhow!("the manifest names {} parts; {} are signed", lengths.len(), level.parts.len())));
@@ -138,7 +147,7 @@ fn restore_level(level: &Object, cache: &Cache, t: &Tools<'_>) -> Result<(u64, u
     for (n, url) in level.parts.iter().take(lengths.len()).enumerate() {
         configs.push(config_with(t.scratch, &format!("restore-{n}"), url, &to_part).map_err(Missed::Broken)?);
     }
-    let got = unpack_home(&cache.paths, t.home, |dir| unpack_from(&configs, &lengths, dir));
+    let got = unpack_home(&cache.paths, t.home, |dir| unpack_from(&configs, &lengths, sha256, dir));
     for c in &configs {
         let _ = std::fs::remove_file(c);
     }
@@ -254,16 +263,18 @@ impl std::fmt::Display for Missed {
     }
 }
 
-/// Streams each part (`curl -K config`) in order into one `tar` in `dir`, each its manifest's length.
+/// Streams each part (`curl -K config`) in order into one `tar` in `dir`, each its manifest's length and, where the
+/// manifest has one, with its `sha256`. What was unpacked of another part is no level: [`restore`] removes it.
 #[expect(clippy::disallowed_methods, reason = "once per cache level: curl and tar stream the cache, which no library here does")]
-fn unpack_from(configs: &[PathBuf], lengths: &[u64], dir: &Path) -> Result<u64, Missed> {
+fn unpack_from(configs: &[PathBuf], lengths: &[u64], sha256: Option<&str>, dir: &Path) -> Result<u64, Missed> {
     let mut tar = Command::new("tar");
     tar.args(["-xf", "-", "--no-same-owner", "-C"]).arg(dir);
     unpack_with(tar, |to| {
         let mut total = 0u64;
         for (n, (config, &want)) in configs.iter().zip(lengths).enumerate() {
-            let got = copy_part(config, to).with_context(|| format!("part {n}"))?;
+            let (got, digest) = copy_part(config, sha256.is_some(), to).with_context(|| format!("part {n}"))?;
             anyhow::ensure!(got == want, "part {n} is {got} bytes, not the manifest's {want}");
+            anyhow::ensure!(digest.as_deref() == sha256, "part {n} hasn't the manifest's SHA-256");
             total = total.saturating_add(got);
         }
         Ok(total)
@@ -305,9 +316,9 @@ fn unpack_with(mut tar: Command, feed: impl FnOnce(&mut std::process::ChildStdin
     Ok(total)
 }
 
-/// Copies one part from `curl -K config` into `to`, and counts it.
+/// Copies one part from `curl -K config` into `to`, counts it and, with `hash`, gives its SHA-256.
 #[expect(clippy::disallowed_methods, reason = "once per cache part: curl streams it")]
-fn copy_part(config: &Path, to: &mut impl std::io::Write) -> anyhow::Result<u64> {
+fn copy_part(config: &Path, hash: bool, to: &mut impl std::io::Write) -> anyhow::Result<(u64, Option<String>)> {
     let mut curl = Command::new("curl")
         .args(["-fsS", "--retry", "2"])
         .args(STALLED)
@@ -322,7 +333,11 @@ fn copy_part(config: &Path, to: &mut impl std::io::Write) -> anyhow::Result<u64>
     let mut from = curl.stdout.take().context("curl's stdout")?;
     let mut buf = vec![0u8; 1 << 20];
     let mut bytes = 0u64;
+    let mut digest = None;
     let copied: anyhow::Result<()> = loop {
+        if hash {
+            break hashed(&mut from, to).map(|(n, sha256)| (bytes, digest) = (n, Some(sha256))).context("passing on what curl reads");
+        }
         match from.read(&mut buf) {
             Ok(0) => break Ok(()),
             Ok(n) => {
@@ -338,7 +353,7 @@ fn copy_part(config: &Path, to: &mut impl std::io::Write) -> anyhow::Result<u64>
     let curl = curl.wait_with_output().context("waiting for curl")?;
     curl_ended(curl.status, &curl.stderr)?;
     copied?;
-    Ok(bytes)
+    Ok((bytes, digest))
 }
 
 /// Fetches `d` into the job's home unless the same file, by SHA-256, is already there (from the cache).
@@ -477,13 +492,18 @@ fn pack_and_put(
         mb(bytes),
         mb(part_bytes.saturating_mul(u64::try_from(MAX_PARTS).unwrap_or(u64::MAX)))
     );
+    // Before the parts go: crates are one (`Object::of_lock`).
+    let of_lock = match (lock, parts.first()) {
+        (Some(lock), Some((part, _))) => Some((lock, sha256(part)?.0)),
+        _ => None,
+    };
     for (n, ((part, _), url)) in parts.iter().zip(&level.parts).enumerate() {
         put(url, part, t.scratch, limits).with_context(|| format!("part {n}"))?;
         let _ = std::fs::remove_file(part);
     }
     let lengths: Vec<u64> = parts.iter().map(|(_, len)| *len).collect();
     let manifest_file = dir.join("manifest");
-    std::fs::write(&manifest_file, lock.map_or_else(|| manifest(&lengths), |lock| manifest_of_lock(&lengths, lock)))?;
+    std::fs::write(&manifest_file, of_lock.map_or_else(|| manifest(&lengths), |(lock, sha256)| manifest_of_lock(bytes, lock, &sha256)))?;
     put(&level.manifest, &manifest_file, t.scratch, limits).context("the manifest")?;
     Ok((bytes, parts.len()))
 }
@@ -727,7 +747,7 @@ mod tests {
         let all = |status: u16| {
             let url = format!("http://{}/{status}", server.address);
             let mut copied = Vec::new();
-            let part = config(scratch.path(), "part", &url).and_then(|c| copy_part(&c, &mut copied));
+            let part = config(scratch.path(), "part", &url).and_then(|c| copy_part(&c, false, &mut copied));
             (read_manifest(&url, scratch.path(), ""), part, put(&url, &file, scratch.path(), ""), get(&url, &scratch.path().join("got")))
         };
         let (manifest, part, saved, got) = all(200);
