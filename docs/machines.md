@@ -587,7 +587,7 @@ target's jobs, whose cache is cargo-xwin's SDK, and the checks of a `together`.
   `Cargo.lock` or after its next start, not at every push. Jobs of pull requests and merge groups have no URL that writes.
 - **Who reads it:** jobs of the same repository. A machine has no credentials for git or a registry, so a private dependency is
   in no copy unless its repository's own job could download it.
-- **A copy that is slow or bad** costs seconds, never the job. A restore ends after 6 s, or what it takes at 15 MB/s when that is longer, up to 20 s, or 2 s under 1 MB/s (2 s for the manifest), an upload after 60 s, or 10 s
+- **A copy that is slow or bad** costs seconds, never the job. A restore ends after 6 s, or what it takes at 15 MB/s when that is longer, up to 20 s (so a copy over 300 MB has to come faster than 15 MB/s), or 2 s under 1 MB/s (2 s for the manifest), an upload after 60 s, or 10 s
   under 1 MB/s. When cargo refuses what was restored, its home is emptied and `prepare` runs once more without it.
 - **What is checked.** Cargo checks a crate's SHA-256 when it downloads it, and never again: a changed `.crate` in
   `registry/cache` is unpacked and compiled without a word. So `mek job` compares each restored crate with the job's `Cargo.lock` and removes
@@ -615,6 +615,11 @@ Packed with the history and without it (`tar | zstd`, `cargo fetch --locked` int
 | reseetz | 38 MB | 33 MB |
 | spectra | 56 MB | 48 MB |
 | spectra's `desktop` | 267 MB | 179 MB |
+
+On mek's machines, in the checks of pull requests from 2026-12-28 to 2027-01-02, before any of this: the whole fetch phase of spectra's longest
+job took 25.4 s (median of 14 pushes), and `cargo fetch` in simee's `desktop`, which has rune too, 46.8 s (median of 19 jobs); the Mac's 22.5 to
+26.5 s above are for the fetch alone. mek's other caches came at 31 MB/s (144 MB in 4.6 s) or faster, at which 179 MB take 5.8 s. What a
+restore saves is measured on a machine for erk only.
 
 With the copy of an older `Cargo.lock` of reseetz (1,909 lines differ) the fetch took 1.8 and 2.0 s, against 5.6 and 5.7 s.
 
