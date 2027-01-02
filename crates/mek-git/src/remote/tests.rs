@@ -504,7 +504,7 @@ async fn a_row_without_indexes_gets_them_from_the_machine_that_built_them() {
 
 /// A whole index that names another object than the pack holds: its own checksum is right.
 fn with_another_id(index: &[u8]) -> Bytes {
-    let mut body = index[..index.len() - 20].to_vec();
+    let mut body = index.split_at(index.len().saturating_sub(20)).0.to_vec();
     // The first object's id, past the header and the fan-out table.
     body[1032] ^= 1;
     let own = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, &body);
@@ -566,7 +566,7 @@ struct Stalled(Arc<FakeS3>);
 
 impl Transport for Stalled {
     fn send<'a>(&'a self, method: &'static str, url: &'a str, body: Option<Bytes>) -> BoxFut<'a, Result<(u16, Bytes), String>> {
-        if url.split('?').next().is_some_and(|path| path.ends_with(".idx")) {
+        if url.split('?').next().is_some_and(|path| std::path::Path::new(path).extension().is_some_and(|e| e == "idx")) {
             return Box::pin(std::future::pending());
         }
         self.0.send(method, url, body)
