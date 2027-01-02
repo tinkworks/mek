@@ -211,7 +211,7 @@ async fn with_source(
         sourced.context("the source didn't fetch")
     };
     let Some(archive) = archive else { return sourcing.await };
-    let sourced = archive.beside(sourcing, &stop, t).await;
+    let sourced = archive.beside(sourcing, &stop, t, &mek_client::TokioSleeper).await;
     phases.restore_ms = ms(began.elapsed()).saturating_sub(phases.source_ms);
     sourced
 }
