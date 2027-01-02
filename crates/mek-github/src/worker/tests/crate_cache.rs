@@ -59,7 +59,10 @@ async fn mains_run_writes_crates_and_a_pull_requests_reads_them() {
     assert_eq!(main.iter().map(|(spec, _)| spec.workspace.as_str()).collect::<Vec<_>>(), ["", "desktop"]);
     let written: Vec<String> = main
         .iter()
-        .map(|(_, cache)| {
+        .map(|(spec, cache)| {
+            let shallow = spec.prepare.iter().position(|argv| argv.ends_with(&["shallow-fetch".to_owned()]));
+            let fetch = spec.prepare.iter().position(|argv| argv.iter().any(|word| word.contains("cargo fetch")));
+            assert!(shallow.is_some() && shallow < fetch, "clones without history first: {:?}", spec.prepare);
             assert!(cache.clean && cache.levels.is_empty(), "{cache:?}");
             object(&cache.put.as_ref().expect("main writes").manifest).to_owned()
         })
@@ -72,6 +75,7 @@ async fn mains_run_writes_crates_and_a_pull_requests_reads_them() {
     assert_eq!(pull.len(), 3, "lint, test and the other workspace's check");
     for (spec, cache) in &pull {
         assert!(cache.put.is_none() && !cache.clean, "{}: {cache:?}", spec.function);
+        assert!(!spec.prepare.iter().flatten().any(|word| word == "shallow-fetch"), "{}: {:?}", spec.function, spec.prepare);
         let reads: Vec<&str> = cache.levels.iter().map(|level| object(&level.manifest)).collect();
         assert_eq!(reads, [written[usize::from(!spec.workspace.is_empty())].as_str()], "{}", spec.function);
     }
