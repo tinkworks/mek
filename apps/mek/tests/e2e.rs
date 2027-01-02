@@ -4015,6 +4015,14 @@ async fn issue_links_and_own_are_both_written(pool: &mek_db::pg::Pool) {
     assert_eq!(links, [link("github", "links", 7), link("mek", "links", 2), link("mek", "other", 9)]);
     let read = store.one(&here, 1).await.expect("read").expect("kept");
     assert_eq!(read.own, own, "GitHub's link isn't one of mek's fields");
+
+    // A later mek writes the links and not `own`: an undo still puts back what a read showed, from the links.
+    let stale = "UPDATE mek_issue SET own = '{}' WHERE tenant = 'acme' AND repository = 'links'";
+    client.execute(stale, &[]).await.expect("as a later mek leaves it");
+    let written = store.set_own(&here, 1, 1, &mek_issues::Own::default(), &who).await.expect("written");
+    store.undo_own(&here, 1, written.entry, &who).await.expect("undone");
+    let back = store.one(&here, 1).await.expect("read").expect("kept");
+    assert_eq!(back.own.blocked_by, own.blocked_by);
 }
 
 /// A `grotz` name stored without an owner, by hand or through a migration down and up, is not free for another tenant

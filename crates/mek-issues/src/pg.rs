@@ -58,15 +58,17 @@ fn entry(row: &Row) -> Result<Entry, StoreError> {
     })
 }
 
-/// Reads the blockers of `entries` from the links mek set: read after the issues, so a revision is never newer than
-/// its blockers, and a write with it is refused rather than losing one.
-async fn linked(client: &impl GenericClient, owner: &str, name: &str, entries: &mut [Entry]) -> Result<(), StoreError> {
-    let numbers = entries.iter().map(|e| big(e.issue.number)).collect::<Result<Vec<_>, _>>()?;
-    let (Some(low), Some(high)) = (numbers.iter().min(), numbers.iter().max()) else { return Ok(()) };
+/// The blockers mek set on issues `low` to `high`, by issue, as their fields name them.
+async fn blockers(
+    client: &impl GenericClient,
+    owner: &str,
+    name: &str,
+    (low, high): (i64, i64),
+) -> Result<BTreeMap<u64, Vec<String>>, StoreError> {
     let sql = "SELECT number, other_repository, other_number FROM mek_issue_link \
                WHERE tenant = $1 AND repository = $2 AND series = 'gh' AND number >= $3 AND number <= $4 \
                AND kind = 'blocked_by' AND set_by = 'mek' ORDER BY number, position";
-    let rows = client.query(sql, &[&owner, &name, low, high]).await.map_err(store)?;
+    let rows = client.query(sql, &[&owner, &name, &low, &high]).await.map_err(store)?;
     let mut blockers: BTreeMap<u64, Vec<String>> = BTreeMap::new();
     for row in &rows {
         let count = |column: &str| u64::try_from(row.get::<_, i64>(column)).map_err(store);
@@ -74,17 +76,30 @@ async fn linked(client: &impl GenericClient, owner: &str, name: &str, entries: &
         let text = if other == name { format!("#{number}") } else { format!("{owner}/{other}#{number}") };
         blockers.entry(count("number")?).or_default().push(text);
     }
+    Ok(blockers)
+}
+
+/// Reads the blockers of `entries` from the links mek set: read after the issues, so a revision is never newer than
+/// its blockers, and a write with it is refused rather than losing one.
+async fn linked(client: &impl GenericClient, owner: &str, name: &str, entries: &mut [Entry]) -> Result<(), StoreError> {
+    let numbers = entries.iter().map(|e| big(e.issue.number)).collect::<Result<Vec<_>, _>>()?;
+    let (Some(&low), Some(&high)) = (numbers.iter().min(), numbers.iter().max()) else { return Ok(()) };
+    let mut blockers = blockers(client, owner, name, (low, high)).await?;
     for entry in entries {
         entry.own.blocked_by = blockers.remove(&entry.issue.number).unwrap_or_default();
     }
     Ok(())
 }
 
-/// The fields of an issue and their revision, inside the caller's transaction.
-async fn fields(tx: &Transaction<'_>, owner: &str, name: &str, number: i64) -> Result<(String, u64), StoreError> {
+/// The fields of an issue as a read shows them, and their revision, inside the caller's transaction: the blockers
+/// are the links mek set, not those in `own`, which a later mek stops writing.
+async fn fields(tx: &Transaction<'_>, owner: &str, name: &str, number: i64) -> Result<(Own, u64), StoreError> {
     let sql = "SELECT own, own_revision FROM mek_issue WHERE tenant = $1 AND repository = $2 AND number = $3";
     let row = tx.query_opt(sql, &[&owner, &name, &number]).await.map_err(store)?.ok_or(StoreError::Missing)?;
-    Ok((row.get("own"), u64::try_from(row.get::<_, i64>("own_revision")).map_err(store)?))
+    let mut own: Own = serde_json::from_str(row.get("own")).map_err(store)?;
+    let mut links = blockers(tx, owner, name, (number, number)).await?;
+    own.blocked_by = links.pop_first().map_or_else(Vec::new, |(_, blockers)| blockers);
+    Ok((own, u64::try_from(row.get::<_, i64>("own_revision")).map_err(store)?))
 }
 
 /// Replaces the fields `was` at `revision` with `own`, keeping `was`, inside the caller's transaction; the new
@@ -92,10 +107,11 @@ async fn fields(tx: &Transaction<'_>, owner: &str, name: &str, number: i64) -> R
 async fn replace(
     tx: &Transaction<'_>,
     (owner, name, number): (&str, &str, i64),
-    (was, revision): (&str, u64),
+    (was, revision): (&Own, u64),
     own: &Own,
 ) -> Result<u64, StoreError> {
     let next = revision.checked_add(1).ok_or(StoreError::Moved)?;
+    let was = serde_json::to_string(was).map_err(store)?;
     tx.execute(
         "INSERT INTO mek_issue_own_history (tenant, repository, series, number, revision, own) \
          VALUES ($1, $2, 'gh', $3, $4, $5)",

@@ -57,7 +57,7 @@ pub async fn run(store: &dyn Store, actions: &dyn action::Store) {
     assert_eq!(store.import(&here, second, &next).await, Ok(true));
     let one = store.one(&here, 1).await.expect("read").expect("kept");
     assert_eq!((one.issue.title.as_str(), one.issue.state.as_str()), ("renamed", "closed"));
-    assert_eq!((one.own, one.revision), (own, 3), "an import never changes mek's own fields");
+    assert_eq!((one.own, one.revision), (own, 5), "an import never changes mek's own fields");
     assert_eq!(store.one(&here, 2).await.expect("read").expect("kept").issue.title, "two", "the later change stays");
     assert_eq!(numbers(Ask { open: Some(true), ..all }).await, [3]);
 
@@ -78,8 +78,8 @@ pub async fn run(store: &dyn Store, actions: &dyn action::Store) {
     assert_eq!(store.synced(&here).await, Ok(Some(Synced { at: more.next, complete: true })));
     assert_eq!(store.one(&here, 1).await.expect("read").expect("kept").issue.title, "renamed");
     assert_eq!(store.one(&here, 4).await, Ok(None));
-    let cleared = store.set_own(&here, 1, 3, &Own::default(), &sam).await;
-    assert!(matches!(cleared, Ok(Written { revision: 4, .. })), "mek's own fields can still be set: {cleared:?}");
+    let cleared = store.set_own(&here, 1, 5, &Own::default(), &sam).await;
+    assert!(matches!(cleared, Ok(Written { revision: 6, .. })), "mek's own fields can still be set: {cleared:?}");
 
     // Also before its first page, and no other repository with it.
     assert_eq!(store.set_follows_github(&there, Some(100)).await, Ok(()));
@@ -97,7 +97,7 @@ pub async fn run(store: &dyn Store, actions: &dyn action::Store) {
 }
 
 /// mek's own fields of issue 1 of `here`, which has issues 1 to 3: writes, undos and the action log. What they are
-/// left as, at revision 3.
+/// left as, at revision 5.
 async fn writes(store: &dyn Store, actions: &dyn action::Store, here: &Scope, sam: &Principal) -> Own {
     let name = |n: &str| Name::new(n).expect("a name");
     let bot = Principal::agent(name("bot"), name("sam"), name("g1"));
@@ -147,6 +147,15 @@ async fn writes(store: &dyn Store, actions: &dyn action::Store, here: &Scope, sa
     assert_eq!(store.undo_own(here, 1, u64::MAX, sam).await, Err(StoreError::NoChange));
     let forged = action::Action::done(sam.clone(), VERB, "acme/issues#gh-1", "own:0").expect("an action");
     assert!(actions.append(&forged).await.is_err());
+    // What an undo puts back is what a read showed before the write, its blockers too.
+    let shown = async || store.one(here, 1).await.expect("read").expect("kept").own;
+    let before = shown().await;
+    let other = Own { blocked_by: vec!["acme/other#5".into()], ..Own::default() };
+    let replaced = store.set_own(here, 1, 3, &other, sam).await.expect("written");
+    assert_eq!(shown().await, other);
+    store.undo_own(here, 1, replaced.entry, sam).await.expect("undone");
+    assert_eq!(shown().await, before);
+
     let list = store.list(here, all).await.expect("list");
     assert_eq!(list.iter().map(|e| e.own.blocked_by.len()).collect::<Vec<_>>(), [0, 0, 2]);
     own

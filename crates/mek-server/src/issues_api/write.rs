@@ -34,7 +34,35 @@ struct Asked {
     /// The revision of the fields that were read.
     revision: u64,
     /// All of them: what is left out is cleared.
-    own: Own,
+    own: AskedOwn,
+}
+
+/// [`Own`] as a request sends it: a name it doesn't have is refused, never taken for a field left out, which would
+/// clear it. Stored rows are read as `Own`, which takes a newer mek's fields.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AskedOwn {
+    #[serde(default)]
+    blocked_by: Vec<String>,
+    #[serde(default)]
+    route: Option<String>,
+    #[serde(default)]
+    decisions: Vec<AskedDecision>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AskedDecision {
+    question: String,
+    #[serde(default)]
+    answer: Option<String>,
+}
+
+impl From<AskedOwn> for Own {
+    fn from(asked: AskedOwn) -> Own {
+        let decision = |d: AskedDecision| Decision { question: d.question, answer: d.answer };
+        Own { blocked_by: asked.blocked_by, route: asked.route, decisions: asked.decisions.into_iter().map(decision).collect() }
+    }
 }
 
 /// A request that may write: whose it is, and which issue of which configured repository.
@@ -127,7 +155,7 @@ pub(crate) async fn set(
             .map_err(|_| refuse(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "the request is too large"))?;
         let asked: Asked =
             serde_json::from_slice(&body).map_err(|_| refuse(StatusCode::BAD_REQUEST, "bad_request", "the request doesn't read"))?;
-        let own = checked(asked.own).await?;
+        let own = checked(asked.own.into()).await?;
         answer(write.store.set_own(&write.scope, write.number, asked.revision, &own, &write.who).await)
     };
     write.await.unwrap_or_else(|refused| refused)
