@@ -2402,6 +2402,10 @@ impl Context<'_> {
                 let mut slots: Vec<(String, Kind, String)> = Vec::new();
                 if plan_reach(arguments) {
                     facts.push(("one-unit".to_owned(), ONE_UNIT.to_owned()));
+                    // Every crate is another answer than what a scan finds.
+                    if !self.scans_sources() {
+                        facts.push(("sources".to_owned(), "not scanned".to_owned()));
+                    }
                     let entries = self.tree_entries(self.merge).await?;
                     for manifest in workspace_manifests(&entries) {
                         slots.push((format!("merge:{}", manifest.path), manifest.kind, manifest.sha.clone()));
@@ -2810,6 +2814,11 @@ impl Context<'_> {
         Ok((value, lines))
     }
 
+    /// Whether `plan` scans the sources: for a pushed change of the repository's own.
+    fn scans_sources(&self) -> bool {
+        self.own && !self.unpushed
+    }
+
     /// one-unit's `platforms` for macOS on Apple silicon against Linux on x86-64, on the merge: every Rust, C and C++
     /// file of the workspace's crates, read from mek's mirror, never one by one through GitHub's API. For a
     /// fork's change, one that isn't pushed and a merge group of several, without a mirror, past [`MAX_REPO_FILES`] files
@@ -2823,7 +2832,7 @@ impl Context<'_> {
         packages: Vec<(String, String, String)>,
     ) -> (one_unit::platforms::Platforms, BTreeMap<String, String>) {
         use one_unit::platforms::{Platforms, Source};
-        if !self.own || self.unpushed {
+        if !self.scans_sources() {
             let why = "mek scans the sources only for a change of the repository's own".to_owned();
             return (Platforms::Everything(why), BTreeMap::new());
         }
