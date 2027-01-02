@@ -6365,6 +6365,64 @@ fn mek_rustdoc_cfg(root: &std::path::Path, packages: &[&str], path: Option<&std:
     in_fixture(&mut mek, root).output().expect("mek tool rustdoc")
 }
 
+/// `releaseCheck()`'s command on a binary whose own tests start it: a break that only a release build has fails the build,
+/// each of `checks` runs under that profile, one that matches no test is no pass, and its build stays in a directory of
+/// its own.
+#[cfg(unix)]
+#[test]
+fn mek_tool_release_check_fails_what_only_a_release_build_breaks() {
+    const WORKS: &str = "#[cfg(debug_assertions)]\nfn debug_only() {}\n\nfn main() {\n    #[cfg(debug_assertions)]\n    debug_only();\n}\n";
+    const TESTS: &str = "#[test]\nfn starts() {\n    assert!(std::process::Command::new(env!(\"CARGO_BIN_EXE_app\")).status().unwrap().success());\n    \
+        assert!(!cfg!(debug_assertions));\n}\n\n#[test]\nfn fails() {\n    panic!();\n}\n";
+    let scratch = mek_testkit::Scratch::new("release-check");
+    let root = scratch.join("fixture");
+    let write = |path: &str, text: &str| {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().expect("a parent")).and_then(|()| std::fs::write(path, text)).expect("a file");
+    };
+    let manifest = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[profile.release]\nlto = true\ncodegen-units = 1\n\n[workspace]\n";
+    write("Cargo.toml", manifest);
+    write("Cargo.lock", "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n");
+    write("src/main.rs", WORKS);
+    write("tests/app.rs", TESTS);
+    let check = |checks: &[&str]| {
+        #[expect(clippy::disallowed_methods, reason = "runs the built `mek tool release-check`, which runs cargo, as a machine would")]
+        let mut mek = std::process::Command::new(mek_bin());
+        mek.args(["tool", "release-check", "--profile", "release", "--args", "[\"-p\",\"app\"]"]);
+        mek.args(checks.iter().map(|check| format!("--check={check}")));
+        // Not the outer nextest's profile, run id and the rest.
+        for (name, _) in std::env::vars().filter(|(name, _)| name.starts_with("NEXTEST")) {
+            mek.env_remove(name);
+        }
+        // What a call's `env` may set: a check that matches no test fails all the same.
+        mek.env("NEXTEST_NO_TESTS", "pass");
+        let out = in_fixture(&mut mek, &root).output().expect("mek tool release-check");
+        let text = text_of(&out);
+        let last = String::from_utf8_lossy(&out.stdout).lines().last().unwrap_or_default().to_owned();
+        let said = last.strip_prefix("mek release-check: ").unwrap_or_else(|| panic!("{text}"));
+        (out.status.code(), serde_json::from_str::<mek_github::release_check::Built>(said).expect("JSON"), text)
+    };
+    let (code, built, text) = check(&["test(starts)"]);
+    assert_eq!((code, built.passed()), (Some(0), true), "{text}");
+    let size = std::fs::metadata(root.join("target/mek-release-check/app")).expect("the binary, in its own directory").len();
+    assert_eq!(built.binaries.get("app"), Some(&size));
+    assert!(!root.join("target/release").exists() && root.join("target/mek-release-check/incremental").is_dir());
+
+    let (code, built, text) = check(&["test(starts)", "test(nothing)", "test(fails)"]);
+    assert_eq!((code, built.empty, built.failed), (Some(1), vec![2], vec![3]), "{text}");
+
+    write("src/main.rs", &WORKS.replace("    #[cfg(debug_assertions)]\n", ""));
+    let (code, built, text) = check(&["test(starts)"]);
+    assert_eq!((code, built.broken), (Some(1), true), "{text}");
+    assert!(text.contains("cannot find function `debug_only`"), "{text}");
+
+    std::fs::remove_file(root.join("src/main.rs")).expect("no binary");
+    write("src/lib.rs", "");
+    write("tests/app.rs", "#[test]\nfn starts() {}\n");
+    let (code, built, text) = check(&["test(starts)"]);
+    assert_eq!((code, built.broken, built.binaries.len()), (Some(1), false, 0), "a package with no binary: {text}");
+}
+
 /// `cargo doc` over `packages` as `docs()` runs it (`flags` is its `RUSTDOCFLAGS`), on the target directory
 /// `mek tool rustdoc` uses.
 fn cargo_doc(root: &std::path::Path, packages: &[&str], flags: &str) -> std::process::Output {

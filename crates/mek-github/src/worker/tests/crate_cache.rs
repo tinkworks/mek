@@ -11,7 +11,7 @@ use std::sync::Arc;
 const PROGRAM: &str = "await Promise.all([format(), lint(), test(), check({ workspace: \"desktop\" })]);";
 
 /// A store with this manifest, and every part.
-struct Says(Option<String>);
+pub(super) struct Says(pub(super) Option<String>);
 impl crate::archive::Presence for Says {
     fn present(&self, _url: String) -> futures_util::future::BoxFuture<'static, Result<bool, String>> {
         Box::pin(std::future::ready(Ok(true)))
