@@ -2,7 +2,8 @@
 //! them ([`Own`]), which GitHub has no place for.
 //!
 //! An import writes only GitHub's side, a page at a time, in the order GitHub changed them ([`Cursor`]); mek's own
-//! fields are changed only by [`Store::set_own`]. So an import never loses them. A repository that stopped following
+//! fields are changed only by [`Store::set_own`] and [`Store::undo_own`], each with its entry in the action log
+//! ([`VERB`]) in one step. So an import never loses them. A repository that stopped following
 //! GitHub's issues ([`Store::set_follows_github`]) is imported into no more. [`MemStore`] is for tests and a server
 //! without a database; [`PgStore`] (feature `postgres`) is the same contract on Postgres, checked by [`conformance`].
 //!
@@ -20,6 +21,7 @@ pub use mem::MemStore;
 pub use pg::PgStore;
 
 use mek_core::cache::BoxFut;
+use mek_settings::action::{self, Action, AppendError, Principal, Step};
 pub use mek_settings::store::Scope;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -30,6 +32,9 @@ pub const MAX_PAGE: usize = 100;
 pub const MAX_OWN: usize = 100;
 /// The longest route, blocker, question or answer, in bytes.
 pub const MAX_OWN_TEXT: usize = 4096;
+
+/// The action log's verb for a change of mek's own fields; its target is `owner/name#gh-12`.
+pub const VERB: &str = "issue.fields";
 
 /// An issue, with the names and the shape GitHub's REST API gives it. What GitHub adds later is left out until it
 /// has a field here.
@@ -127,18 +132,23 @@ pub struct Decision {
     pub answer: Option<String>,
 }
 
-/// Whether `text` is `#12` or `owner/name#12`.
-fn names_an_issue(text: &str) -> bool {
-    text.split_once('#').is_some_and(|(repository, number)| {
-        let digits = !number.starts_with('0') && number.bytes().all(|b| b.is_ascii_digit()) && number.parse::<u64>().is_ok();
-        digits && (repository.is_empty() || Scope::parse(repository).is_ok_and(|scope| scope.repository_name().is_some()))
-    })
+/// The repository (`None`: the same one) and number that `#12` or `owner/name#12` names.
+fn named_issue(text: &str) -> Option<(Option<Scope>, u64)> {
+    let (repository, number) = text.split_once('#')?;
+    let digits = !number.starts_with('0') && number.bytes().all(|b| b.is_ascii_digit());
+    // At most what a database holds.
+    let number = number.parse::<i64>().ok().filter(|_| digits)?.unsigned_abs();
+    let repository = match repository {
+        "" => None,
+        named => Some(Scope::parse(named).ok().filter(|scope| scope.repository_name().is_some())?),
+    };
+    Some((repository, number))
 }
 
 impl Own {
     fn check(&self) -> Result<(), StoreError> {
         let fits = |text: &str| !text.trim().is_empty() && text.len() <= MAX_OWN_TEXT;
-        if self.blocked_by.len() > MAX_OWN || !self.blocked_by.iter().all(|b| fits(b) && names_an_issue(b)) {
+        if self.blocked_by.len() > MAX_OWN || !self.blocked_by.iter().all(|b| fits(b) && named_issue(b).is_some()) {
             return Err(StoreError::Refused("a blocker is `#12` or `owner/name#12`, and there are at most 100"));
         }
         if !self.route.as_deref().is_none_or(fits) {
@@ -150,6 +160,73 @@ impl Own {
         }
         Ok(())
     }
+
+    /// These fields as they are kept for issue `number` of `scope`: checked, each blocker once, and one of the same
+    /// repository as `#12`. A blocker is an issue of the same tenant, and not the issue itself.
+    fn kept(&self, scope: &Scope, number: u64) -> Result<Own, StoreError> {
+        self.check()?;
+        let mut blocked_by: Vec<String> = Vec::new();
+        for text in &self.blocked_by {
+            let Some((repository, other)) = named_issue(text) else { continue };
+            let repository = repository.filter(|named| named != scope);
+            if repository.as_ref().is_some_and(|named| named.owner() != scope.owner()) {
+                return Err(StoreError::Refused("a blocker is an issue of the same owner"));
+            }
+            if repository.is_none() && other == number {
+                return Err(StoreError::Refused("an issue doesn't wait on itself"));
+            }
+            let text = repository.map_or_else(|| format!("#{other}"), |named| format!("{named}#{other}"));
+            if !blocked_by.contains(&text) {
+                blocked_by.push(text);
+            }
+        }
+        Ok(Own { blocked_by, ..self.clone() })
+    }
+
+    /// The repository's name and the number of each blocker, for the links' table; `here` is the issue's repository.
+    #[cfg(feature = "postgres")]
+    fn links<'a>(&'a self, here: &'a str) -> impl Iterator<Item = (String, u64)> + 'a {
+        self.blocked_by.iter().filter_map(move |text| {
+            let (repository, number) = named_issue(text)?;
+            let name = repository.as_ref().and_then(Scope::repository_name).unwrap_or(here);
+            Some((name.to_owned(), number))
+        })
+    }
+}
+
+/// What the action log calls issue `number` of `scope`, one of GitHub's.
+fn target(scope: &Scope, number: u64) -> String {
+    format!("{scope}#gh-{number}")
+}
+
+/// An undo's data: the revision of the fields that were replaced.
+fn replaced(revision: u64) -> String {
+    format!("own:{revision}")
+}
+
+/// The revision that `entry` replaced, if it is a change of `target`'s fields.
+fn replaced_by(entry: &action::Entry, target: &str) -> Option<u64> {
+    let (Step::Done { undo } | Step::Undo { undo, .. }) = &entry.action.step else { return None };
+    let ours = entry.action.what == VERB && entry.action.target == target;
+    undo.strip_prefix("own:").filter(|_| ours)?.parse().ok()
+}
+
+/// The entry of a change of issue `number`'s fields by `who`, which replaced `revision`.
+fn changed(who: &Principal, scope: &Scope, number: u64, revision: u64) -> Result<Action, StoreError> {
+    Action::done(who.clone(), VERB, &target(scope, number), &replaced(revision)).map_err(|e| StoreError::Store(e.to_string()))
+}
+
+fn logged(error: AppendError) -> StoreError {
+    StoreError::Store(error.to_string())
+}
+
+/// A change of mek's fields that was made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Written {
+    /// The fields' revision now.
+    pub revision: u64,
+    /// Its entry in the action log, which [`Store::undo_own`] is asked with.
+    pub entry: u64,
 }
 
 /// An issue as mek keeps it.
@@ -238,6 +315,9 @@ pub enum StoreError {
     Store(String),
     #[error("no such issue")]
     Missing,
+    /// The action log has no such change of this issue's fields.
+    #[error("no such change of this issue's fields")]
+    NoChange,
     /// Someone changed mek's fields first: read them again.
     #[error("the issue's fields changed since they were read")]
     Moved,
@@ -268,8 +348,20 @@ pub trait Store: Send + Sync {
 
     fn one<'a>(&'a self, scope: &'a Scope, number: u64) -> BoxFut<'a, Result<Option<Entry>, StoreError>>;
 
-    /// Replaces mek's fields of an issue, if they are still at `revision`; the new revision.
-    fn set_own<'a>(&'a self, scope: &'a Scope, number: u64, revision: u64, own: &'a Own) -> BoxFut<'a, Result<u64, StoreError>>;
+    /// Replaces mek's fields of an issue, if they are still at `revision`, and logs it as `who`'s, as one. Its
+    /// blockers are also kept as links mek set; the links GitHub set stay. Who may ask is the caller's to decide.
+    fn set_own<'a>(
+        &'a self,
+        scope: &'a Scope,
+        number: u64,
+        revision: u64,
+        own: &'a Own,
+        who: &'a Principal,
+    ) -> BoxFut<'a, Result<Written, StoreError>>;
+
+    /// Puts back what the change `entry` of this issue replaced, and logs that as the undo of it, as one: only while
+    /// nothing changed the fields since, [`StoreError::Moved`] otherwise. An undo is undone the same way.
+    fn undo_own<'a>(&'a self, scope: &'a Scope, number: u64, entry: u64, who: &'a Principal) -> BoxFut<'a, Result<Written, StoreError>>;
 }
 
 #[cfg(test)]
@@ -278,7 +370,9 @@ mod tests {
 
     #[tokio::test]
     async fn the_memory_store_keeps_the_contract() {
-        conformance::run(&MemStore::new()).await;
+        let clock = std::sync::Arc::new(mek_core::clock::Fake::at_unix(1_800_000_000));
+        let actions = std::sync::Arc::new(action::MemStore::new(clock));
+        conformance::run(&MemStore::new(actions.clone()), &*actions).await;
     }
 
     #[test]
@@ -296,10 +390,10 @@ mod tests {
     #[test]
     fn a_blocker_names_an_issue() {
         for good in ["#1", "acme/site#12"] {
-            assert!(names_an_issue(good), "{good}");
+            assert!(named_issue(good).is_some(), "{good}");
         }
         for bad in ["", "1", "#", "#0", "#+1", "#1x", "acme#1", "a b/c#1", "acme/site#1#2", "#99999999999999999999"] {
-            assert!(!names_an_issue(bad), "{bad}");
+            assert!(named_issue(bad).is_none(), "{bad}");
         }
     }
 }

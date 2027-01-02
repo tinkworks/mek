@@ -94,6 +94,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         if github.is_some() || tokens.is_some() { Some(crate::backend::people_stores(&a.db, clock.clone())?) } else { None };
     // The writes of a signed-in admin go in it too.
     let actions = people_stores.as_ref().map(|stores| stores.2.clone());
+    let issues = crate::backend::issue_store(&a.db, clock.clone(), people_stores.as_ref().and_then(|stores| stores.3.clone()))?;
     // One store for the worker that fetches the mirrors and the routes that read them: it knows which are current.
     let git_dir = std::env::var_os("MEK_GIT_DIR").filter(|dir| !dir.is_empty()).map(std::path::PathBuf::from);
     let git = git_dir.clone().map(mek_git::Store::new);
@@ -120,7 +121,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
             }
             // Whoever installs the App is the tenant's first owner (docs/platform.md).
             let receiver = match &people_stores {
-                Some((trust, _, _)) => receiver.with_founding(trust.clone(), mek_client::TokioSleeper),
+                Some((trust, _, _, _)) => receiver.with_founding(trust.clone(), mek_client::TokioSleeper),
                 None => receiver,
             };
             (Some(receiver), Some(worker))
@@ -274,7 +275,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     // A level granted over the routes is bound to the GitHub account that has the login then.
     let accounts_on_github = github.as_ref().map(mek_github::Receiver::accounts);
     let people = match (&tokens, people_stores) {
-        (Some(tokens), Some((trust, vouches, actions))) => {
+        (Some(tokens), Some((trust, vouches, actions, _))) => {
             tracing::info!(
                 "the trust ladder and vouches on /api/owners/*/people and /api/repos/*/statements, authorized by MEK_API_TOKENS"
             );
@@ -351,7 +352,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         runs: runs_page,
         code,
         git: git_http,
-        issues: Some(Arc::new(mek_server::issues_api::IssuesApi::new(crate::backend::issue_store(&a.db)?))),
+        issues: Some(Arc::new(mek_server::issues_api::IssuesApi::new(issues))),
         act,
         accounts,
         app: a.app_dir.clone(),

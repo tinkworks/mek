@@ -36,7 +36,7 @@ use std::sync::Mutex;
 #[cfg(feature = "postgres")]
 pub(crate) mod pg;
 #[cfg(feature = "postgres")]
-pub use pg::{PgStore, append_request_in, get_request_in};
+pub use pg::{PgStore, append_issue_in, append_request_in, get_issue_in, get_request_in};
 
 /// The most entries one read returns.
 pub const MAX_LOG: usize = 100;
@@ -226,7 +226,7 @@ fn irreversible_verb(what: &str) -> bool {
 
 /// Verbs only their domain's store writes, each with the change it records in one transaction or
 /// under one lock: [`Store::append`] refuses them, and so an undo of one (which copies its `what`).
-const RESERVED_PREFIXES: &[&str] = &["request.", "trust.", "vouch."];
+const RESERVED_PREFIXES: &[&str] = &["issue.", "request.", "trust.", "vouch."];
 
 fn reserved_verb(what: &str) -> bool {
     RESERVED_PREFIXES.iter().any(|p| what.starts_with(p))
@@ -242,6 +242,11 @@ fn removes_a_request(action: &Action) -> bool {
 /// What [`Store::append`] refuses beyond [`Action::check`]: what its own domain's store writes.
 fn check_open(action: &Action) -> Result<(), Refused> {
     if reserved_verb(&action.what) || removes_a_request(action) { Err(Refused::Reserved(action.what.clone())) } else { Ok(()) }
+}
+
+/// What the issue store may append: its own verbs and no other domain's.
+fn check_issue(action: &Action) -> Result<(), Refused> {
+    if action.what.starts_with("issue.") { Ok(()) } else { Err(Refused::Reserved(action.what.clone())) }
 }
 
 /// What the requests' store may append: its own verbs and the removal of a request, and no other domain's.
@@ -503,7 +508,7 @@ pub trait Store: Send + Sync {
     /// with the store's clock read once the action is locked: the check and the append are one, so two
     /// steps on one action never both pass. An action that follows a step this build doesn't know
     /// (written by a newer mek) is not judged: that is an [`AppendError::Store`]. A verb its own
-    /// domain's store writes (`trust.*`, [`crate::trust`]; `request.*`, the requests' store in
+    /// domain's store writes (`trust.*`, [`crate::trust`]; `issue.*`, `mek-issues`; `request.*`, the requests' store in
     /// `mek-server`) is refused ([`Refused::Reserved`]), and so is any step that follows one, an undo
     /// included.
     fn append<'a>(&'a self, action: &'a Action) -> BoxFut<'a, Result<Entry, AppendError>>;
@@ -552,6 +557,12 @@ impl MemStore {
         let entry = Entry { id, at_ms: now_ms, action: action.clone() };
         log.push(entry.clone());
         Ok(entry)
+    }
+
+    /// `append_now` for the issue store (`mek-issues`): `issue.*` verbs.
+    pub fn append_issue_now(&self, action: &Action) -> Result<Entry, AppendError> {
+        check_issue(action)?;
+        self.append_now(action)
     }
 
     /// `append_now` for the store of strangers' requests, in `mek-server`: `request.*` verbs and the removal of one.

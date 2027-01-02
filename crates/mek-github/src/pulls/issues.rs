@@ -131,6 +131,7 @@ pub fn issue_detail(entry: &Entry, sync: wire::IssueSync) -> wire::IssueDetail {
         author_association: entry.issue.author_association.as_deref().map(|what| cut(what, MAX_LINE)),
         locked: entry.issue.locked,
         decisions: entry.own.decisions.iter().map(decision).collect(),
+        own_revision: entry.revision,
         sync,
     }
 }
@@ -205,7 +206,10 @@ mod tests {
                 for number in 1..=51 {
                     github.listed_issue(issue(number, 5));
                 }
-                let (store, scope) = (MemStore::new(), Scope::parse(REPOSITORY).expect("a repository"));
+                let (store, scope) = (
+                    MemStore::new(Arc::new(mek_settings::action::MemStore::new(Arc::new(Fake::at_unix(NOW))))),
+                    Scope::parse(REPOSITORY).expect("a repository"),
+                );
                 let mut pages = 0;
                 loop {
                     if pages == pages_before {

@@ -84,6 +84,7 @@ pub static MIGRATIONS: &[Migration] = &[
     migration!(53, "requests_removed", "000053_requests_removed"),
     migration!(54, "local_contradicted", "000054_local_contradicted"),
     migration!(55, "issue_home", "000055_issue_home"),
+    migration!(56, "issue_own", "000056_issue_own"),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

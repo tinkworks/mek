@@ -180,9 +180,14 @@ pub(crate) fn settings_store(a: &DbArgs) -> anyhow::Result<Arc<dyn mek_settings:
     Ok(Arc::new(mek_settings::store::MemStore::new()))
 }
 
-/// The trust ladder, the vouches, and the action log both write to.
-pub(crate) type PeopleStores =
-    (Arc<dyn mek_settings::trust::Store>, Arc<dyn mek_settings::vouch::Store>, Arc<dyn mek_settings::action::Store>);
+/// The trust ladder, the vouches, the action log both write to, and that log again where it is in memory, for
+/// another store that writes to it.
+pub(crate) type PeopleStores = (
+    Arc<dyn mek_settings::trust::Store>,
+    Arc<dyn mek_settings::vouch::Store>,
+    Arc<dyn mek_settings::action::Store>,
+    Option<Arc<mek_settings::action::MemStore>>,
+);
 
 /// The trust ladder, the vouches and the action log both write to, over one database: Postgres when
 /// `DATABASE_URL` is set, otherwise in memory (lost on a restart).
@@ -194,11 +199,13 @@ pub(crate) fn people_stores(a: &DbArgs, clock: SharedClock) -> anyhow::Result<Pe
             Arc::new(mek_settings::trust::PgStore::new(p.clone(), clock.clone())),
             Arc::new(mek_settings::vouch::PgStore::new(p.clone(), clock.clone())),
             Arc::new(mek_settings::action::PgStore::new(p, clock)),
+            None,
         ));
     }
     let actions = Arc::new(mek_settings::action::MemStore::new(clock.clone()));
     let trust = Arc::new(mek_settings::trust::MemStore::new(actions.clone()));
-    Ok((trust.clone(), Arc::new(mek_settings::vouch::MemStore::new(clock, actions.clone(), trust)), actions))
+    let vouches = Arc::new(mek_settings::vouch::MemStore::new(clock, actions.clone(), trust.clone()));
+    Ok((trust, vouches, actions.clone(), Some(actions)))
 }
 
 /// Where agents' claims and events are kept: Postgres when `DATABASE_URL` is set, otherwise in memory (lost
@@ -213,14 +220,20 @@ pub(crate) fn agents_store(a: &DbArgs) -> anyhow::Result<Arc<dyn mek_agents::Sto
 }
 
 /// Where repositories' issues are kept: Postgres when `DATABASE_URL` is set, otherwise in memory (lost on a
-/// restart). It connects only when an admin reads issues.
-pub(crate) fn issue_store(a: &DbArgs) -> anyhow::Result<Arc<dyn mek_issues::Store>> {
+/// restart). It connects only when an admin reads or writes issues. Writes of mek's own fields go in the action log:
+/// in memory, in `memory_log` where there is one.
+pub(crate) fn issue_store(
+    a: &DbArgs,
+    clock: SharedClock,
+    memory_log: Option<Arc<mek_settings::action::MemStore>>,
+) -> anyhow::Result<Arc<dyn mek_issues::Store>> {
     require_postgres(a)?;
     #[cfg(feature = "postgres")]
     if let Some(p) = pool(a)? {
-        return Ok(Arc::new(mek_issues::PgStore::new(p)));
+        return Ok(Arc::new(mek_issues::PgStore::new(p, clock)));
     }
-    Ok(Arc::new(mek_issues::MemStore::new()))
+    let log = memory_log.unwrap_or_else(|| Arc::new(mek_settings::action::MemStore::new(clock)));
+    Ok(Arc::new(mek_issues::MemStore::new(log)))
 }
 
 /// Where the app's sessions are kept: Postgres when `DATABASE_URL` is set, otherwise in memory (lost on
