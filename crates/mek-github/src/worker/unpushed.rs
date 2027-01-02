@@ -1,7 +1,7 @@
 //! A run of the pipeline on files that aren't pushed ([`crate::unpushed`], #45).
 
 use super::{Pipeline, Worker};
-use crate::api::{Error, File, Sha};
+use crate::api::{Error, Sha};
 use crate::mirrored::Mirror;
 use crate::pipeline;
 use crate::queue::Job;
@@ -128,14 +128,7 @@ impl<S: Sleeper> Worker<S> {
         let merge = Sha::of(&files);
 
         let mirror = Mirror::new(Arc::new(overlay.store().clone()), name);
-        let source = match mirror.file(&merge, pipeline::FILE, pipeline::MAX_SOURCE).await.map_err(git)? {
-            File::Missing => return Ok(Looked::NoPipeline),
-            file => match pipeline::source(file) {
-                Some(Ok(source)) => source,
-                // The push's check says why it can't be read.
-                Some(Err(_)) | None => return Ok(Looked::NoPipeline),
-            },
-        };
+        let Some(source) = program(&mirror, &merge).await? else { return Ok(Looked::NoPipeline) };
 
         let boot = *self.boot.get_or_try_init(|| self.runs.boot()).await.map_err(Error::Runs)?;
         let repository = mek_runs::Repository { id: about.id, name: job.repository.to_string() };
@@ -220,4 +213,10 @@ async fn edits(change: &Unpushed) -> Result<Result<Vec<(String, Edit)>, Looked>,
         edits.push((path.clone(), edit));
     }
     Ok(Ok(edits))
+}
+
+/// The pipeline at `merge`, if there is one that can be read: the push's check says why it can't be.
+async fn program(mirror: &Mirror, merge: &Sha) -> Result<Option<String>, Error> {
+    let file = mirror.file(merge, pipeline::FILE, pipeline::MAX_SOURCE).await.map_err(git)?;
+    Ok(pipeline::source(file).and_then(Result::ok))
 }
