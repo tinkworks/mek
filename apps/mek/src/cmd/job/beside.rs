@@ -232,6 +232,24 @@ fn is_linked(_: &std::fs::Metadata) -> bool {
     false
 }
 
+/// Copies `from` to `to`, and answers how much it was and its SHA-256.
+pub(super) fn hashed(from: &mut impl std::io::Read, to: &mut impl std::io::Write) -> std::io::Result<(u64, String)> {
+    let (mut hash, mut bytes, mut piece) = (ring::digest::Context::new(&ring::digest::SHA256), 0u64, vec![0u8; 128 << 10]);
+    loop {
+        let n = match from.read(&mut piece) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            read => read?,
+        };
+        if n == 0 {
+            let hex = hash.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect();
+            return Ok((bytes, hex));
+        }
+        hash.update(&piece[..n]);
+        to.write_all(&piece[..n])?;
+        bytes = bytes.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+    }
+}
+
 /// The pipes that `child` writes to.
 fn pipes(child: &Mutex<Child>) -> (Option<ChildStdout>, Option<ChildStderr>) {
     let mut child = lock(child);
