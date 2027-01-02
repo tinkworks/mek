@@ -83,10 +83,10 @@ fn run(out: &mut String, l: &Listed) {
     let what = match r.about.scope {
         Scope::Main if r.about.is_push() => "main, cache only".to_owned(),
         Scope::Main => "main".to_owned(),
-        Scope::Pull(n) => format!("<a href=\"https://github.com/{name}/pull/{n}\">#{n}</a>"),
+        Scope::Pull(n) => format!("<a href=\"https://github.com/{name}/pull/{n}\">gh-{n}</a>"),
         Scope::Group(0) => "merge group".to_owned(),
         Scope::Unpushed(_) => "work not pushed".to_owned(),
-        Scope::Group(n) => format!("merge group of <a href=\"https://github.com/{name}/pull/{n}\">#{n}</a>"),
+        Scope::Group(n) => format!("merge group of <a href=\"https://github.com/{name}/pull/{n}\">gh-{n}</a>"),
     };
     let head = r.about.head.as_ref().map_or_else(|| r.about.files.as_str().to_owned(), |h| h.as_str().to_owned());
     let short: String = head.chars().take(7).collect();

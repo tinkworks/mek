@@ -88,7 +88,7 @@ pub(super) fn one(real: &Real, repo: &str, number: u64, stack: &wire::PullStack,
             c = c.child(note("real-stack-unknown", format!("mek can't read {unknown}: what they say isn't shown here."), p));
         }
         if may_land(stack, number) {
-            c = c.child(t(format!("mek pr land {number}"), ui::mono(), p.muted).key("real-land-command"));
+            c = c.child(t(format!("mek pr land gh-{number}"), ui::mono(), p.muted).key("real-land-command"));
         } else {
             let held = named(up_to(stack, number).iter().filter(|l| l.hold.is_some()).map(|l| l.number));
             c = c.child(note("real-land-held", format!("Up to gh-{number} they land all at once or not at all. Held: {held}."), p));

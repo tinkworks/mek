@@ -3258,6 +3258,17 @@ mod server {
             let and = if url.contains('?') { '&' } else { '?' };
             assert_eq!(Page::parse(&format!("https://mek.example{url}{and}tab=1#x")), page);
         }
+        // An address made before `gh-` leads to the same screen, and is written the new way.
+        for (old, new) in [
+            ("/app/octo/repo/pulls/7", "/app/octo/repo/pulls/gh-7"),
+            ("/app/octo/repo/pulls/7/checks", "/app/octo/repo/pulls/gh-7/checks"),
+            ("/app/octo/repo/pulls/7/diff?path=a&page=2", "/app/octo/repo/pulls/gh-7/diff?path=a&page=2"),
+            ("/app/octo/repo/issues/7", "/app/octo/repo/issues/gh-7"),
+            ("/app/octo/repo/milestones/3?state=closed", "/app/octo/repo/milestones/gh-3?state=closed"),
+        ] {
+            assert_eq!(Page::parse(old), Page::parse(new), "{old}");
+            assert_eq!(Page::parse(old).url(), new);
+        }
         for other in
             ["/app", "/app/search", "/app/octo/repo/runs/x", "/app/octo/a%20b", "/app/octo/repo/nothing", "/elsewhere"].into_iter().chain([
                 "/app/octo/repo/pulls/x",
@@ -3759,7 +3770,7 @@ mod server {
         assert!(rt.find("real-older").is_none());
 
         press(&mut rt, "pull-7");
-        assert_eq!(rt.state.urls.last(), Some(&(true, "/app/octo/repo/pulls/7".to_owned())));
+        assert_eq!(rt.state.urls.last(), Some(&(true, "/app/octo/repo/pulls/gh-7".to_owned())));
         answer(&mut rt, body(&detail("## Why\n\n[a](http://x) <img src=x>")));
         let drawn = texts(&rt);
         for said in ["Bump <b>it</b>", "Open, a draft · by dependabot[bot] (bot)", "Has conflicts", "1 commit · 2 files · +10 -3"] {
@@ -3768,7 +3779,7 @@ mod server {
         assert!(drawn.contains("Why") && drawn.contains("[a](http://x) <img src=x>"), "as text: {drawn}");
 
         press(&mut rt, "real-checks");
-        assert_eq!(rt.state.urls.last(), Some(&(true, "/app/octo/repo/pulls/7/checks".to_owned())));
+        assert_eq!(rt.state.urls.last(), Some(&(true, "/app/octo/repo/pulls/gh-7/checks".to_owned())));
         let others = vec![check("safe", Some("https://ci.example/1")), check("unsafe", Some("javascript:alert(1)")), check("bare", None)];
         answer(&mut rt, body(&checks(others)));
         assert!(texts(&rt).contains("timed out") && rt.find("real-truncated").is_some());
@@ -3904,7 +3915,7 @@ mod server {
         assert_eq!(rows, ["issue-9", "issue-7", "issue-5"]);
 
         press(&mut rt, "issue-7");
-        assert_eq!(rt.state.urls.last(), Some(&(true, "/app/octo/repo/issues/7".to_owned())));
+        assert_eq!(rt.state.urls.last(), Some(&(true, "/app/octo/repo/issues/gh-7".to_owned())));
         let mut full = issue(7, "a <b>bug</b>");
         full.blocked_by = vec!["#3".into(), "octo/other#4".into()];
         full.comments = 2;
@@ -3976,7 +3987,7 @@ mod server {
         answer(&mut rt, body(&page(&[7], None)));
         assert!(rt.find("issue-7").is_some() && rt.find("real-older").is_none());
         press(&mut rt, "real-issue-state");
-        assert_eq!(rt.state.urls.last(), Some(&(true, "/app/octo/repo/milestones/2?state=closed".to_owned())));
+        assert_eq!(rt.state.urls.last(), Some(&(true, "/app/octo/repo/milestones/gh-2?state=closed".to_owned())));
     }
 
     #[test]
@@ -4069,7 +4080,7 @@ mod server {
         let mut rt = open_at((1440.0, 900.0), Page::Pull { repo: "octo/repo".into(), number: 7 });
         answer(&mut rt, body(&detail("")));
         press(&mut rt, "real-changed");
-        assert_eq!(rt.state.urls.last(), Some(&(true, "/app/octo/repo/pulls/7/files".to_owned())));
+        assert_eq!(rt.state.urls.last(), Some(&(true, "/app/octo/repo/pulls/gh-7/files".to_owned())));
         answer(&mut rt, body(&files(HEAD, 1, &["README.md"], Some("2"))));
         assert!(rt.find("real-moved").is_none() && texts(&rt).contains("1 of 3 changed"));
         press(&mut rt, "real-older");
@@ -4078,7 +4089,7 @@ mod server {
 
         press(&mut rt, "changed-src/a b.rs");
         assert_eq!(real(&rt).page, diff_page(), "with the page that listed it");
-        let url = "/app/octo/repo/pulls/7/diff?path=src/a%20b.rs&page=2";
+        let url = "/app/octo/repo/pulls/gh-7/diff?path=src/a%20b.rs&page=2";
         assert_eq!(rt.state.urls.last(), Some(&(true, url.to_owned())));
         assert_eq!(Page::parse(url), diff_page(), "a reload opens it again");
         answer(&mut rt, body(&patch("src/a b.rs", Some(PATCH), None)));
@@ -4205,7 +4216,7 @@ mod server {
         let mut rt = open_at((1440.0, 900.0), Page::Pull { repo: "octo/repo".into(), number: 7 });
         answer(&mut rt, body(&detail("")));
         press(&mut rt, "real-conversation");
-        assert_eq!(rt.state.urls.last(), Some(&(true, "/app/octo/repo/pulls/7/conversation".to_owned())));
+        assert_eq!(rt.state.urls.last(), Some(&(true, "/app/octo/repo/pulls/gh-7/conversation".to_owned())));
         let review = wire::Review {
             id: 9,
             author: wire::Author { login: "lint[bot]".into(), bot: true },
@@ -4585,7 +4596,7 @@ mod server {
         assert_eq!(real(&rt).requests.last(), Some(&wire::pull_stack("octo/repo", 7)));
         answer(&mut rt, body(&green_stack()));
         let said = texts(&rt);
-        for line in ["gh-9 layer 9", "green · 2 of 4 jobs reused · head 7012345 · on five", "They land on main", "mek pr land 7"] {
+        for line in ["gh-9 layer 9", "green · 2 of 4 jobs reused · head 7012345 · on five", "They land on main", "mek pr land gh-7"] {
             assert!(said.contains(line), "{line}: {said}");
         }
         let top = |rt: &Runtime<State>, key: &str| rect(rt, key).expect("drawn")[1];
@@ -4754,7 +4765,7 @@ mod server {
 
         let mut rt = signed_in_pull((1440.0, 900.0));
         hit(&mut rt, "real-conversation");
-        rt.update(|s, tx| on_url(s, "/app/octo/repo/pulls/7", tx));
+        rt.update(|s, tx| on_url(s, "/app/octo/repo/pulls/gh-7", tx));
         settle(&mut rt);
         check(&mut rt, "Back");
     }

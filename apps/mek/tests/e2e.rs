@@ -3362,39 +3362,39 @@ async fn checks_the_pull_of_the_branch(s: &mek_testkit::Scratch, server: &str, b
     };
     git(&work, &["remote", "add", "origin", &url("o/r")]);
     let (code, said) = find(&[]);
-    assert!(code == Some(0) && said.contains("For #7: From main\n") && said.contains("Sent 1 answer for #7"), "{said}");
+    assert!(code == Some(0) && said.contains("For gh-7: From main\n") && said.contains("Sent 1 answer for gh-7"), "{said}");
 
     // A branch made from another's follows it, and is pushed under its own name.
     git(&work, &["update-ref", "refs/remotes/origin/part-1", "HEAD"]);
     git(&work, &["checkout", "-q", "-b", "part-2", "origin/part-1"]);
     let (code, said) = find(&[]);
-    assert!(code == Some(2) && said.contains("part-2 has no open pull request in o/r") && !said.contains("#8"), "{said}");
+    assert!(code == Some(2) && said.contains("part-2 has no open pull request in o/r") && !said.contains("gh-8"), "{said}");
 
     // One that goes to another branch than the files were merged with.
     git(&work, &["checkout", "-q", "-b", "part-1", "origin/part-1"]);
     let (code, said) = find(&[]);
     assert!(
-        code == Some(3) && said.contains("#8 goes to part-0, and these files are merged with origin/main") && !said.contains("passed"),
+        code == Some(3) && said.contains("gh-8 goes to part-0, and these files are merged with origin/main") && !said.contains("passed"),
         "{said}"
     );
     git(&work, &["update-ref", "refs/remotes/origin/part-0", base]);
     git(&work, &["commit", "-q", "--allow-empty", "-m", "main moved"]);
     git(&work, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
-    // A receipt is for one pull request: those sent for #7 don't do.
+    // A receipt is for one pull request: those sent for gh-7 don't do.
     let (code, said) = find(&["--base", "origin/part-0", "--fresh"]);
-    assert!(code == Some(0) && said.contains("Sent 1 answer for #8"), "{said}");
+    assert!(code == Some(0) && said.contains("Sent 1 answer for gh-8"), "{said}");
     git(&work, &["update-ref", "refs/remotes/origin/main", base]);
 
     // One that goes to a branch without a pull request: mek runs nothing for it.
     git(&work, &["update-ref", "refs/remotes/origin/dev", base]);
     git(&work, &["checkout", "-q", "-b", "lone"]);
     let (code, said) = find(&["--base", "origin/dev"]);
-    assert!(code == Some(3) && said.contains("#4 goes to dev, which is neither") && !said.contains("Sent"), "{said}");
+    assert!(code == Some(3) && said.contains("gh-4 goes to dev, which is neither") && !said.contains("Sent"), "{said}");
 
-    // `gh pr checkout` of a fork's: it follows the pull request's ref, or the fork by its URL. #9 is somebody else's.
+    // `gh pr checkout` of a fork's: it follows the pull request's ref, or the fork by its URL. gh-9 is somebody else's.
     let elsewhere = |want: &str| {
         let (code, said) = find(&[]);
-        assert!(code == Some(2) && said.contains(want) && said.contains("--pr N") && !said.contains("#9"), "{said}");
+        assert!(code == Some(2) && said.contains(want) && said.contains("--pr gh-N") && !said.contains("gh-9"), "{said}");
     };
     git(&work, &["checkout", "-q", "-b", "patch-1"]);
     git(&work, &["config", "branch.patch-1.remote", "origin"]);
@@ -3483,14 +3483,14 @@ async fn mek_check_sends_what_passed_and_reuses_it() {
 
     // Answers that wouldn't count: mek is asked first, and no job runs.
     let (code, said) = check(&s, &["--pr", "7", "--server", &server]);
-    assert!(code == Some(3) && said.contains("Nothing run: an answer for #7 wouldn't count, as the repository's `trust`"), "{said}");
+    assert!(code == Some(3) && said.contains("Nothing run: an answer for gh-7 wouldn't count, as the repository's `trust`"), "{said}");
     assert!(!said.contains("passed"), "{said}");
     set(mek_settings::Key::Trust, "local").await;
     // The inputs are those of jobs that see these packages.
     set(mek_settings::Key::Packages, "nasm").await;
     let (code, said) = check(&s, &["--pr", "7", "--server", &server]);
     assert_eq!(code, Some(0), "{said}");
-    assert!(said.contains("2 passed in") && said.contains("Sent 2 answers for #7"), "{said}");
+    assert!(said.contains("2 passed in") && said.contains("Sent 2 answers for gh-7"), "{said}");
 
     // The server has them: a job with the same inputs takes one, and only in that pull request.
     let store = mek_git::Store::new(s.join("git"));
