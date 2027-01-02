@@ -8,7 +8,7 @@ isn't split is a step of one half. A new test needs no job and no step.
 
 | Job | What |
 | --- | --- |
-| `rust` | in two halves: every test, the data-layer tests on Postgres 17 and Valkey 8; in the first, the app's tests (`app/`) |
+| `rust` | in two halves: every test, the app's (`app/`) among them, and the data-layer tests on Postgres 17 and Valkey 8 |
 | `lint` | rustfmt, clippy (default and all features), docs |
 | `policy` | what compiles nothing: workflows, shell scripts, spelling, links, `unsafe`, `repo-rules.toml`, new migrations ([below](#migrations)), `cargo deny` (with RustSec advisories), `cargo shear`, tlala on the TLA+ specs and the core-Lean proof |
 | `ci` | red unless each check the plan needs passed (`ci-verdict result`). The one check to require |

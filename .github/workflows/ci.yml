@@ -135,18 +135,19 @@ jobs:
           PINNED_DIR: ${{ runner.temp }}/tools
           PBT_SEED: "20261212"
           PBT_FAILURE_DIR: none
-      # app/ is a workspace of its own, so the steps above don't reach it. It builds into target/, which the save below
-      # keeps, and so in the first half. GitHub's runners only, as every step of this job.
+      # app/ is a workspace of its own, so the steps above don't reach it. Its tests are halved like the others. It builds into
+      # target/, which the first half saves below.
       - name: The app's tests
-        if: matrix.half == 1 && steps.plan.outputs.rust == 'true'
+        if: steps.plan.outputs.rust == 'true'
         # A test named for a run by hand may be the root workspace's: then none runs here, and that passes.
         run: |
-          only=()
-          if [[ -n "$TEST" ]]; then only=(-E "$TEST" --no-tests=pass); fi
+          only=(--partition "hash:$HALF/2")
+          if [[ -n "$TEST" ]]; then only+=(-E "$TEST" --no-tests=pass); fi
           scripts/leak-check.sh scripts/ci/ci-setup.sh recover -- cargo nextest run --locked --manifest-path app/Cargo.toml \
             --target-dir target --config-file .config/nextest.toml --profile ci "${only[@]}"
         env:
           TEST: ${{ inputs.test }}
+          HALF: ${{ matrix.half }}
           CARGO_PROFILE_DEV_DEBUG: "false"
           PBT_SEED: "20261212"
           PBT_FAILURE_DIR: none
