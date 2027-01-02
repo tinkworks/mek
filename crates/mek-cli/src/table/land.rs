@@ -23,7 +23,8 @@ use std::time::Duration;
 const TRIES: usize = 5;
 const PAUSE: Duration = Duration::from_secs(3);
 
-const NUMBER: Param = Param { name: "number", kind: Kind::Number, need: Need::Always, help: "A pull request of the stack." };
+const NUMBER: Param =
+    Param { name: "number", kind: Kind::GitHub, need: Need::Always, help: "A pull request of the stack: `gh-12`, or `12`." };
 
 const FIELDS: &[&str] = &["forksAbove", "into", "landed", "layers", "note", "verdict"];
 
@@ -183,7 +184,7 @@ fn pr_land(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Error>> {
         let steps = match plan(&stack, top, &verdicts) {
             Ok(steps) => steps,
             Err(held) => {
-                let numbers: Vec<String> = held.iter().map(|n| format!("#{n}")).collect();
+                let numbers: Vec<String> = held.iter().map(|n| format!("gh-{n}")).collect();
                 let note = format!("nothing landed: {} may not land yet", numbers.join(", "));
                 let verdict = if overall(&layers) == Verdict::Red { Verdict::Red } else { Verdict::Pending };
                 return Ok(view(layers, verdict, false, Some(note)));
@@ -237,9 +238,9 @@ fn pr_land(ctx: &Context, p: Params) -> BoxFut<'_, Result<Answer, Error>> {
 
 /// What a failure at `step` means, after `done` landed.
 fn stopped(done: &[Step], step: &Step, error: &str) -> String {
-    let landed: Vec<String> = done.iter().map(|s| format!("#{}", s.number)).collect();
+    let landed: Vec<String> = done.iter().map(|s| format!("gh-{}", s.number)).collect();
     let landed = if landed.is_empty() { "nothing landed".to_owned() } else { format!("{} landed", landed.join(", ")) };
-    format!("{landed}; #{} didn't: {error}", step.number)
+    format!("{landed}; gh-{} didn't: {error}", step.number)
 }
 
 impl StackView {
@@ -251,7 +252,7 @@ impl StackView {
                 Some(merged) => format!("landed as {}", merged.as_str().get(..7).unwrap_or(merged.as_str())),
                 None => layer.verdict.word().to_owned(),
             };
-            out.push_str(&format!("  #{} {state}, at {commit}: {}\n", layer.number, layer.title.as_str()));
+            out.push_str(&format!("  gh-{} {state}, at {commit}: {}\n", layer.number, layer.title.as_str()));
             if let (Some(hold), None) = (layer.hold, &layer.merged) {
                 out.push_str(&format!("    {hold}\n"));
             }

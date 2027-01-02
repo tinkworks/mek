@@ -126,7 +126,7 @@ pub(crate) async fn pulls(
 
 /// The pull request's number that the path names.
 fn pull_number(text: &str) -> Result<u64, Response> {
-    number(text).ok_or_else(|| why(&Refused::Missing))
+    wire::github_number(text).ok_or_else(|| why(&Refused::Missing))
 }
 
 pub(crate) async fn pull(

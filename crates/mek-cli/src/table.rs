@@ -14,6 +14,7 @@ use crate::model::{Checks, Filter, Job, Run, State, Verdict};
 use crate::text::Text;
 use crate::wait::{Sleep, finished};
 use mek_core::clock::SharedClock;
+use mek_ux::wire::github_number;
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 use std::time::Duration;
@@ -41,6 +42,8 @@ pub enum Safety {
 pub enum Kind {
     /// A number from 1.
     Number,
+    /// The number of GitHub's issue or pull request: `gh-12`, or `12` (docs/issues.md, "Numbers").
+    GitHub,
     Text,
     /// A full commit id. GitHub answers a short one with an empty list.
     Commit,
@@ -57,6 +60,7 @@ impl Kind {
     pub(crate) fn read(self, text: &str) -> Result<Value, String> {
         let value = match self {
             Kind::Number => text.parse::<u64>().map(Value::from).map_err(|_| self.expects().to_owned())?,
+            Kind::GitHub => github_number(text).map(Value::from).ok_or_else(|| self.expects().to_owned())?,
             Kind::Seconds => mek_core::stats::parse_duration(text).map(|d| d.as_secs().into()).ok_or("not a time: try 90s, 30m or 2h")?,
             Kind::Text | Kind::Commit | Kind::Repository => Value::from(text),
             Kind::Switch => Value::from(text == "true"),
@@ -67,6 +71,7 @@ impl Kind {
     fn check(self, value: &Value) -> Result<(), String> {
         let ok = match self {
             Kind::Number => value.as_u64().is_some_and(|n| n > 0),
+            Kind::GitHub => value.as_u64().map_or_else(|| value.as_str().and_then(github_number).is_some(), |n| n > 0),
             Kind::Seconds => value.is_u64(),
             Kind::Text => value.as_str().is_some_and(|s| !s.is_empty()),
             Kind::Commit => value.as_str().is_some_and(is_commit),
@@ -79,6 +84,7 @@ impl Kind {
     fn expects(self) -> &'static str {
         match self {
             Kind::Number => "not a number from 1",
+            Kind::GitHub => "not a number of GitHub's, as gh-12",
             Kind::Seconds => "not a number of seconds",
             Kind::Text => "not a text",
             Kind::Commit => "not a full commit id, of 40 hex digits",
@@ -90,6 +96,8 @@ impl Kind {
     fn schema(self) -> Value {
         match self {
             Kind::Number => json!({"type": "integer", "minimum": 1}),
+            // `minimum` is for an integer and `pattern` for a string.
+            Kind::GitHub => json!({"type": ["integer", "string"], "minimum": 1, "pattern": "^(gh-)?[1-9][0-9]*$"}),
             Kind::Seconds => json!({"type": "integer", "minimum": 0}),
             Kind::Commit => json!({"type": "string", "pattern": "^([0-9a-fA-F]{40}|[0-9a-fA-F]{64})$"}),
             Kind::Text | Kind::Repository => json!({"type": "string"}),
@@ -296,7 +304,7 @@ pub static OPERATIONS: &[Operation] = &[
         command: ("pr", "checks"),
         help: "List the checks on a pull request's newest commit, and whether all that have to come are there and green.",
         safety: Safety::ReadOnly,
-        params: &[Param { name: "number", kind: Kind::Number, need: Need::Always, help: "The pull request's number." }],
+        params: &[Param { name: "number", kind: Kind::GitHub, need: Need::Always, help: "The pull request: `gh-12`, or `12`." }],
         fields: &[
             "blocked",
             "checks",
@@ -546,7 +554,8 @@ pub(crate) struct Params(Map<String, Value>);
 
 impl Params {
     fn number(&self, name: &str) -> Option<u64> {
-        self.0.get(name)?.as_u64()
+        let value = self.0.get(name)?;
+        value.as_u64().or_else(|| value.as_str().and_then(github_number))
     }
 
     fn text(&self, name: &str) -> Option<String> {
