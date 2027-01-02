@@ -17,13 +17,13 @@ doctest = false
 workspace = true
 
 [features]
-postgres = ["mek-db/postgres"]
+postgres = ["dep:mek-db", "mek-db/postgres"]
 # `mek_jobs::conformance`: the Store contract suite, for running against other stores (e2e).
 conformance = []
 
 [dependencies]
 mek-core.workspace = true
-mek-db.workspace = true
+mek-db = { workspace = true, optional = true }
 prometheus-client.workspace = true
 ring.workspace = true
 serde.workspace = true
