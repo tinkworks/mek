@@ -8,7 +8,7 @@ isn't split is a step of one half. A new test needs no job and no step.
 
 | Job | What |
 | --- | --- |
-| `rust` | in two halves: every test, the data-layer tests on Postgres 17 and Valkey 8 |
+| `rust` | in two halves: every test, the app's (`app/`) among them, and the data-layer tests on Postgres 17 and Valkey 8 |
 | `lint` | rustfmt, clippy (default and all features), docs |
 | `policy` | what compiles nothing: workflows, shell scripts, spelling, links, `unsafe`, `repo-rules.toml`, new migrations ([below](#migrations)), `cargo deny` (with RustSec advisories), `cargo shear`, tlala on the TLA+ specs and the core-Lean proof |
 | `ci` | red unless each check the plan needs passed (`ci-verdict result`). The one check to require |
@@ -126,6 +126,9 @@ Only a push to main saves, after everything passed, and only what ci-setup didn'
 - **The dependencies**, keyed on `rust-toolchain.toml`, `Cargo.lock`, every `Cargo.toml` and
   `.cargo/config.toml`. When one of them changes, but not the toolchain, a run starts from the nearest entry,
   and main saves a new one, for each of the two jobs (the first half of `rust`). mek's own crates are cleaned out first: they change with every merge.
+
+The app is a workspace of its own that builds into the same `target/`, so the `rust` entry has its dependencies too. Its
+`app/Cargo.lock` is not in the key: after a change to it alone, each run builds what changed until a new entry is saved.
 
 A new entry keeps the crates that the last one had, so it grows until the toolchain changes
 ([ci-setup#17](https://github.com/tinkworks/ci-setup/issues/17)). To start over, delete the entries:
