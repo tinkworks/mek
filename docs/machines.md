@@ -671,14 +671,20 @@ name and the manifest have the rest, and much of that again:
 | Line | What it is | Why |
 | --- | --- | --- |
 | the format | a version number of mek's own | raising it drops every set at once |
-| `config` | every `rust-toolchain(.toml)` and `.cargo/config(.toml)` of the repository, by git's blob ids | `native` in one means no set, neither saved nor taken |
+| `config` | every `rust-toolchain(.toml)` and `.cargo/config(.toml)` of the repository, by git's blob ids | what they may say at all is below |
 | `lock` | every `Cargo.lock` and `Cargo.toml`, the same way | with its checksums, patches and profiles |
 | `image` | the Dockerfile, the pinned tools (cargo-llvm-cov, nextest), toolchains and packages, and the packages the job sees | mek's server can tell it before a machine starts |
-| `system` | the machine's own list of installed packages and their versions (`dpkg`'s) | the image's recipe pins no version of the C compiler, linker, libc, cmake or pkg-config, and `ring` compiles C |
+| `system` | the machine's own list of installed packages and their versions (`dpkg`'s) | the image's recipe (`image`) pins no version of the C compiler, linker, libc, cmake or pkg-config, and `ring` compiles C |
 | `compiler` | `rustc -vV` and `cargo -vV`, which name their commits | a channel such as `stable` moves |
-| `place` | the whole environment of the command, and the path of `target/` | build scripts read `CC` or `CFLAGS` without saying so, and write paths down. mek clears the environment and sets the same for both jobs; `CARGO_HOME`, `HOME` and the checkout are in it |
-| `cpu` | the architecture, and the processor's model and flags from `/proc/cpuinfo` | a build script can look at the machine, and Fly's hosts differ. How often that is a miss, the trial shows |
+| `place` | the whole environment of the command, and the path of `target/` | build scripts read `CC` or `CFLAGS` without saying so, and write paths down. mek clears the environment and sets the same for both jobs; `CARGO_HOME`, `HOME` and the checkout are in it. One that asks for `native` code or names a file of the repository means no set |
+| `cpu` | the architecture, and the processor's flags from `/proc/cpuinfo`, which have to be equal; not its model | a build script can look at the machine, and Fly's hosts differ. How often that is a miss, the trial shows |
+| `source` | where cargo has the registry's crates from: crates.io, or what mek's own configuration in the job's home puts in its place | cargo unpacks the crates in a directory named by it, and would compile them all again |
 
+- **The repository's cargo configuration** can change what is compiled without cargo or the manifest seeing it: a changed file of a vendored
+  source (`[source]`, `paths`) compiles nothing again, `include` reads files of any name, and a build script may read a file that `[env]` names. So only keys known to be harmless
+  may be in it, without a path in their values (`apps/mek/src/cmd/job/harmless.rs`). Any other key means no set, neither saved nor taken, and the log names it.
+- **The image's digest isn't a line:** each deploy of mek builds the image anew under a tag of its own, so main would compile again after every deploy. What is in
+  the image and matters here is in `image`, `system` and `compiler`.
 - **Another `Cargo.lock`:** `lock` is a line of its own, so taking main's newest set for another lockfile would change who takes a set and not what is stored. It is a
   second step behind its own switch, and isn't built.
 - **What the wrapper does:** clippy's driver comes with the compiler's commit. `cargo llvm-cov` is pinned in the image, and its `llvm-cov-target` is part of the
@@ -686,10 +692,13 @@ name and the manifest have the rest, and much of that again:
 
 Restoring, beside the source and the fetch phase:
 
-- Each part's SHA-256 (of the tar in it) is in the manifest, as is the job that made it, so parts of two sets never mix. The parts are unpacked as they arrive, by the job's user, into a
+- Each part's SHA-256 (of the tar in it) is in the manifest, as is the job that made it, so parts of two sets never mix. Main first puts a manifest that says there is no set, then the parts, then the new manifest. The parts are unpacked as they arrive, by the job's user, into a
   directory of their own. Nothing of them is used until every hash, every length and every line agrees. Hashing before unpacking would need the whole set on the disk twice.
-- Only plain files and directories that are a dependency's may be in it: a link, a path outside `target/` or a crate of the repository refuses all of it. Then the
-  directory becomes `target/` by one rename. Whatever fails, all that came is deleted.
+- mek reads each tar on its way to the program that unpacks it, and judges a header before it goes on (`crates/mek-machines/src/plain_tar.rs`): only plain files and
+  directories, no path outside `target/`, no path twice in all the parts, no special mode bits, no header that two readers of tar could take for different things. It counts bytes
+  and files as they come and stops at the limit. The directory is one only the job's user can open, and none of the repository's code has run by then.
+- Once it is unpacked, anything that isn't a dependency's, such as a crate of the repository, refuses all of it. A name that the repository's own crate and one from a registry share is
+  in no set. Then the directory becomes `target/` by one rename. Whatever fails, all that came is deleted.
 - The download ends after 4 s plus a second for each 20 MB.
 
 **The trial** runs for the first attempt of a pull request's own job, after it, one at a time, on a clean machine, and costs about that job's price again. Without a

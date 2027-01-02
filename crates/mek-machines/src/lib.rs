@@ -38,6 +38,7 @@ pub mod job;
 pub mod ledger;
 pub mod money;
 pub mod net;
+pub mod plain_tar;
 pub mod provider;
 pub mod runner;
 pub mod slots;

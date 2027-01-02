@@ -17,6 +17,9 @@ use crate::store::Bucket;
 /// Changes when what a set holds, how it is packed or what it is named by changes.
 const FORMAT: &str = "mek built 1";
 
+/// The file in each part that says which set it is of: this, then the part's number.
+pub const MADE: &str = "mek-built-";
+
 /// The most a set may be, packed: past it nothing is saved, and a job takes none.
 pub const MAX_PACKED: u64 = 600 << 20;
 
@@ -145,17 +148,20 @@ pub struct Machine {
     pub compiler: String,
     /// The environment that cargo and the build scripts see, and the path of `target/`, which they write down.
     pub place: String,
-    /// The processor: a build script can look at it.
+    /// The kind of processor and what it can do: a build script can look at it.
     pub cpu: String,
+    /// Where cargo has the registry's crates from: crates.io, or what mek's own configuration puts in its place. Cargo unpacks
+    /// them in a directory named by it.
+    pub source: String,
 }
 
-/// What `/proc/cpuinfo` says of the kind of processor, without what differs between its cores or from one moment to the next.
+/// What `/proc/cpuinfo` says a processor can do, and its architecture. Not its model: two with the same instructions compile
+/// the same.
 #[must_use]
 pub fn cpu(cpuinfo: &str) -> String {
-    let kind = ["vendor_id", "cpu family", "model", "model name", "stepping", "flags", "Features", "CPU implementer", "CPU part"];
-    let of_kind = |line: &&str| line.split_once(':').is_some_and(|(name, _)| kind.contains(&name.trim()));
-    let lines: std::collections::BTreeSet<&str> = cpuinfo.lines().filter(of_kind).collect();
-    sha256(format!("{} {lines:?}", std::env::consts::ARCH).as_bytes())
+    let flags = cpuinfo.lines().filter_map(|line| line.split_once(':')).filter(|(name, _)| ["flags", "Features"].contains(&name.trim()));
+    let flags: std::collections::BTreeSet<&str> = flags.flat_map(|(_, flags)| flags.split_whitespace()).collect();
+    sha256(format!("{} {flags:?}", std::env::consts::ARCH).as_bytes())
 }
 
 /// One archive of a set.
@@ -180,8 +186,10 @@ pub struct Manifest {
 
 impl Made {
     fn text(&self) -> String {
-        let Made { files: Files { config, lock }, image, machine: Machine { system, compiler, place, cpu } } = self;
-        format!("{FORMAT}\nconfig {config}\nlock {lock}\nimage {image}\nsystem {system}\ncompiler {compiler}\nplace {place}\ncpu {cpu}\n")
+        let Made { files: Files { config, lock }, image, machine: Machine { system, compiler, place, cpu, source } } = self;
+        format!(
+            "{FORMAT}\nconfig {config}\nlock {lock}\nimage {image}\nsystem {system}\ncompiler {compiler}\nplace {place}\ncpu {cpu}\nsource {source}\n"
+        )
     }
 
     /// What differs between this and `other`, by name; empty: a job with one may take the set of the other.
@@ -195,6 +203,7 @@ impl Made {
             ("the compiler or cargo", &self.machine.compiler, &other.machine.compiler),
             ("the environment or the path", &self.machine.place, &other.machine.place),
             ("the processor", &self.machine.cpu, &other.machine.cpu),
+            ("the source of the crates", &self.machine.source, &other.machine.source),
         ];
         pairs.into_iter().filter(|(_, a, b)| a != b).map(|(name, _, _)| name).collect()
     }
@@ -249,7 +258,13 @@ impl Manifest {
             value.map(str::to_owned).ok_or_else(|| format!("the manifest has no `{name}`"))
         };
         let files = Files { config: line("config")?, lock: line("lock")? };
-        let machine = Machine { system: line("system")?, compiler: line("compiler")?, place: line("place")?, cpu: line("cpu")? };
+        let machine = Machine {
+            system: line("system")?,
+            compiler: line("compiler")?,
+            place: line("place")?,
+            cpu: line("cpu")?,
+            source: line("source")?,
+        };
         let made = Made { files, image: line("image")?, machine };
         let part = |line: &str| {
             let (packed, rest) = line.strip_prefix("part ")?.split_once(' ')?;
@@ -291,7 +306,7 @@ mod tests {
 
     fn machine() -> Machine {
         let of = |name: &str| name.to_owned();
-        Machine { system: of("s"), compiler: of("r"), place: of("p"), cpu: of("u") }
+        Machine { system: of("s"), compiler: of("r"), place: of("p"), cpu: of("u"), source: of("c") }
     }
 
     fn manifest(parts: &[(u64, u64)]) -> Manifest {
@@ -323,7 +338,7 @@ mod tests {
 
     #[test]
     fn every_line_counts() {
-        let change: [&dyn Fn(&mut Made); 7] = [
+        let change: [&dyn Fn(&mut Made); 8] = [
             &|m| m.files.config.push('x'),
             &|m| m.files.lock.push('x'),
             &|m| m.image.push('x'),
@@ -331,6 +346,7 @@ mod tests {
             &|m| m.machine.compiler.push('x'),
             &|m| m.machine.place.push('x'),
             &|m| m.machine.cpu.push('x'),
+            &|m| m.machine.source.push('x'),
         ];
         assert_eq!(made().differs(&made()), Vec::<&str>::new());
         for change in change {
@@ -364,12 +380,12 @@ mod tests {
     }
 
     #[test]
-    fn a_processor_is_its_model_and_flags_and_not_its_cores_or_clock() {
+    fn a_processor_is_what_it_can_do_and_not_its_model_or_clock() {
         let info = "processor\t: 0\nmodel name\t: One\ncpu MHz\t\t: 2400.1\nflags\t\t: sse avx\n";
         let more = format!("{info}\n{}", info.replace(": 0", ": 1").replace("2400.1", "3100.9"));
         assert_eq!(cpu(info), cpu(&more));
         assert_ne!(cpu(info), cpu(&info.replace("avx", "avx avx512f")));
-        assert_ne!(cpu(info), cpu(&info.replace("One", "Two")));
+        assert_eq!(cpu(info), cpu(&info.replace("One", "Two").replace("sse avx", "avx sse")));
     }
 
     /// As `git hash-object` says.

@@ -2394,7 +2394,15 @@ async fn mek_job_takes_mains_compiled_dependencies_only_as_its_own_would_be() {
     jobs.refused("bbbbbb03", "other", "", "the machine's image").await;
     jobs.refused("bbbbbb04", "i", "echo '# more' >> Cargo.toml &&", "Cargo.lock or a manifest").await;
     jobs.refused("bbbbbb05", "i", "mkdir -p .cargo && echo '# more' > .cargo/config.toml &&", "cargo's configuration").await;
-    jobs.refused("bbbbbb06", "i", "mkdir -p .cargo && echo '# native' > .cargo/config.toml &&", "this machine's own processor").await;
+    // Each can change what is compiled and neither cargo nor the manifest would see it.
+    for (id, config) in [
+        ("bbbbbb06", "[source.x]\\ndirectory = \\\"vendor\\\""),
+        ("bbbbbb07", "include = \\\"other.toml\\\""),
+        ("bbbbbb08", "[env]\\nA = { value = \\\"a\\\", relative = true }"),
+    ] {
+        let more = format!("mkdir -p .cargo ../none && touch .cargo/other.toml && printf \"{config}\\n\" > .cargo/config.toml &&");
+        jobs.refused(id, "i", &more, "can change what is compiled unseen").await;
+    }
     let newer = format!(
         "(cd '{}' && echo newer > input && git -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -qam two) && cargo update -q dep &&",
         jobs.scratch.join("dep").display()
@@ -2406,6 +2414,7 @@ async fn mek_job_takes_mains_compiled_dependencies_only_as_its_own_would_be() {
         ("bbbbbb12", "compiler ", "the compiler or cargo"),
         ("bbbbbb13", "place ", "the environment or the path"),
         ("bbbbbb14", "cpu ", "the processor"),
+        ("bbbbbb15", "source ", "the source of the crates"),
     ] {
         jobs.put("set.manifest", text.replace(line, &format!("{line}0")).into_bytes());
         jobs.refused(id, "i", "", why).await;
@@ -2417,7 +2426,7 @@ async fn mek_job_takes_mains_compiled_dependencies_only_as_its_own_would_be() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mek_job_takes_nothing_of_a_broken_or_hostile_set() {
-    use mek_machines::built::{NO_SET, sha256};
+    use mek_machines::built::sha256;
     let jobs = BuiltJobs::new("mek-job-built-bad").await;
     let saved = jobs.saved("user", "cccccc01").await;
     let (text, part) = (String::from_utf8(saved["set.manifest"].to_vec()).expect("text"), saved["set.0"].to_vec());
@@ -2446,9 +2455,10 @@ async fn mek_job_takes_nothing_of_a_broken_or_hostile_set() {
         ("cccccc06", format!("ln -s /etc/hosts target/link; {pack} *"), 0, "is a link or no file"),
         ("cccccc07", format!("echo x > target/one; ln target/one target/two; {pack} *"), 0, "is a link or no file"),
         ("cccccc08", format!("mkdir -p target/debug/build/user; echo x > target/debug/build/user/x; {pack} *"), 0, "isn't a dependency's"),
-        ("cccccc09", format!("echo x > ../escaped; {pack} * ../escaped; rm ../escaped"), 0, NO_SET),
-        ("cccccc10", escape, 0, NO_SET),
+        ("cccccc09", format!("echo x > ../escaped; {pack} * ../escaped; rm ../escaped"), 0, "isn't a path in target/"),
+        ("cccccc10", escape, 0, "is a link or no file"),
         ("cccccc11", format!("{pack} *"), 512, "more than it may"),
+        ("cccccc12", format!("echo x > target/x; {pack} *; tar -rf ../new.tar target/x"), 0, "is in it twice"),
     ] {
         std::fs::write(jobs.scratch.join("part.zst"), &part).expect("a part");
         jobs.shell(&format!(

@@ -39,6 +39,7 @@ mod crates;
 mod egress;
 mod fetching;
 mod handoff;
+mod harmless;
 mod incremental;
 mod memory;
 mod overlay;

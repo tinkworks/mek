@@ -12,8 +12,9 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
-use mek_machines::built::{Counts, Files, Machine, Made, Manifest, NO_SET, PARTS, PartOf, blob_id, compiled, counts, cpu, sha256};
+use mek_machines::built::{Counts, Files, MADE, Machine, Made, Manifest, NO_SET, PARTS, PartOf, blob_id, compiled, counts, cpu, sha256};
 use mek_machines::job::{Ending, Spec};
+use mek_machines::plain_tar::Seen;
 
 use super::beside::{Stop, Whole, hashed, only_files, unpack_into};
 use super::fetching::{CRATES_MANIFEST, config, heard, listen, mb, put, read_manifest, say};
@@ -29,9 +30,6 @@ const SLOWEST: u64 = 20_000_000;
 
 /// curl's limits for main's upload, which only its own job waits for.
 const PUT: &str = "connect-timeout = 5\nspeed-limit = 1000000\nspeed-time = 10\nmax-time = 120\nretry = 0\n";
-
-/// The file in a part that says which set it is of, followed by the part's number.
-const MADE: &str = "mek-built-";
 
 /// How deep below `target/` a profile's directory is: `llvm-cov-target/<triple>/<profile>`.
 const DEPTH: usize = 3;
@@ -62,17 +60,19 @@ pub(super) fn coming(spec: &Spec, work: &Path, scratch: &Path, host: &Host) -> O
         let set = Manifest::read(&text).map_err(anyhow::Error::msg)?;
         anyhow::ensure!(set.parts.len() <= level.parts.len(), "the manifest names parts that have no URL");
         remove_any(&to)?;
-        std::fs::create_dir_all(&to).with_context(|| format!("making {}", to.display()))?;
+        // The job's user alone can open it.
+        make_private(&to)?;
         if as_job {
             super::chown_one(&to)?;
         }
         let most = START.saturating_add(Duration::from_secs(set.packed().div_ceil(SLOWEST)));
-        let parts = set.parts.iter().zip(&level.parts).enumerate();
+        let (parts, seen) = (set.parts.iter().zip(&level.parts).enumerate(), Seen::default());
         let get = |(n, (part, url)): (usize, (&PartOf, &String))| {
             let config = config(&scratch, &format!("set-{n}"), url)?;
             let limits = ["--connect-timeout", "2", "--max-time", &most.as_secs().to_string(), "--max-filesize", &part.packed.to_string()]
                 .map(str::to_owned);
-            let got = unpack_into(&config, &to, &tar, &limits, Some(Whole { bytes: part.unpacked, sha256: &part.sha256 }), &stopped);
+            let got =
+                unpack_into(&config, &to, &tar, &limits, Some(Whole { bytes: part.unpacked, sha256: &part.sha256, seen: &seen }), &stopped);
             let _ = std::fs::remove_file(&config);
             let bytes = got.with_context(|| format!("part {n}"))?;
             anyhow::ensure!(bytes == part.packed, "{bytes} bytes of part {n} came, not the manifest's {}", part.packed);
@@ -100,7 +100,11 @@ pub(super) fn made(spec: &Spec, src: &Path, dir: &Path, t: &Tools<'_>) -> anyhow
     let image = spec.fetch.built.as_ref().map_or_default(|b| b.image.clone());
     // A job that writes main's level has its own, in its home; no build script leaves it in what it makes for others.
     let env: Vec<_> = environment(&spec.env, t.home, None).into_iter().filter(|(name, _)| name != "TMPDIR").collect();
-    anyhow::ensure!(!env.iter().any(|(_, value)| value.contains("=native")), "the environment asks for this machine's own processor");
+    anyhow::ensure!(!env.iter().any(|(_, value)| value.contains("native")), "the environment asks for this machine's own processor");
+    // What cargo compares is the value, not the file it names.
+    let inside = src.to_string_lossy();
+    let named = env.iter().find(|(name, value)| name != "CARGO_TARGET_DIR" && value.contains(&*inside));
+    anyhow::ensure!(named.is_none(), "{} names a file of the repository", named.map_or("", |(name, _)| name));
     let mut versions = String::new();
     for program in ["rustc", "cargo"] {
         versions.push_str(&version(program, dir, &env, t)?);
@@ -111,7 +115,8 @@ pub(super) fn made(spec: &Spec, src: &Path, dir: &Path, t: &Tools<'_>) -> anyhow
         system: sha256(packages(&host("/var/lib/dpkg/status").context("reading the installed packages")?).as_bytes()),
         compiler: sha256(versions.as_bytes()),
         place: sha256(format!("{env:?}\n{}", dir.join("target").display()).as_bytes()),
-        cpu: cpu(&host("/proc/cpuinfo").context("reading the processor's kind")?),
+        cpu: cpu(&host("/proc/cpuinfo").context("reading what the processor can do")?),
+        source: source(&t.home.join(".cargo"))?,
     };
     Ok(Made { files: files(src)?, image, machine })
 }
@@ -128,6 +133,26 @@ fn packages(status: &str) -> String {
     )
 }
 
+/// Where cargo has the registry's crates from, by the configuration in its `home`, which is mek's own.
+fn source(home: &Path) -> anyhow::Result<String> {
+    let mut sources = Vec::new();
+    for name in ["config", "config.toml"] {
+        let config: toml::Table = match std::fs::read_to_string(home.join(name)) {
+            Ok(text) => text.parse().with_context(|| format!("reading cargo's own {name}"))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("reading cargo's own {name}")),
+        };
+        sources.extend(config.get("source").map(ToString::to_string));
+    }
+    Ok(if sources.is_empty() { "crates-io".to_owned() } else { sha256(format!("{sources:?}").as_bytes()) })
+}
+
+/// A toolchain file that names a toolchain in a directory: the compiler's commit doesn't tell it from others.
+fn toolchain(text: &str) -> Result<(), String> {
+    let own = text.lines().any(|line| line.trim_start().strip_prefix("path").is_some_and(|rest| rest.trim_start().starts_with('=')));
+    if own || text.contains('/') { Err("it names a toolchain by its path".to_owned()) } else { Ok(()) }
+}
+
 /// What `program -vV` says, with its commit.
 #[expect(clippy::disallowed_methods, reason = "twice per job with a set: the compiler's and cargo's version")]
 fn version(program: &str, dir: &Path, env: &[(String, String)], t: &Tools<'_>) -> anyhow::Result<String> {
@@ -140,8 +165,8 @@ fn version(program: &str, dir: &Path, env: &[(String, String)], t: &Tools<'_>) -
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// The files of the repository in `src` that count, as git names them. Refused when cargo's configuration asks for code for
-/// the processor it is compiled on, which another machine may not have.
+/// The files of the repository in `src` that count, as git names them. Refused when their configuration could change
+/// what is compiled in a way that nothing here sees ([`super::harmless`]).
 fn files(src: &Path) -> anyhow::Result<Files> {
     let (mut found, mut todo) = (Vec::new(), vec![src.to_path_buf()]);
     while let Some(dir) = todo.pop() {
@@ -161,8 +186,11 @@ fn files(src: &Path) -> anyhow::Result<Files> {
             } else {
                 std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?
             };
-            let native = line == Counts::Config && String::from_utf8_lossy(&content).contains("native");
-            anyhow::ensure!(!native, "{name} asks for this machine's own processor");
+            if line == Counts::Config {
+                let text = String::from_utf8_lossy(&content);
+                let checked = if name.contains("rust-toolchain") { toolchain(&text) } else { super::harmless::check(&text) };
+                checked.map_err(|why| anyhow::anyhow!("{name}: {why}"))?;
+            }
             found.push((name.to_owned(), blob_id(&content)));
         }
     }
@@ -587,6 +615,28 @@ mod tests {
         }
         std::os::unix::fs::symlink(&one, scratch.join("link")).expect("a link");
         assert_eq!(single(scratch.path()).expect("read"), None);
+    }
+
+    /// mek's own configuration can put another registry in crates.io's place: a set made from one isn't the other's.
+    #[test]
+    fn the_source_is_what_cargos_home_names() {
+        let scratch = Scratch::new("built-source");
+        let of = |text: &str| {
+            std::fs::write(scratch.join("config.toml"), text).expect("a config");
+            source(scratch.path()).expect("read")
+        };
+        assert_eq!(source(&scratch.join("none")).expect("read"), "crates-io");
+        assert_eq!(of("[net]\nretry = 1\n"), "crates-io");
+        let (one, two) = (of("[source.m]\nregistry = \"sparse+https://one/\"\n"), of("[source.m]\nregistry = \"sparse+https://two/\"\n"));
+        assert!(one != two && one != "crates-io");
+    }
+
+    #[test]
+    fn a_toolchain_by_its_path_allows_no_set() {
+        assert_eq!(toolchain("[toolchain]\nchannel = \"1.101.0\"\nprofile = \"minimal\"\n"), Ok(()));
+        for own in ["[toolchain]\npath = \"tools\"\n", "/opt/rust\n"] {
+            assert!(toolchain(own).is_err(), "{own}");
+        }
     }
 
     #[test]

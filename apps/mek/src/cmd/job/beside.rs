@@ -13,6 +13,7 @@ use anyhow::Context as _;
 use mek_core::clock::lock;
 use mek_core::retry::Sleeper;
 use mek_machines::job::{HANDOFF_FAILED, MAX_HANDOFF, Spec};
+use mek_machines::plain_tar::{Plain, Seen};
 
 use super::fetching::{STALLED, STATUS, UNPACK, bytes_came, config, curl_ended, heard, listen, say};
 use super::{CRAWLING, CRAWLING_SECS, Tools, remove_any};
@@ -235,6 +236,8 @@ pub(super) fn is_linked(_: &std::fs::Metadata) -> bool {
 pub(super) struct Whole<'a> {
     pub(super) bytes: u64,
     pub(super) sha256: &'a str,
+    /// What was in the set's other parts.
+    pub(super) seen: &'a Seen,
 }
 
 /// Copies `from` to `to`, and answers how much it was and its SHA-256.
@@ -255,14 +258,16 @@ pub(super) fn hashed(from: &mut impl std::io::Read, to: &mut impl std::io::Write
     }
 }
 
-/// Copies `from` to `to` if it is `whole`, and says what else it is. No more than its length goes to `to`.
-fn copied_whole(mut from: impl std::io::Read, mut to: impl std::io::Write, whole: &Whole<'_>) -> Result<(), String> {
+/// Copies `from` to `to` if it is `whole`, and says what else it is. No more than its length goes to `to`, and nothing that
+/// isn't a plain file or directory of a set ([`Plain`]).
+fn copied_whole(mut from: impl std::io::Read, to: impl std::io::Write, whole: &Whole<'_>) -> Result<(), String> {
+    let mut to = Plain::new(to, whole.seen.clone());
     let copied = hashed(&mut std::io::Read::take(&mut from, whole.bytes), &mut to);
     if matches!(from.read(&mut [0u8; 1]), Ok(n) if n > 0) {
         return Err("it unpacks to more than it may".to_owned());
     }
     match copied {
-        Ok((bytes, sha256)) if bytes == whole.bytes && sha256 == whole.sha256 => Ok(()),
+        Ok((bytes, sha256)) if bytes == whole.bytes && sha256 == whole.sha256 => to.ended(),
         Ok((bytes, _)) => Err(format!("its {bytes} unpacked bytes aren't the ones that were packed")),
         Err(e) => Err(format!("unpacking it: {e}")),
     }

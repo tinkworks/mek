@@ -43,7 +43,7 @@ async fn settled() {
 fn manifest(lock: &str, built: &Built) -> String {
     let files = Files::of([("Cargo.lock".to_owned(), blob_id(lock.as_bytes()))]);
     let of = |name: &str| name.to_owned();
-    let machine = Machine { system: of("s"), compiler: of("r"), place: of("p"), cpu: of("u") };
+    let machine = Machine { system: of("s"), compiler: of("r"), place: of("p"), cpu: of("u"), source: of("c") };
     let made = Made { files, image: built.image.clone(), machine };
     Manifest { made, by: "1".to_owned(), parts: vec![PartOf { packed: 1, unpacked: 1, sha256: of("5a") }] }.text()
 }
