@@ -562,7 +562,12 @@ mod tests {
             machine,
             inputs: inputs.then(|| Inputs::from_digest([1; 32])),
             attempt: 1,
-            answer: outcome.map(|outcome| Answer { outcome, value: Value::Null, summary: "it said".to_owned(), log: None }),
+            answer: outcome.map(|outcome| Answer {
+                outcome,
+                value: json!({ "source": mek_runs::MACHINE_RULES }),
+                summary: "it said".to_owned(),
+                log: None,
+            }),
             answer_from: None,
             local_from: None,
             taken_back: false,
@@ -592,6 +597,11 @@ mod tests {
             assert_eq!(kept(what, job(None, false, true), None, true), None);
         }
         assert_eq!(kept(&one, job(Some(passed), false, true), Some("a"), true), None, "asked for by name");
+        for (machine, outcome) in [(true, None), (false, Some(passed))] {
+            let mut before = job(Some(passed), false, machine);
+            before.answer.as_mut().expect("an answer").value = Value::Null;
+            assert_eq!(kept(&all, before, None, true), outcome, "a machine's of other rules runs again");
+        }
     }
 
     /// A round takes nothing of the one before for a job it has begun, nor when nobody knows what was asked.
