@@ -587,8 +587,8 @@ doesn't count once mek is deployed forward again.
 
 Removing a key from `MEK_LOCAL_SIGNERS`, or the variable, revokes that key's answers when mek starts with the new list,
 once the mek before has stopped: no job takes one any more, a job of an open run that had one runs on a machine, and a
-job of an ended run is marked as taken back. That run's outcome and its check on GitHub stay as they were; the log names
-the runs, to run again by hand. Listing the key again brings nothing back: a new receipt is needed. With a list that
+job of an ended run is marked as taken back. That run's outcome stays as it was, and its check on GitHub stays until the
+pull request's next event, which runs those jobs again; the log names the runs, to run again by hand. Listing the key again brings nothing back: a new receipt is needed. With a list that
 doesn't read, or a value that names no key (an empty one too), nothing is revoked and no local answer counts until it is
 corrected or the variable removed.
 

@@ -161,6 +161,7 @@ impl<S: Sleeper> Worker<S> {
             // Its pull request may not exist yet, so the program isn't told of one.
             change: json!({ "number": null, "labels": [], "unpushed": true }),
             trust_local: false,
+            contradicted: Mutex::default(),
             packages,
             own: true,
             push: false,

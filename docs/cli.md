@@ -211,6 +211,9 @@ Sent 2 answers for #12: for a push of these files, while origin/main is at 1a2b3
   each pull request in 14 days (2027-01-01, `git log` of main against each `refs/pull/N/head`'s commit time; simee 1,357,
   erk 72, mek 328), none merged in the 2 minutes before it for 65%, 96% and 79%, and in the 15 minutes before for 17%, 74%
   and 34%. So fetch, check and push in one go.
+- **When mek disagrees:** mek runs each job again itself after it took your pass. If it fails there, `mek` on the pull request
+  turns red and names your key, and your next passes for the same files don't count until mek's own run passes
+  ([the rules](design.md#answers-from-the-owners-machine)).
 - **What it reuses:** its own signed passes on the same inputs, kept in the git directory (`mek-check`, 200 at most);
   `--fresh` runs all again.
 - **Exit codes:** 0 when all passed; 1 when one failed; 2 when nothing could be checked, such as without a pipeline, on a

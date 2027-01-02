@@ -5,7 +5,7 @@ use super::{Outcome, Worker};
 use crate::api::{Error, InstallationApi, MAX_WAIT, Sha};
 use crate::pipeline::{VERDICT, external_id};
 use crate::queue::{Job, Kind, PullJob};
-use crate::rerun::{Again, RerunJob, What, is_running, judged_by_another, names, of_round, running, speaks, will_answer, without_round};
+use crate::rerun::{Again, RerunJob, What, is_running, names, of_round, outdated, running, speaks, will_answer, without_round};
 use mek_core::retry::{Sleeper, Verdict as Retry};
 use mek_runs::{Commit, Listed, NewRun, Scope};
 
@@ -160,7 +160,9 @@ impl<S: Sleeper> Worker<S> {
     ) -> Result<(mek_runs::Opened, Option<Again>), Error> {
         let mut opened = self.runs.open(boot, about).await.map_err(Error::Runs)?;
         let mut again = None;
-        if let Scope::Pull(number) = subject.scope {
+        if subject.part.is_some() {
+            // Its round is its own.
+        } else if let Scope::Pull(number) = subject.scope {
             if matches!(opened, mek_runs::Opened::New(_)) {
                 // New files: an ordinary run, also when someone asked for it again.
                 self.reruns.answers(repository, number, 1);
@@ -170,9 +172,8 @@ impl<S: Sleeper> Worker<S> {
                     opened = self.runs.open(boot, about).await.map_err(Error::Runs)?;
                 }
             }
-        } else if matches!(subject.scope, Scope::Group(_)) && subject.part.is_none() {
-            // A group is judged once, but a run that was stopped before its end is no verdict. The rounds of a
-            // group's parts are its split's.
+        } else if matches!(subject.scope, Scope::Group(_)) {
+            // A group is judged once, but a run that was stopped before its end is no verdict.
             while let mek_runs::Opened::Known(run) = opened
                 && let Some((seen, _)) = self.runs.look(run).await.map_err(Error::Runs)?
                 && seen.outcome == Some(mek_runs::Outcome::Cancelled)
@@ -187,7 +188,7 @@ impl<S: Sleeper> Worker<S> {
 
     /// The round of `about`'s files to run, when there is a first one already, and what it keeps of the one before:
     /// the newest, or the next if the newest has ended and there is a question that has no answer yet, or a lockfile that
-    /// another judge answered for, or it was stopped before its end.
+    /// another judge answered for, or an answer that was taken back, or it was stopped before its end.
     pub(super) async fn round(&self, repository: &str, number: u64, head: &Sha, about: &NewRun) -> Result<(i32, Option<Again>), Error> {
         let Some(at) = &about.head else { return Ok((1, None)) };
         let same = |l: &Listed| l.run.about.scope == about.scope && l.run.about.files == about.files;
@@ -211,7 +212,7 @@ impl<S: Sleeper> Worker<S> {
         if asked.as_ref().is_none_or(|asked| asked.round == Some(last))
             && ended
             && let Some(next) = last.checked_add(1)
-            && newest.is_some_and(|l| l.jobs.iter().any(|(job, _)| judged_by_another(job)))
+            && newest.is_some_and(|l| l.jobs.iter().any(|(job, _)| outdated(job)))
         {
             self.reruns.begins(repository, number, head, next, What::default());
             asked = self.reruns.asked(repository, number, head);
@@ -254,7 +255,8 @@ impl<S: Sleeper> Worker<S> {
         let mut shown = crate::lock::Verdict::new(
             crate::lock::Conclusion::Neutral,
             "Running again",
-            "Someone asked for this again, or an earlier run was stopped before its end, or mek has a new judge for `Cargo.lock`. \
+            "Someone asked for this again, or an earlier run was stopped before its end, or mek has a new judge for `Cargo.lock`, \
+             or took back a local answer that its own run contradicts. \
              mek runs the jobs this is about and keeps the other answers.",
         );
         shown.details = self.run_page(&about.repository.name, run);

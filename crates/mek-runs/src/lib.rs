@@ -266,7 +266,27 @@ pub struct NewRun {
 /// purpose this often.
 pub const PUSH_ROUND: i32 = i32::MAX;
 
+/// The `round` of the first run that checks a local answer ([`NewRun::checking`]): one that nobody gets to by asking again.
+const CHECK_ROUNDS: i32 = 1 << 30;
+
 impl NewRun {
+    /// The run in which mek does the jobs of `run` itself that have a [`LocalAnswer`], to compare. It is of the same pull
+    /// request and the same files, and there is one for each run. No commit gets its checks, so [`Store::at_head`] leaves it
+    /// out. `None` for a run that can have no local answer.
+    #[must_use]
+    pub fn checking(run: &Run) -> Option<NewRun> {
+        let round = i32::try_from(run.id).ok()?.checked_add(CHECK_ROUNDS)?;
+        let pull = matches!(run.about.scope, Scope::Pull(_)) && run.about.checks().is_none();
+        pull.then(|| NewRun { head: None, round, ..run.about.clone() })
+    }
+
+    /// The run whose local answers this one checks, if it is such a run ([`NewRun::checking`]).
+    #[must_use]
+    pub fn checks(&self) -> Option<RunId> {
+        let run = self.round.checked_sub(CHECK_ROUNDS).filter(|run| *run >= 0)?;
+        matches!(self.scope, Scope::Pull(_)).then(|| RunId::from(run))
+    }
+
     /// Whether this is a run of a push to main, not a merge group's or a pull request's.
     #[must_use]
     pub fn is_push(&self) -> bool {
@@ -508,6 +528,11 @@ pub struct LocalAnswer {
 }
 
 impl LocalAnswer {
+    /// The signer's name, as the server that took the answer wrote it.
+    fn name(&self) -> &str {
+        self.answer.value["signer"].as_str().unwrap_or(NO_NAME)
+    }
+
     /// Whether `other` says the same, whatever bytes its signature over the pull request has.
     fn says_the_same(&self, other: &LocalAnswer) -> bool {
         self == &LocalAnswer { pull_signature: self.pull_signature, ..other.clone() }
@@ -526,6 +551,26 @@ impl LocalAnswer {
         }
         Ok(())
     }
+}
+
+/// What [`Store::contradict`] took back.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Contradicted {
+    /// The names of the signers, sorted, whose answers with these inputs for the job's own pull request were contradicted,
+    /// now or before.
+    pub signers: Vec<String>,
+    /// The runs with an answer that this job contradicts, oldest first.
+    pub runs: Vec<RunId>,
+}
+
+/// A signer whose local answers mek contradicted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Disagreements {
+    pub signer: [u8; 32],
+    /// The name it had at its newest contradicted answer.
+    pub name: String,
+    /// For how many inputs, each in one repository, mek has not agreed since.
+    pub inputs: i64,
 }
 
 /// The longest receipt a [`LocalAnswer`] keeps: reseetz's limit for a check receipt.
@@ -805,7 +850,8 @@ pub trait Store: Send + Sync {
 
     /// Ends, as [`Outcome::Cancelled`] and with `why`, every open run of `scope` in the repository that was named `name`
     /// (in any case) when they were opened, but those about the files `current`: nobody waits for them any more. Their
-    /// open jobs are cancelled with them, and the answers they have stay, for whoever may reuse them. Returns the runs it
+    /// open jobs are cancelled with them, and the answers they have stay, for whoever may reuse them. A run that checks local
+    /// answers ([`NewRun::checking`]) goes on: whether they were right matters after a newer push and a merge too. Returns the runs it
     /// ended, oldest first. A later start's runs are left alone; whoever had one of an earlier start gets
     /// [`Error::Lost`] from then on.
     fn end_others<'a>(
@@ -823,6 +869,15 @@ pub trait Store: Send + Sync {
     /// passed, because only those answers are reused. A job with a local answer takes back that local answer, with
     /// every job that has it.
     fn take_back(&self, job: JobId) -> BoxFut<'_, Result<Vec<RunId>, Error>>;
+
+    /// Says that `job`, which a machine of mek's ran, failed: every local answer that passed with the same inputs in its
+    /// repository is wrong. Each is taken back with every job that has it, as [`Store::take_back`] does, and until a
+    /// machine's own answer for these inputs passes, no job gets another answer of the same signer for them. Another signer's
+    /// later answer counts. Called before the job is finished, so that its answer can say so.
+    fn contradict(&self, job: JobId) -> BoxFut<'_, Result<Contradicted, Error>>;
+
+    /// The signers that [`Store::contradict`] found wrong, those with the most inputs first.
+    fn disagreements(&self) -> BoxFut<'_, Result<Vec<Disagreements>, Error>>;
 
     /// Revokes every local answer whose signer isn't in `keep`: no job gets one any more, and adding the key again
     /// doesn't bring it back. A job of an open run that has one loses it, so that its next call is work for a machine.
@@ -879,6 +934,13 @@ pub trait Store: Send + Sync {
     fn read_log<'a>(&'a self, _key: &'a str) -> BoxFut<'a, Log> {
         Box::pin(std::future::ready(Log::Unread))
     }
+}
+
+/// For a signer whose answer has no name with it.
+const NO_NAME: &str = "a key without a name";
+
+fn cant_contradict(job: JobId) -> Error {
+    Error::Refused(format!("job {job} has no inputs, or its answer isn't a machine's own, or it passed: it contradicts nothing"))
 }
 
 fn same_receipt_other_answer() -> Error {

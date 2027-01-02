@@ -359,6 +359,14 @@ async fn a_stopped_look_keeps_its_trace() {
 struct HangsOnTraces(MemStore);
 
 impl Store for HangsOnTraces {
+    fn contradict(&self, job: mek_runs::JobId) -> mek_core::cache::BoxFut<'_, Result<mek_runs::Contradicted, mek_runs::Error>> {
+        self.0.contradict(job)
+    }
+
+    fn disagreements(&self) -> mek_core::cache::BoxFut<'_, Result<Vec<mek_runs::Disagreements>, mek_runs::Error>> {
+        self.0.disagreements()
+    }
+
     fn revoke_signers<'a>(&'a self, keep: &'a [[u8; 32]]) -> mek_core::cache::BoxFut<'a, Result<Vec<mek_runs::RunId>, mek_runs::Error>> {
         self.0.revoke_signers(keep)
     }

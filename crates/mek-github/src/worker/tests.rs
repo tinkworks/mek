@@ -15,6 +15,7 @@ mod amounts;
 mod crate_cache;
 mod group_reach;
 mod left_open;
+mod local;
 mod mask;
 mod merge_queue;
 mod posted;
@@ -1736,7 +1737,9 @@ async fn a_trusting_change_takes_a_local_answer_instead_of_a_machine() {
         app.github.pull(6, &sha(4), &sha(3), &sha(1));
         app.github.merge(6, &sha(9));
         app.deliver_for("opened", 6);
-        app.work().await;
+        // Not what comes after the verdict, when mek does the job itself to compare (`local`).
+        let look = app.worker.queue.take(false).expect("the pull request");
+        app.worker.look_all(&look).await;
         assert_eq!(mek_core::clock::lock(&machines.specs).len(), if trust { 1 } else { 2 }, "trust {trust}");
         let summary = app.summary("mek / format");
         assert_eq!(summary.contains("reported from a local run"), trust, "trust {trust}: {summary}");

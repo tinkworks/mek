@@ -10,7 +10,7 @@ use crate::state::AppState;
 use axum::extract::State;
 use axum::http::{StatusCode, Uri, header};
 use axum::response::{Html, IntoResponse, Response};
-use mek_runs::{Job, Listed, Run, Scope, Times};
+use mek_runs::{Disagreements, Job, Listed, Run, Scope, Times};
 use std::fmt::Write as _;
 
 /// The page. `runs` is the store the worker writes.
@@ -26,6 +26,11 @@ pub(crate) async fn page(State(state): State<AppState>, uri: Uri) -> Response {
             return (StatusCode::SERVICE_UNAVAILABLE, "the runs can't be read now").into_response();
         }
     };
+    // The runs are shown all the same.
+    let disagreements = runs.disagreements().await.unwrap_or_else(|error| {
+        tracing::warn!(%error, "could not count the local answers that were taken back");
+        Vec::new()
+    });
     let headers = [
         (
             header::CONTENT_SECURITY_POLICY,
@@ -33,7 +38,7 @@ pub(crate) async fn page(State(state): State<AppState>, uri: Uri) -> Response {
         ),
         (header::CACHE_CONTROL, "no-store"),
     ];
-    (headers, Html(render(repo.as_deref(), &listed))).into_response()
+    (headers, Html(render(repo.as_deref(), &listed, &disagreements))).into_response()
 }
 
 /// `repo=owner/name` from the query, with its slash as written or as `%2F`. Nothing else is decoded:
@@ -49,8 +54,9 @@ pub(crate) fn valid_repo(text: &str) -> bool {
     text.split_once('/').is_some_and(|(owner, name)| ok(owner) && ok(name))
 }
 
-/// The page for `listed`, newest first.
-pub(crate) fn render(repo: Option<&str>, listed: &[Listed]) -> String {
+/// The page for `listed`, newest first, with the signers whose local answers mek contradicted: an admin decides what to do
+/// about a key, mek revokes none.
+pub(crate) fn render(repo: Option<&str>, listed: &[Listed], disagreements: &[Disagreements]) -> String {
     let mut out = String::new();
     let title = repo.map_or_else(|| "mek: runs".to_owned(), |r| format!("mek: runs of {}", escape(r)));
     let _ = write!(
@@ -60,6 +66,15 @@ pub(crate) fn render(repo: Option<&str>, listed: &[Listed]) -> String {
     );
     if repo.is_some() {
         out.push_str("<p><a href=\"/runs/\">Every repository</a></p>");
+    }
+    for d in disagreements {
+        let key: String = d.signer.iter().take(4).map(|byte| format!("{byte:02x}")).collect();
+        let _ = write!(
+            out,
+            "<p>Local answers of <b>{}</b> (key <code>{key}</code>) taken back, for different inputs: <b class=\"failure\">{}</b></p>",
+            escape(&d.name),
+            d.inputs
+        );
     }
     if listed.is_empty() {
         out.push_str("<p>No runs yet.</p>");
@@ -83,7 +98,10 @@ fn run(out: &mut String, l: &Listed) {
     let what = match r.about.scope {
         Scope::Main if r.about.is_push() => "main, cache only".to_owned(),
         Scope::Main => "main".to_owned(),
-        Scope::Pull(n) => format!("<a href=\"https://github.com/{name}/pull/{n}\">#{n}</a>"),
+        Scope::Pull(n) => {
+            let what = if r.about.checks().is_some() { ", local answers checked" } else { "" };
+            format!("<a href=\"https://github.com/{name}/pull/{n}\">#{n}</a>{what}")
+        }
         Scope::Group(0) => "merge group".to_owned(),
         Scope::Unpushed(_) => "work not pushed".to_owned(),
         Scope::Group(n) => format!("merge group of <a href=\"https://github.com/{name}/pull/{n}\">#{n}</a>"),
@@ -229,15 +247,16 @@ mod tests {
             times: Times::default(),
             jobs: Vec::new(),
         };
-        let page = render(None, &[at(mek_runs::PUSH_ROUND), at(1)]);
+        let page = render(None, &[at(mek_runs::PUSH_ROUND), at(1)], &[]);
         assert_eq!(page.matches("main, cache only").count(), 1, "{page}");
         assert_eq!(page.matches(" main ").count(), 1, "{page}");
     }
 
     #[test]
     fn no_runs_says_so_and_escapes_the_repository() {
-        let page = render(Some("a/b"), &[]);
+        let page = render(Some("a/b"), &[], &[Disagreements { signer: [0xab; 32], name: "<laptop>".to_owned(), inputs: 2 }]);
         assert!(page.contains("No runs yet."), "{page}");
+        assert!(page.contains("<b>&lt;laptop&gt;</b> (key <code>abababab</code>)") && page.contains(">2</b>"), "{page}");
         assert!(page.contains("Every repository"), "{page}");
         assert!(escape("<script>").contains("&lt;script&gt;"));
     }
@@ -296,7 +315,7 @@ mod tests {
             (job(3, "docs", Outcome::Passed, Some(1)), times),
             (kept(job(4, "kept", Outcome::Failed, None)), times),
         ];
-        let page = render(None, &[Listed { run, times, jobs }]);
+        let page = render(None, &[Listed { run, times, jobs }], &[]);
         let line = "Time: 11.50 s in all: start 1.00 s, boot and report 1.90 s, spec 0.10 s, source 1.50 s, ready 0.20 s, fetch phase 0.30 s, command 6.00 s, settle 0.50 s.";
         assert_eq!(page.matches(line).count(), 2, "the passed and the failed job, not the reused or the kept: {page}");
         assert!(!page.contains("an-internal-machine-id") && !page.contains("cents"), "nothing from the answer but its time");

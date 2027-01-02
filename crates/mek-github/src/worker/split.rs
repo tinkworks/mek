@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 /// answer on the pull request, whose next group may be another, and nothing would turn a red one green.
 const CHECK: &str = "mek: merge queue";
 
-/// What the runs of a group's parts have in common.
+/// What the runs of a group's parts have in common; also of the run that checks local answers ([`super::local`]).
 pub(super) struct Part {
     /// The round of these runs, which no other has: two groups can share a part and change different files.
     pub(super) round: i32,

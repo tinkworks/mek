@@ -207,6 +207,13 @@ pub fn job_title(job: &Job) -> (Conclusion, String) {
         };
     };
     let conclusion = match answer.outcome {
+        _ if job.taken_back => {
+            if job.advisory() {
+                Conclusion::Neutral
+            } else {
+                Conclusion::Failure
+            }
+        }
         Outcome::Passed if answer.value["conclusion"] == "neutral" => Conclusion::Neutral,
         Outcome::Passed => Conclusion::Success,
         Outcome::Skipped => Conclusion::Neutral,
@@ -215,7 +222,8 @@ pub fn job_title(job: &Job) -> (Conclusion, String) {
         Outcome::Failed | Outcome::NoAnswer | Outcome::Cancelled if job.advisory() => Conclusion::Neutral,
         Outcome::Failed | Outcome::NoAnswer | Outcome::Cancelled => Conclusion::Failure,
     };
-    let mut title = answer.value["title"].as_str().map_or_else(|| answer.outcome.as_str().replace('_', " "), str::to_owned);
+    let own = if job.taken_back { Some("Taken back") } else { answer.value["title"].as_str() };
+    let mut title = own.map_or_else(|| answer.outcome.as_str().replace('_', " "), str::to_owned);
     if job.advisory() {
         title = format!("Advisory: {title}");
     }
@@ -1139,6 +1147,16 @@ fn no_machine(function: &str, why: &str) -> Result<Answer, mek_runs::Error> {
     Answer::new(Outcome::NoAnswer, value, &format!("mek couldn't run `{function}()` on a machine: {why}"))
 }
 
+/// The title of a machine job that was killed at its limit.
+const TIMED_OUT: &str = "Timed out";
+
+/// Whether `answer`, of a machine of mek's, is the command's own "no": it ended by itself, with a code that is its own. Not
+/// a command that was killed (128 and above, or at its limit) or wasn't found (126, 127): that can be the machine's fault.
+fn says_no(answer: &Answer) -> bool {
+    let own = answer.value["exit"].as_i64().is_some_and(|exit| (1..=125).contains(&exit));
+    answer.outcome == Outcome::Failed && own && answer.value["title"] != TIMED_OUT
+}
+
 /// What a machine's end means for its job. `None`: what it wrote couldn't be masked.
 fn machine_answer(done: &Done, wrote: Option<Masked>) -> Result<Answer, mek_runs::Error> {
     let (outcome, conclusion, title) = match done.report.as_ref().map(|r| r.ending) {
@@ -1146,7 +1164,7 @@ fn machine_answer(done: &Done, wrote: Option<Masked>) -> Result<Answer, mek_runs
         Some(machine::Ending::Failed) => {
             (Outcome::Failed, "failure", format!("Failed with exit code {}", done.report.as_ref().and_then(|r| r.exit).unwrap_or(-1)))
         }
-        Some(machine::Ending::TimedOut) => (Outcome::Failed, "failure", "Timed out".to_owned()),
+        Some(machine::Ending::TimedOut) => (Outcome::Failed, "failure", TIMED_OUT.to_owned()),
         Some(machine::Ending::Broken) => (Outcome::NoAnswer, "neutral", "The machine couldn't run it".to_owned()),
         None => (Outcome::NoAnswer, "neutral", "The machine never reported".to_owned()),
     };
@@ -1446,6 +1464,8 @@ pub(crate) struct Context<'a> {
     pub(crate) firsts: Arc<dyn mek_runs::Firsts>,
     /// GitHub's number for the repository.
     pub(crate) repository_id: u64,
+    /// The runs whose local answers this one's failures contradicted ([`Context::contradicting`]).
+    pub(crate) contradicted: Mutex<Vec<mek_runs::RunId>>,
 }
 
 /// How long the signed `HEAD` that asks for a partitioned `test()`'s archive is good: it is used at once.
@@ -2287,11 +2307,55 @@ impl Context<'_> {
         }
     }
 
+    /// Takes back the local answers that passed with `job`'s inputs, if `answer` says they fail (#431), and says in it whose
+    /// they were. No answer, or a store that fails here, takes nothing back.
+    async fn contradicting(&self, job: &Job, answer: Answer) -> Answer {
+        if !commands::is_neutral(&job.function) || job.inputs.is_none() || !says_no(&answer) {
+            return answer;
+        }
+        let found = match self.store.contradict(job.id).await {
+            Ok(found) => found,
+            Err(error) => {
+                tracing::warn!(job = job.id, %error, "couldn't take back the local answers that a job contradicts");
+                return answer;
+            }
+        };
+        lock(&self.contradicted).extend(found.runs);
+        if found.signers.is_empty() {
+            return answer;
+        }
+        let signers: Vec<String> = found.signers.iter().map(|name| format!("`{}`", name.replace('`', "'"))).collect();
+        let summary = format!(
+            "**mek took back a local answer:** {} signed that this passes on the same files, and it fails on mek's own machine. That \
+             signer's answers for these files don't count until it passes here.\n\n{}",
+            signers.join(", "),
+            answer.summary
+        );
+        match Answer::new(answer.outcome, answer.value.clone(), &summary) {
+            Ok(noted) => match &answer.log {
+                Some(Log::Text(log)) => noted.with_log(log),
+                _ => Answer { log: answer.log, ..noted },
+            },
+            Err(_) => answer,
+        }
+    }
+
+    /// The runs that [`Self::contradicting`] found, once.
+    pub(crate) fn contradicted_runs(&self) -> Vec<mek_runs::RunId> {
+        let mut runs = std::mem::take(&mut *lock(&self.contradicted));
+        runs.sort_unstable();
+        runs.dedup();
+        runs
+    }
+
     /// Stores `job`'s answer and gives the program its value; "no answer" on a first attempt starts a second, which is to be
     /// waited for: `None`.
     async fn conclude(&self, job: &Job, answer: Result<Answer, Error>, ran: &mut Ran) -> Option<Result<Value, String>> {
         let done = match answer {
-            Ok(answer) => self.store.finish(self.held, job.id, job.attempt, &answer).await.map_err(Error::Runs),
+            Ok(answer) => {
+                let answer = self.contradicting(job, answer).await;
+                self.store.finish(self.held, job.id, job.attempt, &answer).await.map_err(Error::Runs)
+            }
             Err(error) => Err(error),
         };
         match done {

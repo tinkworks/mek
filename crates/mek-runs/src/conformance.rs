@@ -2,8 +2,8 @@
 //! on `PgStore` too. [`replay`] is its model test: meks that crash, restart and overlap at any point.
 
 use crate::{
-    Answer, Boot, Call, Commit, Ending, Error, Held, Inputs, Job, JobId, LocalAnswer, Log, MAX_ATTEMPTS, MAX_JOBS, NewRun, Opened, Outcome,
-    Repository, Run, RunId, Scope, Seen, Source, Store, Timing, Trace,
+    Answer, Boot, Call, Commit, Contradicted, Ending, Error, Held, Inputs, Job, JobId, LocalAnswer, Log, MAX_ATTEMPTS, MAX_JOBS, NewRun,
+    Opened, Outcome, Repository, Run, RunId, Scope, Seen, Source, Store, Timing, Trace,
 };
 use mek_core::random::{Pcg32, Random as _};
 use serde_json::{Value, json};
@@ -84,6 +84,9 @@ pub async fn run_all(s: Arc<dyn Store>) {
         )
     })
     .await;
+    // After the check that revokes every signer but its own.
+    a_contradicted_signer_waits_for_meks_own_pass(&*s).await;
+    the_check_of_a_local_answer_outlives_its_pull_request(&*s).await;
     // These take runs over, which takes those of any other check too.
     asking_again_changes_nothing(&*s).await;
     jobs_that_are_no_longer_called_for_dont_count(&*s).await;
@@ -703,6 +706,100 @@ pub async fn a_removed_signers_answers_are_revoked(s: &dyn Store) {
     let other = opened(s, &about(name, Scope::Pull(1), 3)).await;
     assert_eq!(s.call(other, &format).await.expect("call").local_from, None, "what was revoked stays revoked");
     s.end(other, Ending::Cancelled, "").await.expect("end");
+}
+
+/// mek's own run of a job fails where local answers passed: they are taken back in every run, their signers' next answers for
+/// these inputs don't count until a machine's own passes, and another signer's does.
+pub async fn a_contradicted_signer_waits_for_meks_own_pass(s: &dyn Store) {
+    let (name, far, pull) = ("conformance/contradicted", "conformance/contradicted-far", Scope::Pull(1));
+    let (wrong, other) = ([0xc1; 32], [0xc2; 32]);
+    let format = call("format", true, Some("contradicted"));
+    let trusting = format.clone().trusting_local();
+    let named = |signer: [u8; 32]| format!("signer {:x}", signer[0]);
+    let signed = |signer, scope, receipt| {
+        let answer = Answer { value: json!({"local": true, "signer": named(signer)}), ..answer(Outcome::Passed) };
+        LocalAnswer { signer, answer, ..local(name, scope, &format, Outcome::Passed, receipt) }
+    };
+    let count = async || {
+        let all = s.disagreements().await.expect("disagreements");
+        all.into_iter().filter(|d| [wrong, other].contains(&d.signer)).map(|d| (d.name, d.inputs)).collect::<Vec<_>>()
+    };
+    let first = s.report_local(&signed(wrong, pull, 31)).await.expect("report");
+    let (ended, open) = (opened(s, &about(name, pull, 1)).await, opened(s, &about(name, pull, 2)).await);
+    for held in [ended, open] {
+        assert_eq!(s.call(held, &trusting).await.expect("call").local_from, Some(first));
+    }
+    assert_eq!(s.end(ended, Ending::Done, "").await.expect("end").outcome, Some(Outcome::Passed));
+    // Other inputs, and the same ones in another repository, are not this job's business.
+    let lint = call("lint", true, Some("contradicted")).trusting_local();
+    let kept = LocalAnswer { signer: wrong, ..local(name, pull, &lint, Outcome::Passed, 32) };
+    let kept = s.report_local(&kept).await.expect("report");
+    let there = LocalAnswer { repository: repository(far), ..signed(wrong, pull, 33) };
+    let there = s.report_local(&there).await.expect("report");
+
+    // Another pull request's run, whose own job fails.
+    let own = opened(s, &about(name, Scope::Pull(2), 3)).await;
+    let job = s.call(own, &format).await.expect("call");
+    let plain = s.call(own, &call("test", true, None)).await.expect("call");
+    assert!(matches!(s.contradict(plain.id).await, Err(Error::Refused(_))), "it has no inputs");
+    let theirs = s.call(open, &trusting).await.expect("call");
+    assert!(matches!(s.contradict(theirs.id).await, Err(Error::Refused(_))), "a local answer contradicts nothing");
+    let found = Contradicted { signers: vec![], runs: vec![ended.run(), open.run()] };
+    assert_eq!(s.contradict(job.id).await, Ok(found.clone()), "no signer of its own pull request's");
+    s.finish(own, job.id, 1, &answer(Outcome::Failed)).await.expect("finish");
+    assert_eq!(s.contradict(job.id).await, Ok(found), "asked again");
+    s.end(open, Ending::Done, "").await.expect("end");
+    for (held, outcome) in [(ended, Outcome::Passed), (open, Outcome::NoAnswer)] {
+        let (run, jobs) = seen(s, held.run()).await;
+        assert!(jobs.iter().all(|j| j.taken_back && j.local_from == Some(first)), "{jobs:?}");
+        assert_eq!(run.outcome, Some(outcome), "what had ended stays");
+    }
+    assert_eq!(count().await, [(named(wrong), 1)]);
+
+    // The same signer's next answer isn't used. Another signer's is.
+    s.report_local(&signed(wrong, pull, 34)).await.expect("report");
+    let third = opened(s, &about(name, pull, 4)).await;
+    assert_eq!(s.call(third, &lint).await.expect("call").local_from, Some(kept), "other inputs");
+    let mine = s.call(third, &trusting).await.expect("call");
+    assert_eq!((mine.answer, mine.local_from), (None, None));
+    let seconds = s.report_local(&signed(other, pull, 35)).await.expect("report");
+    let fourth = opened(s, &about(name, pull, 5)).await;
+    assert_eq!(s.call(fourth, &trusting).await.expect("call").local_from, Some(seconds));
+    let elsewhere = opened(s, &about(far, pull, 1)).await;
+    assert_eq!(s.call(elsewhere, &trusting).await.expect("call").local_from, Some(there), "another repository");
+
+    // A job of the pull request itself says whose answers were wrong, also those that another job took back.
+    let found = s.contradict(mine.id).await.expect("contradicted");
+    assert_eq!(found, Contradicted { signers: vec![named(wrong), named(other)], runs: vec![fourth.run()] });
+    assert_eq!(count().await, [(named(wrong), 1), (named(other), 1)]);
+
+    // mek's own run agrees at last, so the next answers count again.
+    s.finish(third, mine.id, 1, &answer(Outcome::Passed)).await.expect("finish");
+    assert!(matches!(s.contradict(mine.id).await, Err(Error::Refused(_))), "it passed");
+    assert_eq!(count().await, []);
+    let next = s.report_local(&signed(wrong, Scope::Pull(3), 36)).await.expect("report");
+    let fifth = opened(s, &about(name, Scope::Pull(3), 6)).await;
+    assert_eq!(s.call(fifth, &trusting).await.expect("call").local_from, Some(next));
+    for held in [own, third, fourth, elsewhere, fifth] {
+        s.end(held, Ending::Cancelled, "").await.expect("end");
+    }
+}
+
+/// The run that checks another's local answers isn't ended with its pull request's, and no commit has it.
+pub async fn the_check_of_a_local_answer_outlives_its_pull_request(s: &dyn Store) {
+    let (name, pull) = ("conformance/checking", Scope::Pull(1));
+    let run = opened(s, &about(name, pull, 1)).await;
+    let listed = seen(s, run.run()).await.0;
+    let checking = NewRun::checking(&listed).expect("a pull request's run");
+    assert_eq!((checking.checks(), listed.about.checks()), (Some(run.run()), None));
+    let check = opened(s, &checking).await;
+    assert_eq!(NewRun::checking(&seen(s, check.run()).await.0), None, "it has none of its own");
+    assert_eq!(s.end_others(boot(s).await, name, pull, None, "closed").await, Ok(vec![run.run()]));
+    assert_eq!(seen(s, check.run()).await.0.outcome, None);
+    let at = listed.about.head.expect("a head");
+    let of: Vec<_> = s.at_head(name, &at).await.expect("runs").into_iter().map(|l| l.run.id).collect();
+    assert_eq!(of, [run.run()]);
+    s.end(check, Ending::Cancelled, "").await.expect("end");
 }
 
 pub async fn a_run_has_a_limit_of_jobs(s: &dyn Store) {

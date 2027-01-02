@@ -984,8 +984,7 @@ only as the rule above says, and writes nothing to main's level.
 - **The limit.** Booked like any other job. When the booking is refused at the limit the run ends without an
   answer, and nothing is started on GitHub's runners for it: a call to `actions()` is among those left out. A limit
   that only warns (`owner=cents:warn`, above) books on, as it does for every job.
-- **Not built:** reuse is checked daily by a run of main from an empty cache (#48), the map of tests (#406), and
-  taking back a local answer (#431).
+- **Not built:** reuse is checked daily by a run of main from an empty cache (#48) and the map of tests (#406).
 
 ## Machines prepared ahead
 
@@ -1138,8 +1137,33 @@ pull request from the repository itself (`mek_github::trust`); a CR's own `Mek-T
 Receipts arrive on `POST /daemon/local/{owner}/{repo}/pulls/{number}` (`mek_server::local`), and count only when
 signed by a key in `MEK_LOCAL_SIGNERS`, which signs the pull request's number too: the owner's own keys and one per
 agent of theirs, each named, so the check says whose machine answered (owner, 2026-12-19; hosting.md). Removing a key
-revokes its answers. Main still runs every job
-after the merge, and a local answer that main contradicts is taken back with every job that has it.
+revokes its answers.
+
+**A wrong one is taken back (#431).** Main's own run can't show that one is wrong: it leaves these jobs out, as they
+write nothing that a pull request reads. So mek does each job that took a local answer itself, once the verdict is
+posted (`mek-github/src/worker/local.rs`). The check is green at once, and the push waits for nothing: these runs go
+after everything else in the queue, two at a time for a repository.
+
+- **Every answer, not a share:** the jobs of one run share one machine, which the local answers had just saved. So a
+  local answer saves the wait, and no longer the machine. An answer of mek's own is reused in the same pull request, so
+  the same files are checked once. At the monthly limit no machine starts, and nothing is checked.
+- **What contradicts:** mek's own run of the job, on the same inputs, ended by itself with a failing exit code. It may be
+  this check, a merge group's run or another pull request's. A machine that broke, sent no report or was too slow, and a
+  command that was killed or not found, is no answer about the files, and takes nothing back.
+- **What is taken back:** each local answer that passed with these inputs in the repository, and each job that has one.
+  Until a machine's own answer for these inputs passes, no other answer of the same signer for them counts. Its answers
+  for other inputs do, and so does another signer's for these. mek never revokes a key: `/runs/` shows an admin for how
+  many inputs each signer was contradicted.
+- **What the pull request shows:** `mek` says "Running again", then the verdict of a new round, in which mek does the job
+  itself. The job says whose answer was taken back. A job that isn't deterministic may pass there: then the check is
+  green again, and the signer's answers count again.
+- **After a newer push,** the old commit keeps its check. A newer run that took the same answer is judged again.
+- **After a merge,** mek undoes nothing. The pull request's commit gets a red `mek`, "Taken back after the pull request
+  was closed", which names the jobs and the signer. Auto-merge can land a change in the time the check takes. A merge
+  queue can't: its group never takes a local answer.
+- **A deploy** in the middle resumes the check, as it has a run of its own (`NewRun::checking`; `/runs/` and the app say "local
+  answers checked"). One in the moment between taking the answer back and the new round leaves the old check until the pull
+  request's next event.
 
 ### Which lines an agent wrote
 
