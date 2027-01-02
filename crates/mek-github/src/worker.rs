@@ -991,8 +991,14 @@ impl<S: Sleeper> Worker<S> {
         Some(times.ended_ms?.saturating_sub(times.started_ms?))
     }
 
+    /// The crate cache of one run, when `repository` has one.
+    fn crates_of(&self, repository: &crate::Repository) -> Option<crate::crate_cache::Crates> {
+        let named = self.crate_cache.contains(&repository.to_string().to_ascii_lowercase());
+        named.then(|| crate::crate_cache::Crates::new(self.crates_tried.clone()))
+    }
+
     /// The compiled dependencies of one run, when main keeps `repository`'s.
-    fn built_deps_of(&self, repository: &Repository) -> Option<crate::built_deps::BuiltDeps> {
+    fn built_deps_of(&self, repository: &crate::Repository) -> Option<crate::built_deps::BuiltDeps> {
         let named = self.built_deps.contains(&repository.to_string().to_ascii_lowercase());
         named.then(|| crate::built_deps::BuiltDeps::new(self.built_known.clone()))
     }
@@ -1089,10 +1095,7 @@ impl<S: Sleeper> Worker<S> {
             machines: self.machines.clone(),
             places: self.places.clone(),
             fetch_cache: self.fetch_cache.clone(),
-            crates: self
-                .crate_cache
-                .contains(&job.repository.to_string().to_ascii_lowercase())
-                .then(|| crate::crate_cache::Crates::new(self.crates_tried.clone())),
+            crates: self.crates_of(&job.repository),
             built_deps: self.built_deps_of(&job.repository),
             grotz: self.grotz.clone(),
             nagz: self.nagz.clone(),

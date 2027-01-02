@@ -242,21 +242,18 @@ impl Did {
     fn of(log: &[u8]) -> Did {
         let mut did = Did::default();
         for line in String::from_utf8_lossy(log).lines() {
-            let count = |of: &mut BTreeMap<String, usize>, what: String| {
-                let n = of.entry(what).or_default();
-                *n = n.saturating_add(1);
-            };
-            if let Some(result) = result(line) {
-                count(&mut did.tests, result);
-            } else if let Some(compiled) = compiled(line) {
-                if compiled.own {
-                    count(&mut did.own, compiled.name.to_owned());
-                } else {
+            let (of, what) = match (result(line), compiled(line)) {
+                (Some(result), _) => (&mut did.tests, result),
+                (None, Some(crate_)) if crate_.own => (&mut did.own, crate_.name.to_owned()),
+                (None, Some(_)) => {
                     did.elsewhere = did.elsewhere.saturating_add(1);
+                    continue;
                 }
-            } else if line.starts_with("warning") || line.starts_with("error") {
-                count(&mut did.findings, line.to_owned());
-            }
+                (None, None) if line.starts_with("warning") || line.starts_with("error") => (&mut did.findings, line.to_owned()),
+                (None, None) => continue,
+            };
+            let n = of.entry(what).or_default();
+            *n = n.saturating_add(1);
         }
         did
     }
