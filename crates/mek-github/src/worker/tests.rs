@@ -2971,7 +2971,40 @@ async fn nagz_without_a_mirror_is_skipped() {
 /// that use them, read from the mirror, not from GitHub's API (#232).
 #[tokio::test]
 async fn plan_reach_names_the_crates_that_differ_on_macos_from_the_mirror() {
-    let scratch = mek_testkit::Scratch::new("platforms-mirror");
+    let pipeline = "const p = await plan({check: {rust: {paths: ['crates/**']}}, reach: true}); \
+                    const mac = p.reach.platforms.macos; \
+                    if (mac.everything || mac.crates.join() !== 'api,core' || mac.why.api !== 'uses core' \
+                        || mac.target !== 'aarch64-apple-darwin' || mac.against !== 'x86_64-unknown-linux-gnu' \
+                        || p.reach.crates.join() !== 'api' || mac.tests.api !== 'package(=api)' \
+                        || typeof mac.tests.core !== 'string') \
+                      throw new Error('platforms wrong: ' + JSON.stringify(p.reach)); \
+                    await lockRules({when: false});";
+    let app = plan_from_the_mirror("platforms-mirror", pipeline, false).await;
+    let (_, conclusion, summary) = app.started("mek / plan");
+    assert_eq!(conclusion, "success", "{summary}");
+    assert!(summary.contains("platforms: 2 of 4 crates can behave differently on macOS than on Linux"), "{summary}");
+    assert_eq!(app.named().last().map(String::as_str), Some("mek success"), "{:?}: {}", app.named(), app.summary("mek"));
+    let reads = app.github.reads();
+    assert!(!reads.iter().any(|read| read.contains(".rs@")), "no source from the API: {reads:?}");
+}
+
+/// For a fork's change `reach` is the same, and `reach.platforms` is every crate.
+#[tokio::test]
+async fn plan_reach_scans_no_source_for_a_fork() {
+    let pipeline = "const p = await plan({check: {rust: {paths: ['crates/**']}}, reach: true}); \
+                    const mac = p.reach.platforms.macos; \
+                    if (!mac.everything || mac.crates.join() !== 'api,core,kvm,other' || p.reach.crates.join() !== 'api') \
+                      throw new Error('platforms wrong: ' + JSON.stringify(p.reach)); \
+                    await lockRules({when: false});";
+    let app = plan_from_the_mirror("platforms-fork", pipeline, true).await;
+    let (_, conclusion, summary) = app.started("mek / plan");
+    assert!(conclusion == "success" && summary.contains("platforms: every crate"), "{conclusion}: {summary}");
+    assert_eq!(app.named().last().map(String::as_str), Some("mek success"), "{:?}: {}", app.named(), app.summary("mek"));
+}
+
+/// `pipeline` on a workspace of four crates in the mirror, one of which a pull request changes.
+async fn plan_from_the_mirror(name: &str, pipeline: &str, fork: bool) -> App {
+    let scratch = mek_testkit::Scratch::new(name);
     let source = scratch.join("remote");
     std::fs::create_dir(&source).expect("dir");
     let git = |args: &[&str]| {
@@ -3022,27 +3055,17 @@ async fn plan_reach_names_the_crates_that_differ_on_macos_from_the_mirror() {
     let name = mek_git::Name::parse(crate::fake::REPOSITORY).expect("a name");
     store.fetch(&mek_core::clock::System, &name, source.to_str().expect("UTF-8"), None).expect("mirror");
 
-    let pipeline = "const p = await plan({check: {rust: {paths: ['crates/**']}}, reach: true}); \
-                    const mac = p.reach.platforms.macos; \
-                    if (mac.everything || mac.crates.join() !== 'api,core' || mac.why.api !== 'uses core' \
-                        || mac.target !== 'aarch64-apple-darwin' || mac.against !== 'x86_64-unknown-linux-gnu' \
-                        || p.reach.crates.join() !== 'api' || mac.tests.api !== 'package(=api)' \
-                        || typeof mac.tests.core !== 'string') \
-                      throw new Error('platforms wrong: ' + JSON.stringify(p.reach)); \
-                    await lockRules({when: false});";
     let mut app = app();
     app.github.pull(5, &sha(2), &base, &base);
+    if fork {
+        app.github.fork(5);
+    }
     app.github.file_at(&merge, crate::pipeline::FILE, pipeline);
     app.github.merge(5, &merge);
     app.worker = app.worker.with_mirror(store);
     app.deliver("opened");
     app.work().await;
-    let (_, conclusion, summary) = app.started("mek / plan");
-    assert_eq!(conclusion, "success", "{summary}");
-    assert!(summary.contains("platforms: 2 of 4 crates can behave differently on macOS than on Linux"), "{summary}");
-    assert_eq!(app.named().last().map(String::as_str), Some("mek success"), "{:?}: {}", app.named(), app.summary("mek"));
-    let reads = app.github.reads();
-    assert!(!reads.iter().any(|read| read.contains(".rs@")), "no source from the API: {reads:?}");
+    app
 }
 
 /// `repoRules`: the same rules and same files it reads are reused without re-reading them; a changed

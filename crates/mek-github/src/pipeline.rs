@@ -2811,8 +2811,8 @@ impl Context<'_> {
     }
 
     /// one-unit's `platforms` for macOS on Apple silicon against Linux on x86-64, on the merge: every Rust, C and C++
-    /// file of the workspace's crates, read from mek's mirror, never one by one through GitHub's API. Without a
-    /// mirror, past [`MAX_REPO_FILES`] files or [`MAX_REPO_TEXT`], or when the mirror fails, every crate. On a
+    /// file of the workspace's crates, read from mek's mirror, never one by one through GitHub's API. For a
+    /// fork's change or a merge group's, without a mirror, past [`MAX_REPO_FILES`] files or [`MAX_REPO_TEXT`], or when the mirror fails, every crate. On a
     /// workspace of 1,550 sources (32 MB, simee) that is 0.17 s of pipelined reading and 0.05 s of scanning on 4 cores,
     /// once: a scan is kept by blob id ([`crate::sources`]), so a later plan reads only the files that changed (#232).
     async fn platforms(
@@ -2822,6 +2822,10 @@ impl Context<'_> {
         packages: Vec<(String, String, String)>,
     ) -> (one_unit::platforms::Platforms, BTreeMap<String, String>) {
         use one_unit::platforms::{Platforms, Source};
+        if !self.own {
+            let why = "mek scans the sources only for a change of the repository's own".to_owned();
+            return (Platforms::Everything(why), BTreeMap::new());
+        }
         let Some(mirror) = self.mirror.clone() else {
             return (
                 Platforms::Everything("mek has no mirror of the repository, and doesn't read it file by file".to_owned()),
