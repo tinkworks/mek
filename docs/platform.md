@@ -311,8 +311,7 @@ on 2026-12-13 in one conversation; everything under **Decided** is settled, the 
   score that grows into human reputation. What is recorded, and the scoring design: [vouching.md](vouching.md).
 - **Every action is attributable to a user and as reversible as possible.** Agent actions are recorded as
   "agent X, on behalf of user Y, under grant Z". The exceptions, which are irreversible: project ownership
-  transfer, secret purges, legal takedowns, and deleting a stranger's request (approved 2027-01-01; a sender's
-  own request goes with no wait: [issues.md](issues.md#requests)). Any other exception needs the owner's direct approval. Each
+  transfer, secret purges, legal takedowns. Any other exception needs the owner's direct approval. Each
   exception needs a second confirmation and a waiting period (configurable, with a default), which an admin
   can override to act at once.
 
@@ -394,6 +393,8 @@ other state.
   a dedicated ReBAC service later if enterprise scale needs it.
 - **The admin surface is part of mek**, and its code is open like the rest; the power is in who holds the
   keys. For now the one operator signs with a private key kept in 1Password; hardware keys later.
+- **Operators can see and restore deleted requests from strangers** (owner, 2027-01-01), the one kind of project content
+  they can read: [issues.md](issues.md#requests).
 - **Operator actions go in a public transparency log**, redacted only for legal matters.
 - **Anti-abuse models:** code and training method open, the hosted instance's weights and thresholds private,
   later released after a delay. Off-the-shelf models until tot's own are ready.

@@ -7,7 +7,7 @@
 //!   token: its size capped before and while it is read, its text cleaned of what could act on a terminal
 //!   or hide from a reader, rate-limited per client and for everyone at once, refused if erk finds a
 //!   secret in it, and kept only for a repository mek serves (in `MEK_GITHUB_REPOSITORIES`, its tenant
-//!   named in `MEK_API_TOKENS`), until someone deletes it. It answers 202 and nothing else when it is kept.
+//!   named in `MEK_API_TOKENS`), for good: nothing expires. It answers 202 and nothing else when it is kept.
 //! - `GET /api/repos/{owner}/{repo}/requests` lists them, newest first (`?limit=`, at most 100), to a person
 //!   with `maintain` or `admin` in the tenant. An agent's token is refused whatever its grant.
 //!
@@ -56,7 +56,7 @@ pub const MAX_BODY: usize = 4000;
 const MAX_JSON: usize = 64 << 10;
 const _: () = assert!(MAX_JSON >= (MAX_TITLE + MAX_BODY) * 12 + 64);
 
-/// How many requests one repository keeps. Past it, a new one is refused until some are deleted.
+/// How many requests one repository keeps. Past it, a new one is refused: none is dropped.
 pub const MAX_KEPT: usize = 1000;
 
 /// How many requests one tenant keeps, over all its repositories.
@@ -75,8 +75,8 @@ impl Caps {
     pub const SERVER: Caps = Caps { per_repository: MAX_KEPT, per_tenant: MAX_TENANT };
 }
 
-/// How long a request counts towards the share of who sent it: 30 days. The request itself is kept until someone
-/// deletes it (docs/requests.md).
+/// How long a request counts towards the share of who sent it: 30 days. The request itself doesn't expire
+/// (docs/requests.md).
 pub const SHARE_FOR_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
 /// The most requests one read returns.
@@ -453,11 +453,7 @@ fn refuse(status: StatusCode, code: &'static str, message: impl Into<String>) ->
 
 fn store_failed(e: &StoreError) -> Response {
     match e {
-        StoreError::Full => refuse(
-            StatusCode::TOO_MANY_REQUESTS,
-            "full",
-            "there is no room for more requests here until some are deleted. Yours wasn't kept",
-        ),
+        StoreError::Full => refuse(StatusCode::TOO_MANY_REQUESTS, "full", "there is no room for more requests here. Yours wasn't kept"),
         StoreError::Store(_) => {
             tracing::error!(error = %e, "the requests store failed");
             refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "the requests store failed; try again")
