@@ -232,10 +232,10 @@ fn run_row(run: &Run, times: Times) -> wire::Run {
     let what = match run.about.scope {
         Scope::Main if run.about.is_push() => "main, cache only".to_owned(),
         Scope::Main => "main".to_owned(),
-        Scope::Pull(n) => format!("#{n}"),
+        Scope::Pull(n) => format!("gh-{n}"),
         Scope::Group(0) => "merge group".to_owned(),
         Scope::Unpushed(_) => "work not pushed".to_owned(),
-        Scope::Group(n) => format!("merge group of #{n}"),
+        Scope::Group(n) => format!("merge group of gh-{n}"),
     };
     let verdict = run.outcome.map(|_| mek_github::run_verdict(run));
     wire::Run {
@@ -419,7 +419,7 @@ mod tests {
         let (_, first) = read("/api/app/runs?repo=o%2Fr&limit=2").await;
         let first: wire::Runs = serde_json::from_value(first).expect("runs");
         assert_eq!(first.runs.iter().map(|r| r.id).collect::<Vec<_>>(), [3, 2]);
-        assert_eq!((first.next, first.runs[0].conclusion.as_str(), first.runs[0].what.as_str()), (Some(2), "running", "#7"));
+        assert_eq!((first.next, first.runs[0].conclusion.as_str(), first.runs[0].what.as_str()), (Some(2), "running", "gh-7"));
         let (_, last) = read("/api/app/runs?repo=o/r&limit=2&before=2").await;
         let last: wire::Runs = serde_json::from_value(last).expect("runs");
         assert_eq!((last.runs.iter().map(|r| r.id).collect::<Vec<_>>(), last.next), (vec![1], None));

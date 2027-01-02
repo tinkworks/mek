@@ -338,6 +338,8 @@ struct State {
     issues: Vec<Issue>,
     /// Issues as GitHub lists them by change, whole, by number; kept apart from `issues`, which the App writes.
     listed_issues: BTreeMap<u64, Value>,
+    /// Milestones as GitHub lists them, by number.
+    milestones: BTreeMap<u64, Value>,
     /// The tokens that may read issues, and whether the installation hasn't accepted that permission.
     issue_readers: Vec<String>,
     issues_refused: bool,
@@ -729,6 +731,15 @@ impl FakeGithub {
     pub fn listed_issue(&self, issue: Value) {
         let number = issue["number"].as_u64().expect("an issue has a number");
         lock(&self.state).listed_issues.insert(number, issue);
+    }
+
+    /// A milestone as GitHub lists it, in place of the one with its number.
+    ///
+    /// # Panics
+    /// Without a `number`.
+    pub fn milestone(&self, milestone: Value) {
+        let number = milestone["number"].as_u64().expect("a milestone has a number");
+        lock(&self.state).milestones.insert(number, milestone);
     }
 
     /// The membership answers go wrong like this.
@@ -1329,6 +1340,18 @@ impl State {
         Some(ok(&json!({"total_count": listed.len(), name: listed})))
     }
 
+    /// `/contents/<file>?ref=<at>`: a file's bytes, for who asks for them raw.
+    fn contents(&mut self, file: &str, at: &str, headers: &HeaderMap) -> Answered {
+        let file = decoded(file);
+        if file == "Cargo.lock" {
+            self.files_read.push(at.to_owned());
+        }
+        self.reads.push(format!("{file}@{at}"));
+        let raw = headers.get(header::ACCEPT).is_some_and(|v| v == "application/vnd.github.raw+json");
+        let bytes = self.files.get(&(at.to_owned(), file)).filter(|_| raw);
+        bytes.map_or_else(|| refused(StatusCode::NOT_FOUND), |bytes| (StatusCode::OK, HeaderMap::new(), bytes.clone()))
+    }
+
     /// `GET /collaborators/{login}/permission`: the login's account and its role in the repository.
     fn role_answer(&self, path: &str) -> Option<Answered> {
         let login = path.strip_prefix("/collaborators/")?.strip_suffix("/permission")?.to_ascii_lowercase();
@@ -1411,17 +1434,13 @@ impl State {
             return ok(&json!({"files": files}));
         }
         if let Some((file, at)) = path.strip_prefix("/contents/").and_then(|p| p.split_once("?ref=")) {
-            let file = decoded(file);
-            if file == "Cargo.lock" {
-                self.files_read.push(at.to_owned());
-            }
-            self.reads.push(format!("{file}@{at}"));
-            let raw = headers.get(header::ACCEPT).is_some_and(|v| v == "application/vnd.github.raw+json");
-            let bytes = self.files.get(&(at.to_owned(), file.clone())).filter(|_| raw);
-            return bytes.map_or_else(missing, |bytes| (StatusCode::OK, HeaderMap::new(), bytes.clone()));
+            return self.contents(file, at, headers);
         }
         if let Some(actions) = path.strip_prefix("/actions/") {
             return self.actions(method, actions, headers, &body);
+        }
+        if let Some(rest) = path.strip_prefix("/milestones").filter(|_| *method == Method::GET) {
+            return self.milestones(rest, headers);
         }
         if let Some(issues) = path.strip_prefix("/issues") {
             return self.issues(method, issues, headers, &body);
@@ -1600,6 +1619,52 @@ impl State {
         bearer.is_some_and(|bearer| self.issues_tokens.iter().any(|token| token == bearer))
     }
 
+    fn may_read_issues(&self, headers: &HeaderMap) -> bool {
+        let bearer = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
+        bearer.is_some_and(|bearer| self.issue_readers.iter().any(|token| token == bearer))
+    }
+
+    /// `/milestones?state=&sort=completeness&direction=asc`, a page of them, and `/milestones/<n>`.
+    fn milestones(&self, path: &str, headers: &HeaderMap) -> Answered {
+        if !self.may_read_issues(headers) {
+            return refused(StatusCode::FORBIDDEN);
+        }
+        if let Some(number) = path.strip_prefix('/') {
+            let found = number.parse().ok().and_then(|n: u64| self.milestones.get(&n));
+            return found.map_or_else(|| refused(StatusCode::NOT_FOUND), ok);
+        }
+        let query: BTreeMap<&str, &str> = path.trim_start_matches('?').split('&').filter_map(|part| part.split_once('=')).collect();
+        let number = |name: &str| query.get(name).and_then(|n| n.parse::<usize>().ok());
+        let (Some(per_page), Some(page), Some(state)) = (number("per_page"), number("page"), query.get("state")) else {
+            return refused(StatusCode::UNPROCESSABLE_ENTITY);
+        };
+        if query.get("sort") != Some(&"completeness") || query.get("direction") != Some(&"asc") {
+            return refused(StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        let count = |m: &Value, name: &str| m[name].as_u64().unwrap_or(0);
+        let done = |m: &Value| {
+            let (open, closed) = (count(m, "open_issues"), count(m, "closed_issues"));
+            closed.saturating_mul(1000).checked_div(open.saturating_add(closed)).unwrap_or(0)
+        };
+        let mut listed: Vec<&Value> = self.milestones.values().filter(|m| m["state"] == *state).collect();
+        listed.sort_by_key(|m| done(m));
+        let listed: Vec<&Value> = listed.into_iter().skip(page.saturating_sub(1).saturating_mul(per_page)).take(per_page).collect();
+        ok(&json!(listed))
+    }
+
+    /// `/issues?milestone=<n>&state=`: a milestone's issues, newest first, pull requests among them.
+    fn issues_of(&self, query: &BTreeMap<&str, String>, headers: &HeaderMap, per_page: usize, page: usize) -> Answered {
+        if !self.may_read_issues(headers) {
+            return refused(StatusCode::FORBIDDEN);
+        }
+        let of = query.get("milestone").and_then(|n| n.parse::<u64>().ok());
+        let state = query.get("state").map(String::as_str);
+        let wanted = |issue: &&Value| of.is_some() && issue["milestone"]["number"].as_u64() == of && issue["state"].as_str() == state;
+        let listed = self.listed_issues.values().rev().filter(wanted);
+        let listed: Vec<&Value> = listed.skip(page.saturating_sub(1).saturating_mul(per_page)).take(per_page).collect();
+        ok(&json!(listed))
+    }
+
     /// `POST /labels`: 422 for a label the repository has, as on GitHub.
     fn label(&mut self, headers: &HeaderMap, body: &Value) -> Answered {
         if !self.may_write_issues(headers) {
@@ -1615,8 +1680,7 @@ impl State {
 
     /// `/issues?state=all&sort=updated&direction=asc`: what changed at `since` or later, oldest change first.
     fn changed_issues(&self, query: &BTreeMap<&str, String>, headers: &HeaderMap, per_page: usize, page: usize) -> Answered {
-        let bearer = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
-        if !bearer.is_some_and(|token| self.issue_readers.iter().any(|t| t == token)) {
+        if !self.may_read_issues(headers) {
             return refused(StatusCode::FORBIDDEN);
         }
         let is = |name: &str, value: &str| query.get(name).map(String::as_str) == Some(value);
@@ -1646,6 +1710,9 @@ impl State {
             };
             if query.get("sort").map(String::as_str) == Some("updated") {
                 return self.changed_issues(&query, headers, per_page, page);
+            }
+            if query.contains_key("milestone") {
+                return self.issues_of(&query, headers, per_page, page);
             }
             let state = query.get("state").map_or("open", String::as_str);
             if !["open", "closed", "all"].contains(&state) {

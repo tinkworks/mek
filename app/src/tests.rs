@@ -3206,7 +3206,7 @@ mod server {
         wire::Run {
             id,
             repository: "octo/repo".into(),
-            what: format!("PR #{id}"),
+            what: format!("gh-{id}"),
             commit: "0123456789abcdef".into(),
             conclusion: "failure".into(),
             title: "1 of 2 jobs failed".into(),
@@ -3243,6 +3243,13 @@ mod server {
             Page::Pull { repo: "octo/repo".into(), number: 7 },
             Page::Checks { repo: "octo/repo".into(), number: 7 },
             Page::Stack { repo: "octo/repo".into(), number: 7 },
+            Page::Issues { repo: "octo/re.po".into(), closed: false },
+            Page::Issues { repo: "octo/repo".into(), closed: true },
+            Page::Issue { repo: "octo/repo".into(), number: 7 },
+            Page::Milestones { repo: "octo/repo".into(), closed: false },
+            Page::Milestones { repo: "octo/repo".into(), closed: true },
+            Page::Milestone { repo: "octo/repo".into(), number: 7, closed: false },
+            Page::Milestone { repo: "octo/repo".into(), number: 7, closed: true },
         ] {
             assert_eq!(Page::parse(&page.url()), page);
             // The server draws the app for it: no dot in the last segment.
@@ -3251,9 +3258,15 @@ mod server {
             let and = if url.contains('?') { '&' } else { '?' };
             assert_eq!(Page::parse(&format!("https://mek.example{url}{and}tab=1#x")), page);
         }
-        for other in ["/app", "/app/search", "/app/octo/repo/runs/x", "/app/octo/a%20b", "/app/octo/repo/nothing", "/elsewhere"]
-            .into_iter()
-            .chain(["/app/octo/repo/pulls/x", "/app/octo/repo/pulls/0", "/app/octo/repo/pulls/+7", "/app/octo/repo/pulls/7/nothing"])
+        for other in
+            ["/app", "/app/search", "/app/octo/repo/runs/x", "/app/octo/a%20b", "/app/octo/repo/nothing", "/elsewhere"].into_iter().chain([
+                "/app/octo/repo/pulls/x",
+                "/app/octo/repo/pulls/0",
+                "/app/octo/repo/pulls/+7",
+                "/app/octo/repo/pulls/7/nothing",
+                "/app/octo/repo/issues/0",
+                "/app/octo/repo/milestones/x",
+            ])
         {
             assert_eq!(Page::parse(other), Page::Repositories, "{other}");
         }
@@ -3295,7 +3308,7 @@ mod server {
         assert_eq!(real(&rt).page, Page::Runs { repo: "octo/repo".into() });
         assert_eq!(rt.state.urls.last(), Some(&(true, "/app/octo/repo/runs".to_owned())));
         answer(&mut rt, body(&wire::Runs { runs: vec![run(7)], next: Some(7) }));
-        assert!(texts(&rt).contains("PR #7 · run 7") && texts(&rt).contains("0123456"));
+        assert!(texts(&rt).contains("gh-7 · run 7") && texts(&rt).contains("0123456"));
 
         press(&mut rt, "real-older");
         answer(&mut rt, Reply::Failed("no".into()));
@@ -3674,7 +3687,7 @@ mod server {
         press(&mut rt, "real-pull-requests");
         assert_eq!(rt.state.urls.last(), Some(&(true, "/app/octo/repo/pulls".to_owned())));
         answer(&mut rt, body(&pulls(&[9, 7], Some("2"))));
-        assert!(texts(&rt).contains("#7 a change") && texts(&rt).contains("fork/repo:fix into main"));
+        assert!(texts(&rt).contains("gh-7 a change") && texts(&rt).contains("fork/repo:fix into main"));
         press(&mut rt, "real-older");
         answer(&mut rt, Reply::Held(Some(90)));
         assert!(rt.find("real-older-failed").is_some() && texts(&rt).contains("about 2 minutes") && rt.find("pull-9").is_some());
@@ -3790,6 +3803,147 @@ mod server {
                     assert!(over.is_empty(), "{page:?} at {size:?} reaches past the window:\n{}", over.join("\n"));
                     press(&mut rt, "real-refresh");
                 }
+            }
+        }
+    }
+
+    fn issue(number: u64, title: &str) -> wire::Issue {
+        wire::Issue {
+            number,
+            title: title.into(),
+            author: wire::Author { login: "octo".into(), bot: false },
+            state: "open".into(),
+            labels: vec!["bug".into(), "area:app".into()],
+            ..Default::default()
+        }
+    }
+
+    fn issues(numbers: &[u64], next: Option<u64>, complete: bool, problem: Option<&str>) -> wire::Issues {
+        let sync = wire::IssueSync { complete, problem: problem.map(str::to_owned) };
+        wire::Issues { issues: numbers.iter().map(|&n| issue(n, "a bug")).collect(), next, sync }
+    }
+
+    fn milestone(number: u64, open: u64, closed: u64) -> wire::Milestone {
+        wire::Milestone { number, title: format!("M{number}"), state: "open".into(), open, closed, ..Default::default() }
+    }
+
+    #[test]
+    fn a_repository_leads_to_its_issues_and_one_of_them() {
+        let mut rt = open_at((1440.0, 900.0), Page::Runs { repo: "octo/repo".into() });
+        answer(&mut rt, body(&wire::Runs::default()));
+        press(&mut rt, "real-issues");
+        assert_eq!(rt.state.urls.last(), Some(&(true, "/app/octo/repo/issues".to_owned())));
+        answer(&mut rt, body(&issues(&[9, 7], Some(7), true, None)));
+        assert!(texts(&rt).contains("gh-7 a bug") && texts(&rt).contains("bug, area:app"), "{}", texts(&rt));
+        assert!(rt.find("real-issue-sync").is_none());
+        press(&mut rt, "real-older");
+        assert_eq!(real(&rt).requests.last(), Some(&wire::issues("octo/repo", None, Some(7))));
+        answer(&mut rt, body(&issues(&[7, 5], None, true, None)));
+        let rows: Vec<_> = rt.elements().into_iter().filter_map(|e| e.key).filter(|k| k.starts_with("issue-")).collect();
+        assert_eq!(rows, ["issue-9", "issue-7", "issue-5"]);
+
+        press(&mut rt, "issue-7");
+        assert_eq!(rt.state.urls.last(), Some(&(true, "/app/octo/repo/issues/7".to_owned())));
+        let mut full = issue(7, "a <b>bug</b>");
+        full.blocked_by = vec!["#3".into(), "octo/other#4".into()];
+        full.comments = 2;
+        let detail = wire::IssueDetail {
+            issue: full,
+            body: "## Why\n\n<img src=x>".into(),
+            author_association: Some("NONE".into()),
+            decisions: vec![wire::Decision { question: "Which?".into(), answer: None }],
+            sync: wire::IssueSync { complete: true, problem: None },
+            ..Default::default()
+        };
+        answer(&mut rt, body(&detail));
+        let drawn = texts(&rt);
+        for said in [
+            "a <b>bug</b>",
+            "by octo · no role in this repository",
+            "blocked by gh-3, octo/other gh-4",
+            "Which?",
+            "Not decided yet.",
+            "<img src=x>",
+        ] {
+            assert!(drawn.contains(said), "{said}: {drawn}");
+        }
+        assert!(drawn.contains("Read 2 comments on GitHub"));
+        press(&mut rt, "real-issue-github");
+        assert_eq!(rt.take_url_requests(), ["https://github.com/octo/repo/issues/7"]);
+        press(&mut rt, "crumb-Issues");
+        assert_eq!(real(&rt).page, Page::Issues { repo: "octo/repo".into(), closed: false });
+    }
+
+    #[test]
+    fn issues_that_may_be_missing_are_never_no_issues() {
+        let mut rt = open_at((390.0, 844.0), Page::Issues { repo: "octo/repo".into(), closed: false });
+        for (complete, problem, says) in [
+            (false, None, "still copying"),
+            (false, Some(wire::ISSUES_REFUSED), "doesn't let mek's App read"),
+            (true, Some(wire::GITHUB_BUDGET_LOW), "hourly budget"),
+            (true, Some(wire::GITHUB_UNREAD), "couldn't be read"),
+        ] {
+            answer(&mut rt, body(&issues(&[], None, complete, problem)));
+            assert!(texts(&rt).contains(says) && rt.find("real-empty").is_none(), "{says}: {}", texts(&rt));
+            press(&mut rt, "real-refresh");
+        }
+        answer(&mut rt, body(&issues(&[], None, true, None)));
+        assert!(texts(&rt).contains("No open issues."));
+        press(&mut rt, "real-issue-state");
+        assert_eq!(real(&rt).requests.last(), Some(&wire::issues("octo/repo", Some("closed"), None)));
+    }
+
+    #[test]
+    fn a_milestone_says_how_far_it_is_and_lists_its_issues() {
+        let mut rt = open_at((1440.0, 900.0), Page::Milestones { repo: "octo/repo".into(), closed: false });
+        let mut late = milestone(2, 3, 1);
+        late.due_ms = Some(0);
+        answer(&mut rt, body(&wire::Milestones { milestones: vec![late, milestone(1, 0, 0)], next: None }));
+        let drawn = texts(&rt);
+        assert!(drawn.contains("25% done · 1 of 4 closed") && drawn.contains("past due") && drawn.contains("nothing in it"), "{drawn}");
+        press(&mut rt, "milestone-2");
+        assert_eq!(real(&rt).requests.last(), Some(&wire::milestone("octo/repo", 2, None, None)));
+        let page = |numbers: &[u64], next: Option<&str>| wire::MilestoneDetail {
+            milestone: milestone(2, 3, 1),
+            issues: numbers.iter().map(|&n| issue(n, "a bug")).collect(),
+            next: next.map(str::to_owned),
+        };
+        answer(&mut rt, body(&page(&[], Some("2"))));
+        assert!(texts(&rt).contains("Only pull requests so far."));
+        press(&mut rt, "real-older");
+        assert_eq!(real(&rt).requests.last(), Some(&wire::milestone("octo/repo", 2, None, Some("2"))));
+        answer(&mut rt, body(&page(&[7], None)));
+        assert!(rt.find("issue-7").is_some() && rt.find("real-older").is_none());
+        press(&mut rt, "real-issue-state");
+        assert_eq!(rt.state.urls.last(), Some(&(true, "/app/octo/repo/milestones/2?state=closed".to_owned())));
+    }
+
+    #[test]
+    fn every_issue_screen_fits_every_size() {
+        let long = "a-very-long-name-that-goes-on-".repeat(6);
+        let repo = "octo/a-very-long-repository-name-that-goes-on-and-on-and-on".to_owned();
+        let mut heavy = issue(1_234_567, &long);
+        heavy.labels = vec![long.clone(), long.clone()];
+        heavy.assignees = vec![long.clone()];
+        heavy.milestone = Some(long.clone());
+        heavy.author.login = long.clone();
+        let mut wide = milestone(1_234_567, 1, 1_000_000);
+        wide.title = long.clone();
+        let sync = wire::IssueSync { complete: false, problem: Some(wire::GITHUB_BUDGET_LOW.into()) };
+        let detail = wire::IssueDetail { issue: heavy.clone(), body: long.repeat(5), body_truncated: true, ..Default::default() };
+        let inside = wire::MilestoneDetail { milestone: wide.clone(), issues: vec![heavy.clone()], next: Some("2".into()) };
+        let screens = [
+            (Page::Issues { repo: repo.clone(), closed: true }, body(&wire::Issues { issues: vec![heavy], next: Some(1), sync })),
+            (Page::Issue { repo: repo.clone(), number: 1_234_567 }, body(&detail)),
+            (Page::Milestones { repo: repo.clone(), closed: false }, body(&wire::Milestones { milestones: vec![wide], next: None })),
+            (Page::Milestone { repo, number: 1_234_567, closed: false }, body(&inside)),
+        ];
+        for &size in SIZES {
+            for (page, reply) in &screens {
+                let mut rt = open_at(size, page.clone());
+                answer(&mut rt, reply.clone());
+                let over = overflow(&rt, size.0);
+                assert!(over.is_empty(), "{page:?} at {size:?} reaches past the window:\n{}", over.join("\n"));
             }
         }
     }
@@ -4279,7 +4433,7 @@ mod server {
         let newer = "fedcba9876543210";
         answer(&mut rt, body(&files(newer, 1, &["a"], None)));
         assert!(rt.find("real-moved").is_some());
-        press(&mut rt, "crumb-#7");
+        press(&mut rt, "crumb-gh-7");
         let mut moved = open_detail();
         moved.pull.head.commit = newer.into();
         answer(&mut rt, body(&moved));
@@ -4301,7 +4455,7 @@ mod server {
         let under = |rt: &Runtime<State>, key: &str| rect(rt, key).expect("drawn");
         assert!(under(&rt, "real-confirm")[1] >= under(&rt, "real-close")[1] + under(&rt, "real-close")[3], "under what asked");
         let asked = texts(&rt);
-        for said in ["Merge pull request #7 of octo/repo into main, by rebase and merge?", "head 0123456", "The base is main."] {
+        for said in ["Merge pull request gh-7 of octo/repo into main, by rebase and merge?", "head 0123456", "The base is main."] {
             assert!(asked.contains(said), "{said}: {asked}");
         }
         hit(&mut rt, "real-cancel");
@@ -4340,7 +4494,7 @@ mod server {
         Page::Stack { repo: "octo/repo".into(), number: 7 }
     }
 
-    /// #5, #7 on it and #9 on that one, all green.
+    /// gh-5, gh-7 on it and gh-9 on that one, all green.
     fn green_stack() -> wire::PullStack {
         let layer = |number: u64, base: &str| wire::StackLayer {
             number,
@@ -4370,7 +4524,7 @@ mod server {
         assert_eq!(real(&rt).requests.last(), Some(&wire::pull_stack("octo/repo", 7)));
         answer(&mut rt, body(&green_stack()));
         let said = texts(&rt);
-        for line in ["#9 layer 9", "green · 2 of 4 jobs reused · head 7012345 · on five", "They land on main", "mek pr land 7"] {
+        for line in ["gh-9 layer 9", "green · 2 of 4 jobs reused · head 7012345 · on five", "They land on main", "mek pr land 7"] {
             assert!(said.contains(line), "{line}: {said}");
         }
         let top = |rt: &Runtime<State>, key: &str| rect(rt, key).expect("drawn")[1];
@@ -4379,7 +4533,7 @@ mod server {
         hit(&mut rt, "real-land");
         assert!(posts(&rt).is_empty());
         let asked = texts(&rt);
-        assert!(asked.contains("Land #5 at 5012345, #7 at 7012345 of octo/repo on main, squashed"), "{asked}");
+        assert!(asked.contains("Land gh-5 at 5012345, gh-7 at 7012345 of octo/repo on main, squashed"), "{asked}");
         space(&mut rt);
         assert!(posts(&rt).is_empty() && real(&rt).act.confirm.is_none(), "Space on Cancel takes it back");
         assert_eq!(focused(&rt), "real-land");
@@ -4392,13 +4546,13 @@ mod server {
         let reads = real(&rt).requests.len();
         let came = wire::Landed {
             layers: vec![wire::LandedLayer { number: 5, commit: HEAD.into() }],
-            stopped: Some("#7 didn't land: GitHub refused.".into()),
+            stopped: Some("gh-7 didn't land: GitHub refused.".into()),
             going: false,
         };
         answer_post(&mut rt, 200, &serde_json::to_string(&came).expect("json"));
         assert_eq!(real(&rt).requests[reads..], [wire::pull_stack("octo/repo", 7)], "the stack is read, nothing is sent");
         answer(&mut rt, body(&green_stack()));
-        assert!(texts(&rt).contains("Landed #5. #7 didn't land: GitHub refused."));
+        assert!(texts(&rt).contains("Landed gh-5. gh-7 didn't land: GitHub refused."));
     }
 
     #[test]
@@ -4409,16 +4563,16 @@ mod server {
         held.unknown = vec!["the commit statuses".into()];
         let rt = signed_in_stack(&held);
         assert!(rt.find("real-land").is_none());
-        for line in ["Held: a check is red.", "Held: #5.", "mek can't read the commit statuses"] {
+        for line in ["Held: a check is red.", "Held: gh-5.", "mek can't read the commit statuses"] {
             assert!(texts(&rt).contains(line), "{line}: {}", texts(&rt));
         }
         // What is above the pull request shown doesn't hold it.
         let mut above = green_stack();
         above.layers[2].hold = Some("it is a draft".into());
         assert!(signed_in_stack(&above).find("real-land").is_some());
-        let none = wire::PullStack { into: "main".into(), hold: Some("#7 isn't an open pull request".into()), ..Default::default() };
+        let none = wire::PullStack { into: "main".into(), hold: Some("gh-7 isn't an open pull request".into()), ..Default::default() };
         let rt = signed_in_stack(&none);
-        assert!(rt.find("real-land").is_none() && texts(&rt).contains("Nothing to land: #7 isn't an open pull request."));
+        assert!(rt.find("real-land").is_none() && texts(&rt).contains("Nothing to land: gh-7 isn't an open pull request."));
         // Signed out of GitHub, it is only read.
         let mut rt = open_at((1440.0, 900.0), stack_page());
         answer_session(&mut rt, Reply::Body(SIGNED_OUT.into()));
@@ -4435,7 +4589,7 @@ mod server {
         assert!(texts(&rt).contains("Look at the stack again"));
         rt.update(|s, _| s.real.as_mut().expect("the server's screens").ask_land());
         assert!(real(&rt).act.confirm.is_none(), "nothing more is asked");
-        press(&mut rt, "crumb-#7");
+        press(&mut rt, "crumb-gh-7");
         answer(&mut rt, body(&open_detail()));
         assert!(texts(&rt).contains("may or may not"), "no landing shows here");
         press(&mut rt, "real-stack-of");
@@ -4457,7 +4611,7 @@ mod server {
 
     #[test]
     fn a_space_after_asking_or_cancelling_sends_nothing() {
-        for (asker, asked) in [("real-merge", "Merge pull request #7"), ("real-close", "Close pull request #7")] {
+        for (asker, asked) in [("real-merge", "Merge pull request gh-7"), ("real-close", "Close pull request gh-7")] {
             // With a draft typed, a focus on the wrong button would post it.
             let mut rt = signed_in_pull((1440.0, 900.0));
             type_in(&mut rt, "a draft");
@@ -4520,7 +4674,7 @@ mod server {
         check(&mut rt, "Conversation");
         // The Space read the screen again, and who is signed in with it.
         answer_session(&mut rt, Reply::Body(SIGNED_IN.into()));
-        hit(&mut rt, "crumb-#7");
+        hit(&mut rt, "crumb-gh-7");
         check(&mut rt, "the breadcrumb");
 
         let mut rt = signed_in_pull((1440.0, 900.0));
@@ -4548,7 +4702,7 @@ mod server {
     fn closing_is_asked_twice_and_a_closed_one_reopens() {
         let mut rt = signed_in_pull((1024.0, 700.0));
         hit(&mut rt, "real-close");
-        assert!(posts(&rt).is_empty() && texts(&rt).contains("Close pull request #7 of octo/repo, which is into main"));
+        assert!(posts(&rt).is_empty() && texts(&rt).contains("Close pull request gh-7 of octo/repo, which is into main"));
         hit(&mut rt, "real-confirm");
         assert_eq!(posts(&rt), [sent(wire::pull_state("octo/repo", 7), &wire::SetPullState { open: false })]);
         answer_post(&mut rt, 200, r#"{"open":false}"#);
@@ -4630,7 +4784,7 @@ mod server {
         hit(&mut rt, "real-conversation");
         answer(&mut rt, body(&wire::Conversation::default()));
         assert!(texts(&rt).contains("Look at the pull request again"), "no merge shows here");
-        press(&mut rt, "crumb-#7");
+        press(&mut rt, "crumb-gh-7");
         answer(&mut rt, body(&open_detail()));
         assert!(!texts(&rt).contains("may or may not") && posts(&rt).len() == 1);
     }
