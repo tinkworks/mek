@@ -1,14 +1,16 @@
-//! Postgres [`Store`], over `mek-db`'s pool (migrations `000041_issues`, `000055_issue_home` and `000056_issue_own`). An import moves its
-//! repository's row of `mek_issue_sync` from where it asked, and writes its issues in the same transaction: of two at
+//! Postgres [`Store`], over `mek-db`'s pool (migrations `000041_issues`, `000055_issue_home`, `000056_issue_own` and
+//! `000057_issue_accepted`). An import moves its repository's row of `mek_issue_sync` from where it asked, and writes its issues in the same transaction: of two at
 //! once, the second waits for that row, finds it moved and writes nothing. An import and a change of
 //! `follows_github` take the repository's advisory lock first, so no import writes after a repository stopped.
 //!
 //! A change of mek's own fields takes that lock too, and writes the issue, the fields it replaced, the links mek set
 //! and the action log's entry in one transaction. The blockers are kept twice for one release: in `own`, which the
-//! version before reads, and in `mek_issue_link`, which this one reads.
+//! version before reads, and in `mek_issue_link`, which this one reads. Accepting a text takes it as well, so no import
+//! changes the text between the look and the write.
 
 use crate::{
-    Ask, Cursor, Entry, MAX_PAGE, Own, Page, Scope, Store, StoreError, Synced, Written, changed, logged, replaced, replaced_by, target,
+    Ask, Cursor, Entry, MAX_PAGE, Own, Page, Scope, Store, StoreError, Synced, Written, acceptance, accepted_before, accepting, changed,
+    logged, person, replaced, replaced_by, target,
 };
 use mek_core::cache::BoxFut;
 use mek_core::clock::SharedClock;
@@ -19,6 +21,9 @@ use std::collections::BTreeMap;
 
 /// The first key of the advisory lock a repository's writes hold, apart from the other crates'.
 const LOCK: i32 = 1_505_733_268;
+
+/// What [`entry`] reads.
+const COLUMNS: &str = "github, own, own_revision, accepted, accepted_entry";
 
 pub struct PgStore {
     pool: Pool,
@@ -55,7 +60,28 @@ fn entry(row: &Row) -> Result<Entry, StoreError> {
         issue: serde_json::from_str(row.get("github")).map_err(store)?,
         own: serde_json::from_str(row.get("own")).map_err(store)?,
         revision: u64::try_from(row.get::<_, i64>("own_revision")).map_err(store)?,
+        accepted: row.get("accepted"),
+        accepted_entry: row.get::<_, Option<i64>>("accepted_entry").map(u64::try_from).transpose().map_err(store)?,
     })
+}
+
+/// Issue `number` inside the caller's transaction, without the links.
+async fn held(tx: &Transaction<'_>, owner: &str, name: &str, number: i64) -> Result<Entry, StoreError> {
+    let sql = format!("SELECT {COLUMNS} FROM mek_issue WHERE tenant = $1 AND repository = $2 AND number = $3");
+    let row = tx.query_opt(&sql, &[&owner, &name, &number]).await.map_err(store)?;
+    entry(&row.ok_or(StoreError::Missing)?)
+}
+
+/// Writes what is accepted of an issue, and the log's entry that changed it, inside the caller's transaction.
+async fn keep_accepted(
+    tx: &Transaction<'_>,
+    (owner, name, number): (&str, &str, i64),
+    accepted: Option<&str>,
+    entry: u64,
+) -> Result<(), StoreError> {
+    let sql = "UPDATE mek_issue SET accepted = $4, accepted_entry = $5 WHERE tenant = $1 AND repository = $2 AND number = $3";
+    tx.execute(sql, &[&owner, &name, &number, &accepted, &big(entry)?]).await.map_err(store)?;
+    Ok(())
 }
 
 /// The blockers mek set on issues `low` to `high`, by issue, as their fields name them.
@@ -261,7 +287,7 @@ impl Store for PgStore {
                 Some(false) => " AND state = 'closed'",
             };
             let sql = format!(
-                "SELECT github, own, own_revision FROM mek_issue \
+                "SELECT {COLUMNS} FROM mek_issue \
                  WHERE tenant = $1 AND repository = $2 AND number < $3{state} ORDER BY number DESC LIMIT $4"
             );
             let client = self.pool.get().await.map_err(store)?;
@@ -277,8 +303,8 @@ impl Store for PgStore {
             let (owner, name) = names(scope)?;
             let Ok(number) = i64::try_from(number) else { return Ok(None) };
             let client = self.pool.get().await.map_err(store)?;
-            let sql = "SELECT github, own, own_revision FROM mek_issue WHERE tenant = $1 AND repository = $2 AND number = $3";
-            let row = client.query_opt(sql, &[&owner, &name, &number]).await.map_err(store)?;
+            let sql = format!("SELECT {COLUMNS} FROM mek_issue WHERE tenant = $1 AND repository = $2 AND number = $3");
+            let row = client.query_opt(&sql, &[&owner, &name, &number]).await.map_err(store)?;
             let Some(mut found) = row.as_ref().map(entry).transpose()? else { return Ok(None) };
             linked(&**client, owner, name, std::slice::from_mut(&mut found)).await?;
             Ok(Some(found))
@@ -337,6 +363,49 @@ impl Store for PgStore {
             let entry = action::append_issue_in(&*tx, self.clock.as_ref(), &undo).await.map_err(logged)?;
             tx.commit().await.map_err(store)?;
             Ok(Written { revision: next, entry: entry.id })
+        })
+    }
+
+    fn accept<'a>(&'a self, scope: &'a Scope, number: u64, text: &'a str, who: &'a Principal) -> BoxFut<'a, Result<u64, StoreError>> {
+        Box::pin(async move {
+            let (owner, name) = names(scope)?;
+            let Ok(key) = i64::try_from(number) else { return Err(StoreError::Missing) };
+            let mut client = self.pool.get().await.map_err(store)?;
+            let tx = client.build_transaction().isolation_level(IsolationLevel::ReadCommitted).start().await.map_err(store)?;
+            hold(&tx, scope).await?;
+            let issue = held(&tx, owner, name, key).await?;
+            issue.may_accept(text, who)?;
+            let action = accepting(who, scope, number, issue.accepted.as_deref(), text)?;
+            let entry = action::append_issue_in(&*tx, self.clock.as_ref(), &action).await.map_err(logged)?;
+            keep_accepted(&tx, (owner, name, key), Some(text), entry.id).await?;
+            tx.commit().await.map_err(store)?;
+            Ok(entry.id)
+        })
+    }
+
+    fn undo_accept<'a>(&'a self, scope: &'a Scope, number: u64, id: u64, who: &'a Principal) -> BoxFut<'a, Result<u64, StoreError>> {
+        Box::pin(async move {
+            person(who)?;
+            let (owner, name) = names(scope)?;
+            let Ok(key) = i64::try_from(number) else { return Err(StoreError::Missing) };
+            if i64::try_from(id).is_err() {
+                return Err(StoreError::NoChange);
+            }
+            let mut client = self.pool.get().await.map_err(store)?;
+            let tx = client.build_transaction().isolation_level(IsolationLevel::ReadCommitted).start().await.map_err(store)?;
+            hold(&tx, scope).await?;
+            let issue = held(&tx, owner, name, key).await?;
+            let done = action::get_issue_in(&*tx, id).await.map_err(store)?.ok_or(StoreError::NoChange)?;
+            let was = accepted_before(&done, &target(scope, number))?;
+            if issue.accepted_entry != Some(id) {
+                return Err(StoreError::Moved);
+            }
+            let redo = acceptance(issue.accepted.as_deref(), was.as_deref());
+            let undo = Action::undo(who.clone(), &done, &redo).map_err(store)?;
+            let entry = action::append_issue_in(&*tx, self.clock.as_ref(), &undo).await.map_err(logged)?;
+            keep_accepted(&tx, (owner, name, key), was.as_deref(), entry.id).await?;
+            tx.commit().await.map_err(store)?;
+            Ok(entry.id)
         })
     }
 }

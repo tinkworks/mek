@@ -27,8 +27,9 @@ async fn writes() -> Writes {
     let (receiver, _) = mek_github::start(settings, github.clone(), clock.clone(), mek_client::TokioSleeper);
     let actions = Arc::new(action::MemStore::new(clock.clone()));
     let store = Arc::new(MemStore::new(actions.clone()));
-    let issue = Issue { number: 1, state: "open".into(), ..Issue::default() };
-    let page = Page { issues: vec![(issue, 5)], next: Cursor::since(5), complete: true };
+    let issue = Issue { number: 1, state: "open".into(), title: "one".into(), ..Issue::default() };
+    let long = Issue { number: 2, body: Some("x".repeat(70_000)), ..issue.clone() };
+    let page = Page { issues: vec![(issue, 5), (long, 5)], next: Cursor::since(5), complete: true };
     let scope = Scope::parse(REPOSITORY).expect("a repository");
     assert_eq!(store.import(&scope, Cursor::default(), &page).await, Ok(true));
     let mut config = config(&github, &clock);
@@ -125,4 +126,53 @@ async fn what_may_not_write_changes_and_logs_nothing() {
     assert_eq!(answer.status, StatusCode::NOT_FOUND);
     assert_eq!(writes.own().await, (Own::default(), 0));
     assert!(writes.actions.get_now(1).is_none());
+}
+
+/// Accepting says which words agents may read: a person's alone, of exactly the text that was shown, and undone.
+#[tokio::test]
+async fn an_admin_accepts_the_text_they_saw_and_takes_that_back() {
+    let writes = writes().await;
+    let digest = mek_issues::digest("one", None);
+    let outside = async || {
+        let scope = Scope::parse(REPOSITORY).expect("a repository");
+        writes.store.one(&scope, 1).await.expect("read").expect("kept").outside()
+    };
+    for (rest, body, expected) in [
+        ("1/accept", json!({}), StatusCode::BAD_REQUEST),
+        ("1/accept", json!({"digest": digest, "force": true}), StatusCode::BAD_REQUEST),
+        ("1/accept", json!({"digest": mek_issues::digest("another", None)}), StatusCode::CONFLICT),
+        ("1/accept", json!({"digest": ""}), StatusCode::CONFLICT),
+        ("9/accept", json!({"digest": digest}), StatusCode::NOT_FOUND),
+        // It is over what is shown, so nobody saw all of it.
+        ("2/accept", json!({"digest": mek_issues::digest("one", Some(&"x".repeat(70_000)))}), StatusCode::BAD_REQUEST),
+        ("1/accept/1/undo", json!({}), StatusCode::NOT_FOUND),
+    ] {
+        let (status, answer) = writes.post(rest, &body).await;
+        assert_eq!(status, expected, "{rest}: {answer}");
+    }
+    let accept = path(REPOSITORY, "1/accept");
+    let body = json!({"digest": digest}).to_string();
+    let mut agent = own_page(&writes.cookie).to_vec();
+    agent.push(("x-mek-acting-as", "agent"));
+    let mut elsewhere = own_page(&writes.cookie).to_vec();
+    elsewhere[2] = ("origin", "https://evil.example");
+    for (headers, expected) in
+        [(agent, StatusCode::FORBIDDEN), (elsewhere, StatusCode::FORBIDDEN), (own_page("other=1").to_vec(), StatusCode::UNAUTHORIZED)]
+    {
+        let answer = send(&writes.served.app, "POST", &accept, Some(&writes.admin), &headers, &body).await;
+        assert_eq!(answer.status, expected, "{}", answer.body);
+    }
+    assert!(outside().await && writes.actions.get_now(1).is_none(), "nothing was accepted or logged");
+
+    let (status, answer) = writes.post("gh-1/accept", &json!({"digest": digest})).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let accepted: wire::IssueAccepted = serde_json::from_value(answer).expect("the wire type");
+    assert!(!outside().await);
+    let log = writes.actions.get_now(accepted.entry).expect("logged");
+    assert!(matches!(&log.action.principal, Principal::Person { user } if user.as_str() == USER.to_ascii_lowercase()));
+    assert_eq!(writes.post("1/accept", &json!({"digest": digest})).await.0, StatusCode::BAD_REQUEST, "agents read it already");
+    let undo = format!("1/accept/{}/undo", accepted.entry);
+    assert_eq!(writes.post(&undo, &json!({})).await.0, StatusCode::OK);
+    assert!(outside().await);
+    assert_eq!(writes.post(&undo, &json!({})).await.0, StatusCode::CONFLICT);
 }

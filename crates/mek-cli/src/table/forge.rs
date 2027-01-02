@@ -219,20 +219,6 @@ pub(super) const ISSUE_IMPORT: Operation = op(
     &[],
     &["imported", "skipped"],
 );
-pub(super) const ISSUE_LIST: Operation = op(
-    ("issue", "list"),
-    Safety::ReadOnly,
-    "Issues. Default: ready ones, open, unblocked and unclaimed, each naming who could take it.",
-    &[LIMIT, param("state", Kind::Text, Need::Never, "ready, open, closed or all. Default: ready.")],
-    &["blockedBy", "claimedBy", "couldTake", "id", "labels", "milestone", "state", "title"],
-);
-pub(super) const ISSUE_VIEW: Operation = op(
-    ("issue", "view"),
-    Safety::ReadOnly,
-    "An issue, its acceptance checks, sub-issues, what blocks it and the changes that name it.",
-    &[ID],
-    &["body", "changes", "checks", "closesWhen", "id", "state", "subIssues", "title"],
-);
 pub(super) const MILESTONE_LIST: Operation = op(
     ("milestone", "list"),
     Safety::ReadOnly,
@@ -392,8 +378,6 @@ pub(super) fn on_github(command: (&str, &str)) -> Option<&'static str> {
     Some(match command {
         ("issue", "close") => "gh issue close",
         ("issue", "create") => "gh issue create",
-        ("issue", "list") => "gh issue list",
-        ("issue", "view") => "gh issue view",
         ("pr", "close") => "gh pr close",
         ("pr", "create") => "gh pr create",
         ("pr", "diff") => "gh pr diff",

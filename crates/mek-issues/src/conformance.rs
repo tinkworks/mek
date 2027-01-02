@@ -1,6 +1,6 @@
 //! The [`Store`] contract, run against a store with nothing in `acme`'s repositories, and the action log it writes to.
 
-use crate::{Ask, Cursor, Decision, Issue, Label, Own, Page, Scope, Store, StoreError, Synced, VERB, Written};
+use crate::{ACCEPT, Ask, Cursor, Decision, Issue, Label, Own, Page, Scope, Store, StoreError, Synced, VERB, Written, digest};
 use mek_settings::action::{self, Name, Principal, State, Step};
 
 fn issue(number: u64, state: &str, title: &str) -> Issue {
@@ -94,6 +94,90 @@ pub async fn run(store: &dyn Store, actions: &dyn action::Store) {
     assert_eq!(store.follows_github(&there).await, Ok(false));
     assert_eq!(store.import(&here, more.next, &later).await, Ok(true));
     assert_eq!(store.one(&here, 4).await.expect("read").expect("kept").issue.title, "four");
+
+    accepting(store, actions).await;
+}
+
+/// Whose words an agent may read: outside until a person accepts exactly the text that is kept, and outside again once
+/// it changes.
+async fn accepting(store: &dyn Store, actions: &dyn action::Store) {
+    let name = |n: &str| Name::new(n).expect("a name");
+    let (sam, bot) = (Principal::person(name("sam")), Principal::agent(name("bot"), name("sam"), name("g1")));
+    let here = Scope::repository("acme", "accepting").expect("a repository");
+    let by = |number: u64, who: Option<&str>, title: &str, body: &str| Issue {
+        body: Some(body.into()),
+        author_association: who.map(str::to_owned),
+        ..issue(number, "open", title)
+    };
+    let mut at = Cursor::default();
+    let mut import = async |issues: Vec<Issue>| {
+        let next = Cursor::since(at.since_ms.saturating_add(10));
+        let page = Page { issues: issues.into_iter().map(|issue| (issue, next.since_ms)).collect(), next, complete: true };
+        assert_eq!(store.import(&here, at, &page).await, Ok(true));
+        at = next;
+    };
+    let one = async |number: u64| store.one(&here, number).await.expect("read").expect("kept");
+    let outside = async || -> Vec<(u64, bool)> {
+        let list = store.list(&here, Ask { limit: 10, ..Ask::default() }).await.expect("list");
+        list.iter().map(|e| (e.issue.number, e.outside())).collect()
+    };
+    let first = by(1, Some("NONE"), "one", "a\0b");
+    import(vec![first.clone(), by(2, None, "two", ""), by(3, Some("MEMBER"), "three", "")]).await;
+    assert_eq!(outside().await, [(3, false), (2, true), (1, true)]);
+
+    // Only what was seen, whole; only by a person; and only what is outside.
+    let text = digest("one", Some("a\0b"));
+    assert_eq!(one(1).await.digest(), text);
+    for other in [digest("one", Some("ab")), digest("one", None), String::new(), text.to_uppercase()] {
+        assert_eq!(store.accept(&here, 1, &other, &sam).await, Err(StoreError::TextChanged), "{other}");
+    }
+    assert!(matches!(store.accept(&here, 1, &text, &bot).await, Err(StoreError::Refused(_))));
+    assert!(matches!(store.accept(&here, 3, &digest("three", None), &sam).await, Err(StoreError::Refused(_))));
+    assert_eq!(store.accept(&here, 9, &text, &sam).await, Err(StoreError::Missing));
+    let own = Own { route: Some("a person".into()), ..Own::default() };
+    let fields = store.set_own(&here, 1, 0, &own, &sam).await.expect("written").entry;
+    assert!(one(1).await.outside(), "a write of mek's fields accepts nothing");
+    let accepted = store.accept(&here, 1, &text, &sam).await.expect("accepted");
+    assert_eq!(outside().await, [(3, false), (2, true), (1, false)]);
+    let kept = one(1).await;
+    assert_eq!((kept.accepted.as_ref(), kept.accepted_entry, kept.own, kept.revision), (Some(&text), Some(accepted), own, 1));
+    assert!(matches!(store.accept(&here, 1, &text, &sam).await, Err(StoreError::Refused(_))), "twice");
+    let log = actions.log("acme/accepting#gh-1", 10).await.expect("log");
+    let log: Vec<_> = log.iter().map(|e| (e.id, e.action.what.as_str(), &e.action.principal)).collect();
+    assert_eq!(log, [(accepted, ACCEPT, &sam), (fields, VERB, &sam)], "what was refused isn't logged");
+
+    // A label, or the state, is no new text. Another title or body is, and its author's own old text isn't.
+    let relabeled = Issue { labels: Vec::new(), state: "closed".into(), ..first.clone() };
+    import(vec![relabeled]).await;
+    assert!(!one(1).await.outside());
+    for changed in [by(1, Some("NONE"), "one", "a\0b."), by(1, Some("NONE"), "One", "a\0b")] {
+        import(vec![changed]).await;
+        assert!(one(1).await.outside());
+        assert_eq!(store.accept(&here, 1, &text, &sam).await, Err(StoreError::TextChanged));
+    }
+    import(vec![first.clone()]).await;
+    assert!(!one(1).await.outside(), "the accepted text again");
+
+    // Its undo takes back that alone, once, and is undone in turn.
+    assert!(matches!(store.undo_accept(&here, 1, accepted, &bot).await, Err(StoreError::Refused(_))));
+    for other in [fields, u64::MAX] {
+        assert_eq!(store.undo_accept(&here, 1, other, &sam).await, Err(StoreError::NoChange));
+    }
+    assert_eq!(store.undo_accept(&here, 2, accepted, &sam).await, Err(StoreError::NoChange));
+    assert_eq!(store.undo_own(&here, 1, accepted, &sam).await, Err(StoreError::NoChange));
+    let undone = store.undo_accept(&here, 1, accepted, &sam).await.expect("undone");
+    assert!(one(1).await.outside());
+    assert_eq!(actions.state(accepted).await, Ok(Some(State::Reversible { undone_by: Some(undone) })));
+    assert_eq!(store.undo_accept(&here, 1, accepted, &sam).await, Err(StoreError::Moved));
+    let again = store.accept(&here, 1, &text, &sam).await.expect("accepted again");
+    assert_eq!(store.undo_accept(&here, 1, accepted, &sam).await, Err(StoreError::Moved), "another acceptance since");
+    let undone = store.undo_accept(&here, 1, again, &sam).await.expect("undone");
+    store.undo_accept(&here, 1, undone, &sam).await.expect("redone");
+    assert!(!one(1).await.outside());
+
+    // Who wrote it is judged at each read: one who is no longer a member is outside, with the same text.
+    import(vec![by(3, Some("CONTRIBUTOR"), "three", "")]).await;
+    assert!(one(3).await.outside());
 }
 
 /// mek's own fields of issue 1 of `here`, which has issues 1 to 3: writes, undos and the action log. What they are

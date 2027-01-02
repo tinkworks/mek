@@ -14,7 +14,7 @@ publish.workspace = true
 doctest = false
 
 [features]
-# `PgStore`, issues on Postgres (migrations 000041_issues, 000055_issue_home and 000056_issue_own).
+# `PgStore`, issues on Postgres (migrations 000041_issues, 000055_issue_home, 000056_issue_own and 000057_issue_accepted).
 postgres = ["dep:mek-db", "mek-db/postgres", "mek-settings/postgres"]
 # `conformance`: the Store contract suite, for running against other stores (e2e).
 conformance = []
@@ -23,6 +23,7 @@ conformance = []
 mek-core.workspace = true
 mek-db = { workspace = true, optional = true }
 mek-settings.workspace = true
+ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

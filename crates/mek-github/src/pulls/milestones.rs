@@ -2,7 +2,7 @@
 //!
 //! Spared as every read for the app, with the token that may read issues and nothing else.
 
-use super::issues::{ISSUE_PERMISSIONS, issue_row};
+use super::issues::{ISSUE_PERMISSIONS, Reader, issue_row};
 use super::{KEPT_FOR, Key, MAX_BODY, MAX_LINE, MAX_LIST, MAX_PAGE, PullReads, Refused, Value, cut, ms, refused};
 use crate::api::MAX_ANSWER;
 use mek_issues::{Entry, Issue};
@@ -69,6 +69,8 @@ impl PullReads {
     }
 
     /// Milestone `number` of `repository`, and page `page` (from 1) of its open or its closed issues, the newest first.
+    /// It is as a person may read it: an agent is told [`wire::MilestoneDetail::for_agent`]. What a maintainer accepted isn't
+    /// looked up, so an accepted issue is still marked as outside.
     pub async fn milestone(&self, repository: &str, number: u64, open: bool, page: u32) -> Result<Arc<wire::MilestoneDetail>, Refused> {
         #[derive(Deserialize)]
         struct One {
@@ -93,7 +95,7 @@ impl PullReads {
         let listed: Vec<One> = api.get_keeping(&self.etags, "listing the milestone's issues", &path, MAX_LIST).await.map_err(refused)?;
         let next = next(listed.len(), ISSUES_PAGE, page);
         let issues = listed.into_iter().filter(|one| one.pull_request.is_none());
-        let issues = issues.map(|one| issue_row(&Entry { issue: one.issue, ..Entry::default() })).collect();
+        let issues = issues.map(|one| issue_row(&Entry { issue: one.issue, ..Entry::default() }, Reader::Person)).collect();
         let detail = Arc::new(wire::MilestoneDetail { milestone: milestone(found), issues, next });
         self.keep(key, Value::Milestone(detail.clone()), KEPT_FOR);
         Ok(detail)

@@ -214,9 +214,9 @@ async fn mistakes_are_answers_the_model_can_read() {
 async fn what_isnt_built_needs_no_token() {
     let connect = || -> Result<Context, Error> { panic!("it asked for a token") };
     let server = Server::new(OPERATIONS, Box::new(connect), Arc::new(Forever), nowhere());
-    let replies = talk(server, &[call(2, "issue_list", json!({})), call(3, "review_approve", json!({}))]).await;
+    let replies = talk(server, &[call(2, "issue_create", json!({})), call(3, "review_approve", json!({}))]).await;
     let of = |id: u64| said(replies.iter().find(|r| r["id"] == id).expect("an answer"));
-    assert_eq!(of(2), (true, "unsupported: `mek issue list` isn't built yet. On GitHub, use `gh issue list`".to_owned()));
+    assert_eq!(of(2), (true, "unsupported: `mek issue create` isn't built yet. On GitHub, use `gh issue create`".to_owned()));
     assert!(of(3).0 && of(3).1.starts_with("forbidden: ") && !of(3).1.contains("gh "), "{:?}", of(3));
 }
 

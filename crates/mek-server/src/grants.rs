@@ -89,8 +89,8 @@ pub(crate) async fn asker<'a>(state: &AppState, tokens: &'a ApiTokens, headers: 
 impl Asker<'_> {
     /// What the asker may do in `tenant`, and the name the audit log gives them; `None` if nothing there.
     ///
-    /// `mek` says an agent asks with its person's token: it then acts as that person's agent, which may write settings
-    /// if the person may, and is recorded as the agent, not as the person.
+    /// `mek` says an agent asks with its person's token: it then acts as that person's agent, which reads issues as an
+    /// agent does, may write settings if the person may, and is recorded as the agent, not as the person.
     pub(crate) async fn standing(&self, state: &AppState, tenant: &Scope, acting: bool) -> Result<Option<(Grant, String)>, Response> {
         let (grant, name) = match self {
             Asker::Token(_, own, _) if *own != tenant => return Ok(None),
@@ -105,7 +105,7 @@ impl Asker<'_> {
         Ok(Some(match grant {
             Grant::Role(role) if acting => {
                 let access = if role >= Role::Maintain { Access::Write } else { Access::Read };
-                (Grant::Agent(May { settings: Some(access), ..May::default() }), format!("agent:mek for {name}"))
+                (Grant::Agent(May { settings: Some(access), issues: true, ..May::default() }), format!("agent:mek for {name}"))
             }
             grant => (grant, name),
         }))

@@ -3905,7 +3905,10 @@ mod server {
         answer(&mut rt, body(&wire::Runs::default()));
         press(&mut rt, "real-issues");
         assert_eq!(rt.state.urls.last(), Some(&(true, "/app/octo/repo/issues".to_owned())));
-        answer(&mut rt, body(&issues(&[9, 7], Some(7), true, None)));
+        let mut first = issues(&[9, 7], Some(7), true, None);
+        first.issues[0].outside = true;
+        answer(&mut rt, body(&first));
+        assert_eq!(texts(&rt).matches("from outside").count(), 1, "{}", texts(&rt));
         assert!(texts(&rt).contains("gh-7 a bug") && texts(&rt).contains("bug, area:app"), "{}", texts(&rt));
         assert!(rt.find("real-issue-sync").is_none());
         press(&mut rt, "real-older");
@@ -3919,6 +3922,7 @@ mod server {
         let mut full = issue(7, "a <b>bug</b>");
         full.blocked_by = vec!["#3".into(), "octo/other#4".into()];
         full.comments = 2;
+        full.outside = true;
         let detail = wire::IssueDetail {
             issue: full,
             body: "## Why\n\n<img src=x>".into(),
@@ -3932,6 +3936,7 @@ mod server {
         for said in [
             "a <b>bug</b>",
             "by octo · no role in this repository",
+            "agents don't get this text until a maintainer accepts it",
             "blocked by gh-3, octo/other gh-4",
             "Which?",
             "Not decided yet.",

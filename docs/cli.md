@@ -40,6 +40,8 @@ whether it changes anything, and becomes a command and an MCP tool.
 | `mek pr checks gh-N` | `pr_checks` | every check on the newest commit, and one verdict | 1 |
 | `mek pr stack gh-N` | `pr_stack` | the stack it is in, bottom first, each layer's verdict against the branch it lands on ([stacks.md](stacks.md)) | 2 |
 | `mek pr land gh-N` | `pr_land` | changes: lands the stack up to it, bottom first, all or nothing, with no push and no check run again; main runs once, on the top layer (docs/stacks.md) | 2 |
+| `mek issue list [--state] [--limit] [--before gh-N]` | `issue_list` | a repository's issues, from mek's server ([issues.md](issues.md)) | 2 |
+| `mek issue view gh-N` | `issue_view` | one issue, with its text, blockers, route and decisions | 2 |
 | `mek mcp` | | all of these as tools | 1 |
 
 **Every action in the app is one of these, and every one of these is in the app** (owner, 2026-12-17).
@@ -47,7 +49,10 @@ The app's surfaces and actions are a table too, `crates/mek-ux`, whose tests fai
 no command and tool, or a command has no action. The commands of mek's own surfaces (`inbox`, `review`,
 `pr`, `queue`, `flaky`, `pipeline`, `issue`, `alert`, `advisory`, `repo`, `code`, `search`, `billing`,
 `access`) are designed and answer that they aren't served yet, but `repo view`, which says how mek's git
-mirror of a repository is (#542). `settings` is served: it asks mek's own server, with `MEK_TOKEN`, and that token decides who may change what (docs/settings.md). So are `trust`
+mirror of a repository is (#542), and `issue list` and `issue view`. These two ask mek's own server as `settings` does. An
+agent, over MCP or without a terminal, is told of an issue from outside that nobody accepted only its number, state,
+author and `outside`, by the server and once more by `mek`. Accepting one is no command yet: it is for a person signed in
+to the app. `settings` is served: it asks mek's own server, with `MEK_TOKEN`, and that token decides who may change what (docs/settings.md). So are `trust`
 (the trust ladder: levels, agents' levels, undo, log), `transfer` (handing an org's ownership to a
 maintainer: `show`, `start`, `withdraw`, `accept`; the owner starts, the person named accepts, never an
 agent, over a route, a command or MCP, and the answer to anyone else is the same refusal) and `vouch`
@@ -243,8 +248,10 @@ chosen, that is an error. mek's server is mek's however it is named: `--host 127
 `-R 127.0.0.1:4000/OWNER/NAME`, `GH_HOST` or a remote on it, with `MEK_URL=http://127.0.0.1:4000`, all
 mean mek. Hosts are compared lowercase, without a final dot and without the scheme's own port, so
 `MEK_URL=https://mek.example:443` and `GH_HOST=mek.example` are one server; `localhost` and `127.0.0.1`
-are still two names. `mek repo view`, `mek settings`, `mek transfer`, `mek trust` and `mek vouch` ask mek's server whatever the repository's host, so it needs no
-GitHub token; `mek mcp` still needs one for the host it asks, settings tools included.
+are still two names. `mek repo view`, `mek issue`, `mek settings`, `mek transfer`, `mek trust` and `mek vouch` ask mek's
+server whatever the repository's host, so they need no GitHub token. `mek mcp` has one host for all its tools and needs that
+host's token, also for the tools that ask mek's server: without a GitHub token, start it as `mek mcp --host mek` to use
+`issue_list`, `issue_view` and the settings tools.
 
 What a backend can't do is an error that names the backend, the operation and the reason, with exit
 code 7. An empty list only ever means that there is nothing.

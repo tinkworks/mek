@@ -195,6 +195,18 @@ fn write_routes(app: Router<AppState>) -> Router<AppState> {
         .route("/api/app/repositories/{owner}/{repo}/pulls/{number}/state", post(set_state))
         .route("/api/app/repositories/{owner}/{repo}/issues/{number}/own", post(crate::issues_api::write::set))
         .route("/api/app/repositories/{owner}/{repo}/issues/{number}/own/{entry}/undo", post(crate::issues_api::write::undo))
+        .route("/api/app/repositories/{owner}/{repo}/issues/{number}/accept", post(crate::issues_api::write::accept))
+        .route("/api/app/repositories/{owner}/{repo}/issues/{number}/accept/{entry}/undo", post(crate::issues_api::write::undo_accept))
+}
+
+/// The same issues for `mek issue list` and `view`, and for agents (`issues_api::by_token`): only with
+/// `MEK_API_TOKENS` and the GitHub App.
+fn issue_token_routes(app: Router<AppState>, state: &AppState) -> Router<AppState> {
+    if state.0.github.is_none() || state.0.issues.is_none() {
+        return app;
+    }
+    app.route("/api/repos/{owner}/{repo}/issues", get(crate::issues_api::by_token::issues))
+        .route("/api/repos/{owner}/{repo}/issues/{number}", get(crate::issues_api::by_token::issue))
 }
 
 /// Adds the account pages and routes: behind Access, and not at all without it, unless they are open.
@@ -333,6 +345,11 @@ fn compression() -> CompressionLayer<impl Predicate> {
 ///   repository and only from mek's own page (`act::write`)
 /// - `POST /api/app/repositories/{owner}/{repo}/issues/{number}/own` and `.../own/{entry}/undo` change mek's own
 ///   fields of an issue and undo that, in the action log, for the same and never for an agent (`issues_api::write`)
+/// - `POST .../issues/{number}/accept` and `.../accept/{entry}/undo` accept the text of an issue from outside, so that
+///   agents may read it, and undo that, for the same
+/// - `GET /api/repos/{owner}/{repo}/issues` and `.../issues/{number}` answer a person of the tenant, or an agent whose
+///   grant names `issues:read`, without the words of an issue from outside that nobody accepted, only when
+///   `MEK_API_TOKENS` is set and with the GitHub App (`issues_api::by_token`)
 ///
 /// With Cloudflare Access configured (`MEK_ACCESS_*`), `/`, `/app/`, `/admin/`, `/limits/`, `/runs/` and `/api/app/` answer only a request
 /// carrying an admin's valid Access token, and 403 any other, the Fly address included (`access`). So do the
@@ -408,7 +425,7 @@ pub fn router(state: AppState) -> Router {
         app = git_routes(app);
     }
     if state.0.settings.is_some() {
-        app = settings_routes(app);
+        app = issue_token_routes(settings_routes(app), &state);
         if state.0.accounts.as_ref().is_some_and(accounts::AccountsApi::is_open) {
             app = access_routes(app);
         }

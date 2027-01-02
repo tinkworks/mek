@@ -21,6 +21,7 @@ mek runs as one container on [Fly](https://fly.io), with its database on [Neon](
 | `/auth/github/*`, `/api/app/github*` | signing an admin in to GitHub to act as themselves ([access.md](access.md#acting-as-yourself-on-github)); a 404 before Access and `MEK_GITHUB_ACTIONS_CLIENT_ID` and `..._SECRET` are set | only an admin signed in through Cloudflare Access |
 | `POST /api/app/repositories/*/pulls/*/...` | comments, reviews, merges, stack landings, closes and reopens on a configured repository's pull requests, with the signed-in person's own GitHub token ([access.md](access.md#what-they-may-do)) | only such an admin, from mek's own page |
 | `/api/app/repositories/*/issues*`, `/api/app/repositories/*/milestones*` | mek's copy of a configured repository's [issues](#the-apps-issues), and its milestones from GitHub | only an admin signed in through Cloudflare Access; a 404 before Access and the GitHub App are set up |
+| `https://mek.fly.dev/api/repos/*/issues*` | the same issues, for `mek issue list` and `view`; an agent isn't told the words of one [from outside](issues.md#whose-words-an-agent-reads) that no maintainer accepted; a 404 before `MEK_API_TOKENS` and the GitHub App are set up | whoever has a token for that tenant: a person, or an agent with `issues:read`. Others get a 401, a 403 or a 404 |
 | `/account`, `/api/account` | people's [accounts](accounts.md): the pages and their API; a 404 before `MEK_ACCOUNTS` is set | only an admin signed in through Cloudflare Access, a 403 otherwise; anyone with `MEK_ACCOUNTS=open` |
 | `https://mek.fly.dev/healthz` | `{"status":"ok"}` | anyone |
 | `https://mek.fly.dev/github/webhook` | takes a delivery, once [the GitHub App](#the-first-check) is set up; a 404 before | whoever has the webhook secret: GitHub. Others get a 401 |
@@ -70,7 +71,7 @@ secrets. None has a default that has to be kept secret. The GitHub App's are [be
 | `MEK_PROVENANCE_KEY` | the provenance log's signing key, base64 PKCS#8 Ed25519 (`mek hook keygen --key <file>` writes one); a secret, no default | the provenance routes are off, and the boot log names `MEK_PROVENANCE_KEY` |
 | `MEK_LOCAL_SIGNERS` | `name=key` entries separated by commas: the Ed25519 public keys (64 hex digits) of the owner and of each of their agents, whose reseetz check receipts count; a bare key is named `owner`, and the name (`a-z`, `0-9`, `-`) is shown in the job's row of the `mek` check as a job's answer from the owner's machine ([design.md](design.md#answers-from-the-owners-machine)); not a secret. Needs `MEK_DAEMON_TOKEN` and `DATABASE_URL` | `/daemon/local/*` is off; a malformed list, or one without the other two, is named in the boot log |
 | `MEK_PROVENANCE_NOTARIES` | comma-separated hex public keys of the notaries whose provider proofs count | none: every record is logged as unproven |
-| `MEK_API_TOKENS` | the bearer tokens of the settings, [monthly limits](#monthly-limits), trust ladder and vouches, requests, sessions and check routes: entries separated by commas or newlines, each `PRINCIPAL TENANT GRANT TOKEN` ([settings.md](settings.md#who-may-change-them)); a secret, no default | those routes are off, and the boot log names `MEK_API_TOKENS`; a malformed entry is named by its place, never its text |
+| `MEK_API_TOKENS` | the bearer tokens of the settings, [monthly limits](#monthly-limits), trust ladder and vouches, requests, issues, sessions and check routes: entries separated by commas or newlines, each `PRINCIPAL TENANT GRANT TOKEN` ([settings.md](settings.md#who-may-change-them)); a secret, no default | those routes are off, and the boot log names `MEK_API_TOKENS`; a malformed entry is named by its place, never its text |
 | `MEK_REQUEST_UNDO_DAYS` | for how many whole days, 1 to 365, a maintainer can take back [deleting a stranger's request](requests.md#deleting-them) | 7 days |
 | `MEK_REQUEST_REMOVAL_WAIT_HOURS` | how many whole hours, 1 to 720, a confirmed [removal of a request's text](requests.md#removing-a-requests-text) waits | 24 hours |
 | `MEK_ACCOUNTS` | `on` serves sign-up and sign-in to admins signed in through Cloudflare Access, and to nobody without `MEK_ACCESS_*`; `open` serves them to anyone ([accounts.md](accounts.md#who-can-reach-them)); not a secret. Leave it unset until the `MEK_MAIL_*` variables below are set | the `/account` pages and `/api/account*` routes are off, and the boot log names `MEK_ACCOUNTS` |
@@ -621,6 +622,11 @@ minute for a repository, by a token that may read issues and nothing else, under
 the installation hasn't accepted the App's "Issues" permission, or GitHub can't be read, they answer what is kept, and
 `sync.problem` says why: `issues_refused`, `github_budget_low` or `github_unread`. Issues of a private repository are
 kept too, with everything a stranger wrote in them, unmasked.
+
+`/api/repos/{owner}/{repo}/issues` and `issues/{number}` answer the same to a token of `MEK_API_TOKENS`. A person gets what
+someone outside wrote, marked `outside`. An agent gets its number, state and author alone until a maintainer accepts
+the text ([issues.md](issues.md#whose-words-an-agent-reads)). An agent's token needs `issues:read` for it, which no
+token from before has.
 
 `/api/app/repositories/{owner}/{repo}/milestones` and `milestones/{number}` read GitHub as they are asked, as the pull
 requests above do, with the same token as the issues; nothing of them is stored. Without the permission they are a 503

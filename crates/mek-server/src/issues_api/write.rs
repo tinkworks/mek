@@ -7,6 +7,10 @@
 //! write of the app (`act::write`). No agent's grant names this, so a request that says an agent asks is refused.
 //!
 //! The text is cleaned as it is written, and refused if erk finds a secret in it.
+//!
+//! `POST .../issues/{number}/accept` accepts the text of an issue from outside, so that agents may read it, and
+//! `.../accept/{entry}/undo` takes that back, for the same person in the same way. It is asked with the digest that the
+//! issue was read with (`wire::IssueDetail::digest`): another text, or one that was shown cut, isn't accepted.
 #![deny(clippy::arithmetic_side_effects)]
 
 use crate::act::{AdminEmail, SameOrigin, api, refuse};
@@ -20,6 +24,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use mek_core::text::{clean, line};
+use mek_github::pulls::{Reader, issue_detail};
 use mek_issues::{Decision, Own, Scope, Store, StoreError, Written};
 use mek_settings::action::{Name, Principal};
 use mek_ux::wire;
@@ -129,15 +134,32 @@ async fn checked(own: Own) -> Result<Own, Response> {
 fn answer(written: Result<Written, StoreError>) -> Result<Response, Response> {
     match written {
         Ok(written) => Ok(no_store(Json(wire::IssueWritten { revision: written.revision, entry: written.entry }))),
-        Err(StoreError::Missing) => Err(missing("no such issue")),
-        Err(error @ StoreError::NoChange) => Err(missing(&error.to_string())),
-        Err(error @ StoreError::Moved) => Err(refuse(StatusCode::CONFLICT, "moved", &error.to_string())),
-        Err(error @ StoreError::Refused(_)) => Err(refuse(StatusCode::BAD_REQUEST, "bad_request", &error.to_string())),
-        Err(error @ StoreError::Store(_)) => {
-            tracing::warn!(%error, "could not write an issue's fields");
-            Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "the issue can't be written now"))
+        Err(error) => Err(unwritten(&error)),
+    }
+}
+
+fn accepted(entry: Result<u64, StoreError>) -> Result<Response, Response> {
+    entry.map(|entry| no_store(Json(wire::IssueAccepted { entry }))).map_err(|error| unwritten(&error))
+}
+
+fn unwritten(error: &StoreError) -> Response {
+    match error {
+        StoreError::Missing | StoreError::NoChange => missing(&error.to_string()),
+        StoreError::Moved | StoreError::TextChanged => refuse(StatusCode::CONFLICT, "moved", &error.to_string()),
+        StoreError::Refused(_) => refuse(StatusCode::BAD_REQUEST, "bad_request", &error.to_string()),
+        StoreError::Store(_) => {
+            tracing::warn!(%error, "could not write an issue");
+            refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "the issue can't be written now")
         }
     }
+}
+
+/// The request's JSON, read only once it is known that it may write.
+async fn sent<T: serde::de::DeserializeOwned>(body: Body) -> Result<T, Response> {
+    let body = axum::body::to_bytes(body, MAX_REQUEST)
+        .await
+        .map_err(|_| refuse(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "the request is too large"))?;
+    serde_json::from_slice(&body).map_err(|_| refuse(StatusCode::BAD_REQUEST, "bad_request", "the request doesn't read"))
 }
 
 pub(crate) async fn set(
@@ -150,11 +172,7 @@ pub(crate) async fn set(
 ) -> Response {
     let write = async {
         let write = begin(&state, &email, &headers, (&owner, &repo, &issue))?;
-        let body = axum::body::to_bytes(body, MAX_REQUEST)
-            .await
-            .map_err(|_| refuse(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "the request is too large"))?;
-        let asked: Asked =
-            serde_json::from_slice(&body).map_err(|_| refuse(StatusCode::BAD_REQUEST, "bad_request", "the request doesn't read"))?;
+        let asked: Asked = sent(body).await?;
         let own = checked(asked.own.into()).await?;
         answer(write.store.set_own(&write.scope, write.number, asked.revision, &own, &write.who).await)
     };
@@ -172,6 +190,51 @@ pub(crate) async fn undo(
         let write = begin(&state, &email, &headers, (&owner, &repo, &issue))?;
         let entry = crate::pulls_api::number(&entry).ok_or_else(|| missing("no such change of this issue's fields"))?;
         answer(write.store.undo_own(&write.scope, write.number, entry, &write.who).await)
+    };
+    write.await.unwrap_or_else(|refused| refused)
+}
+
+/// What accepting is asked with.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Accepting {
+    /// [`wire::IssueDetail::digest`], of the text that was shown.
+    digest: String,
+}
+
+pub(crate) async fn accept(
+    AdminEmail(email): AdminEmail,
+    _: SameOrigin,
+    State(state): State<AppState>,
+    Path((owner, repo, issue)): Path<(String, String, String)>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let write = async {
+        let write = begin(&state, &email, &headers, (&owner, &repo, &issue))?;
+        let Accepting { digest } = sent(body).await?;
+        // A digest isn't secret: who was shown a text cut could work it out from GitHub's.
+        let kept = write.store.one(&write.scope, write.number).await.map_err(|error| unwritten(&error))?;
+        let kept = kept.ok_or_else(|| missing("no such issue"))?;
+        if issue_detail(&kept, wire::IssueSync::default(), Reader::Person).digest.is_none() {
+            return Err(refuse(StatusCode::BAD_REQUEST, "bad_request", "the text is too long to be shown whole, so it can't be accepted"));
+        }
+        accepted(write.store.accept(&write.scope, write.number, &digest, &write.who).await)
+    };
+    write.await.unwrap_or_else(|refused| refused)
+}
+
+pub(crate) async fn undo_accept(
+    AdminEmail(email): AdminEmail,
+    _: SameOrigin,
+    State(state): State<AppState>,
+    Path((owner, repo, issue, entry)): Path<(String, String, String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let write = async {
+        let write = begin(&state, &email, &headers, (&owner, &repo, &issue))?;
+        let entry = crate::pulls_api::number(&entry).ok_or_else(|| missing("no such change of this issue"))?;
+        accepted(write.store.undo_accept(&write.scope, write.number, entry, &write.who).await)
     };
     write.await.unwrap_or_else(|refused| refused)
 }

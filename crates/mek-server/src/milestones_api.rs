@@ -2,14 +2,16 @@
 //! milestones and the issues in one, read from GitHub as they are asked (`mek_github::pulls`) and not stored. Behind
 //! the same gate, turns and deadline as `pulls_api`, and as sparing of GitHub's budget; nothing runs on a timer.
 //!
-//! Titles and descriptions are passed on as data, and nothing here acts on them.
+//! Titles and descriptions are passed on as data, and nothing here acts on them. A request that says an agent asks is
+//! told no word of an issue from outside, also of an accepted one: what was accepted isn't looked up here.
 #![deny(clippy::arithmetic_side_effects)]
 
 use crate::pulls_api::{asked, bad, read, reads, refuse, why};
 use crate::read_api::SignedIn;
+use crate::settings::ACTING_AS;
 use crate::state::AppState;
 use axum::extract::{Path, RawQuery, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use mek_github::pulls::Refused;
 use mek_ux::wire;
@@ -52,6 +54,7 @@ pub(crate) async fn milestone(
     _: SignedIn,
     State(state): State<AppState>,
     Path((owner, repo, milestone)): Path<(String, String, String)>,
+    headers: HeaderMap,
     RawQuery(query): RawQuery,
 ) -> Response {
     let (open, page) = match asked(query.as_deref()) {
@@ -61,7 +64,8 @@ pub(crate) async fn milestone(
     read(&state, async {
         let number = wire::github_number(&milestone).ok_or_else(missing)?;
         let detail = reads(&state)?.milestone(&format!("{owner}/{repo}"), number, open, page).await;
-        Ok(wire::MilestoneDetail::clone(&*detail.map_err(|refused| said(&refused))?))
+        let detail = wire::MilestoneDetail::clone(&*detail.map_err(|refused| said(&refused))?);
+        Ok(if headers.contains_key(ACTING_AS) { detail.for_agent() } else { detail })
     })
     .await
 }
@@ -188,6 +192,27 @@ mod tests {
         assert_eq!(here.github.requests(), asked, "handed out again");
         let (status, body) = here.ask(&wire::milestone(REPO, 77, None, None), Some(&token("owner@example.com"))).await;
         assert_eq!((status, &body["error"]["message"]), (StatusCode::NOT_FOUND, &json!("no such milestone")));
+    }
+
+    /// What was accepted isn't looked up here, so an outsider's issue is withheld from an agent in any case.
+    #[tokio::test]
+    async fn an_agent_is_told_no_word_of_a_milestones_issue_from_outside() {
+        let here = served(true, true);
+        here.github.listed_issue(json!({
+            "id": 13, "number": 13, "title": "a member's", "state": "open", "milestone": {"number": 1, "title": "M1"},
+            "author_association": "MEMBER", "updated_at": "2026-12-02T00:00:00Z",
+        }));
+        let path = wire::milestone(REPO, 1, None, None);
+        // First as a person: the kept answer isn't handed to the agent.
+        let seen: wire::MilestoneDetail = here.read(&path).await;
+        assert!(seen.issues.iter().any(|i| i.title == "issue 10" && i.outside && !i.withheld));
+        let request = Request::builder().uri(&path).header(crate::access::HEADER, token("owner@example.com")).header(ACTING_AS, "agent");
+        let answer = here.app.clone().oneshot(request.body(Body::empty()).expect("request")).await.expect("response");
+        let told = axum::body::to_bytes(answer.into_body(), usize::MAX).await.expect("body");
+        let told: wire::MilestoneDetail = serde_json::from_slice(&told).expect("the wire type");
+        let mut issues: Vec<_> = told.issues.iter().map(|i| (i.number, i.title.as_str(), i.withheld)).collect();
+        issues.sort_unstable();
+        assert_eq!(issues, [(10, "", true), (13, "a member's", false)]);
     }
 
     #[tokio::test]
