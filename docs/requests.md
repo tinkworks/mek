@@ -97,7 +97,7 @@ environment) can ask the route as that person.
 
 For good: the owner's decision (2027-01-01). What mek makes of it, such as how requests are deleted,
 is in [issues.md](issues.md#requests): deleting one will hide it, not remove it, and isn't built yet. Nothing expires,
-and none is dropped to make room, so a full repository refuses new ones with `full` until its limit is raised.
+and none is dropped to make room, so until deleting is built a full repository stays full and refuses new ones with `full`.
 
 The version before migration `000049_requests_kept` deleted requests over 30 days old. A deploy can roll back to it, so
 a trigger skips every deletion whose transaction hasn't said `set_config('mek.delete_requests', 'on', true)`. After a
@@ -109,5 +109,5 @@ What is decided for these, and how a request becomes an issue: [issues.md](issue
 
 - Who sent it. mek has no sign-in yet, so a request is anonymous: a maintainer can't reply, promote
   the person or block them until a stranger signs in with GitHub.
-- Deleting them, which hides them: by a maintainer, or by who sent them. And a limit that operators can raise.
+- Deleting them, which hides them: by a maintainer, or by who sent them.
 - A maintainer's view in the app and a person-only command; the inbox item a new request makes.
