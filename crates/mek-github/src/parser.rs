@@ -237,10 +237,14 @@ fn send(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
 }
 
 fn receive(from: &mut impl Read) -> io::Result<Vec<u8>> {
+    receive_within(from, MAX_FRAME)
+}
+
+fn receive_within(from: &mut impl Read, most: u64) -> io::Result<Vec<u8>> {
     let mut length = [0; 8];
     from.read_exact(&mut length)?;
     let length = u64::from_le_bytes(length);
-    if length > MAX_FRAME {
+    if length > most {
         return Err(wrong("a frame is too long"));
     }
     let mut bytes = Vec::new();
@@ -286,7 +290,7 @@ fn serve(from: &mut impl Read, out: &mut impl Write) -> io::Result<()> {
         Err(why) => json!({"refused": why}),
     };
     send_json(out, &said)?;
-    if question["cache"] == true && judged.is_ok() {
+    if question["keep"] == true && judged.is_ok() {
         send(out, &cache)?;
     }
     out.flush()
@@ -300,7 +304,7 @@ fn ask_for(paths: &[String], from: &mut impl Read, out: &mut impl Write) -> io::
 }
 
 /// The server's side: sends `question` with its `files`, and gives `load` what is asked for until the answer comes. A
-/// `cache`, when there is one, goes with the files, and the answer's takes its place.
+/// `cache`, when there is one, goes with the files, and when the question says `keep` the answer's takes its place.
 fn ask(
     from: &mut impl Read,
     out: &mut impl Write,
@@ -334,8 +338,12 @@ fn ask(
         let outcome = Outcome::ALL.iter().find(|outcome| said["outcome"] == outcome.as_str());
         let (Some(outcome), Some(summary)) = (outcome, said["summary"].as_str()) else { return Err(wrong("no answer").into()) };
         let answer = Answer::new(*outcome, said["value"].clone(), summary).map_err(|error| Stopped::Said(error.to_string()))?;
-        if let Some(cache) = cache {
-            *cache = receive(from)?;
+        if let Some(cache) = cache.filter(|_| question["keep"] == true) {
+            // The answer stands without it: the next call has the cache this one had.
+            match receive_within(from, crate::nagz_cache::MAX_CACHE as u64) {
+                Ok(kept) => *cache = kept,
+                Err(error) => tracing::warn!(%error, "nagz's cache didn't come back with its answer"),
+            }
         }
         return Ok(answer);
     }
@@ -529,12 +537,12 @@ fn ask_process(
     }
 }
 
-/// `cache` is replaced by what nagz kept this time.
+/// `cache` is replaced by what nagz kept this time, or emptied when that is over its size: the next call starts it again.
 fn nagz_here(merge: Merge, load: &mut Load<'_>, allow_warnings: bool, cache: &mut Vec<u8>) -> Result<Answer, String> {
     let threads = std::thread::available_parallelism().map_or(1, usize::from);
     let mut kept = nagz::Cache::from_bytes(cache);
     let linted = crate::nagz::lint_with(merge, load, allow_warnings, threads, &mut kept)?;
-    *cache = kept.to_bytes();
+    *cache = Some(kept.to_bytes()).filter(|kept| kept.len() <= crate::nagz_cache::MAX_CACHE).unwrap_or_default();
     crate::nagz::answer(&linted).map_err(|error| error.to_string())
 }
 
@@ -553,18 +561,19 @@ fn nagz_question(merge: Merge, allow_warnings: bool) -> (Value, impl Iterator<It
     (question, bytes.into_iter())
 }
 
-/// `nagz()`'s answer for `merge`, within the limits. What `cache` has isn't parsed again, and an answer leaves in it what the
-/// next call needs. Blocks.
+/// `nagz()`'s answer for `merge`, within the limits. What `cache` has isn't parsed again, and with `keep` an answer leaves in it
+/// what the next call needs. Blocks.
 pub(crate) fn nagz(
     running: &Running,
     merge: Merge,
     load: &mut Load<'_>,
     allow_warnings: bool,
-    cache: &mut Vec<u8>,
+    (cache, keep): (&mut Vec<u8>, bool),
 ) -> Result<Answer, Unjudged> {
     let Some(program) = PROGRAM.get() else { return nagz_here(merge, load, allow_warnings, cache).map_err(Unjudged::Files) };
     let (mut question, files) = nagz_question(merge, allow_warnings);
     question["cache"] = json!(true);
+    question["keep"] = json!(keep);
     ask_process((program, LIMITS, running), &question, files, load, Some(cache))
 }
 
@@ -634,20 +643,27 @@ mod tests {
 
     #[test]
     fn the_cache_comes_back_with_the_answer_and_spares_the_next_parse() {
-        let lint = |cache: &mut Vec<u8>| {
+        let lint_to = |cache: &mut Vec<u8>, keep: bool| {
             let (mut question, files) = nagz_question(merge(), false);
             question["cache"] = json!(true);
+            question["keep"] = json!(keep);
             let ((mut theirs, mut out), (mut from, mut back)) = (io::pipe().expect("a pipe"), io::pipe().expect("a pipe"));
             std::thread::scope(|scope| {
                 scope.spawn(move || serve(&mut theirs, &mut back));
                 let answer = ask(&mut from, &mut out, &question, files, &mut |paths: &[String]| Ok(held(paths)), Some(cache));
                 drop(out);
                 let Ok(answer) = answer else { panic!("no answer") };
+                let mut more = Vec::new();
+                from.read_to_end(&mut more).expect("the end");
+                assert!(more.is_empty(), "nothing is sent that nobody reads");
                 (answer.outcome, answer.value, answer.summary)
             })
         };
+        let lint = |cache: &mut Vec<u8>| lint_to(cache, true);
         let mut cache = Vec::new();
-        let cold = lint(&mut cache);
+        let cold = lint_to(&mut cache, false);
+        assert!(cache.is_empty(), "a fork's isn't asked for");
+        assert_eq!(lint(&mut cache), cold);
         assert_eq!(nagz::Cache::from_bytes(&cache).len(), 2, "both files' findings");
         let kept = cache.clone();
         assert_eq!(lint(&mut cache), cold);
@@ -655,6 +671,27 @@ mod tests {
         let mut nonsense = b"{".to_vec();
         assert_eq!(lint(&mut nonsense), cold, "what isn't a cache is none");
         assert_eq!(nonsense, kept);
+        let mut large = nagz::Cache::default();
+        large.insert("k".repeat(crate::nagz_cache::MAX_CACHE), Vec::new());
+        let mut large = large.to_bytes();
+        assert_eq!(lint(&mut large), cold);
+        assert!(large.is_empty(), "one over its size comes back empty");
+    }
+
+    #[test]
+    fn an_answer_whose_cache_does_not_come_stands() {
+        let question = json!({"cache": true, "keep": true});
+        let mut answer = Vec::new();
+        send_json(&mut answer, &json!({"outcome": "passed", "value": {}, "summary": "fine"})).expect("sent");
+        let too_long = u64::try_from(crate::nagz_cache::MAX_CACHE).expect("a length").saturating_add(1).to_le_bytes();
+        for rest in [&b""[..], &[9, 0], &[9, 0, 0, 0, 0, 0, 0, 0, b'{'], &too_long] {
+            let said = [&answer[..], rest].concat();
+            let mut cache = b"before".to_vec();
+            let none = &mut |_: &[String]| Err("nothing is held".to_owned());
+            let got = ask(&mut &said[..], &mut io::sink(), &question, std::iter::empty(), none, Some(&mut cache));
+            assert!(matches!(got, Ok(answer) if answer.summary == "fine"), "{rest:?}");
+            assert_eq!(cache, b"before", "{rest:?}");
+        }
     }
 
     #[test]

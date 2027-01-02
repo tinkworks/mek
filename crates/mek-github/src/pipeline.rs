@@ -2942,7 +2942,7 @@ impl Context<'_> {
         // Whether the mirror failed, which says nothing of the code.
         let unread = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let broke = Arc::clone(&unread);
-        let again = Arc::new(Mutex::new(kept.to_vec()));
+        let (again, own) = (Arc::new(Mutex::new(kept.to_vec())), self.own);
         let cache = Arc::clone(&again);
         let lint = move |running: &crate::parser::Running| -> Result<Answer, crate::parser::Unjudged> {
             let mut reading = mirror.reading().map_err(|error| {
@@ -2989,7 +2989,7 @@ impl Context<'_> {
                     paths.iter().filter_map(|path| ids.get(path).map(|id| (path.clone(), id.clone()))).collect();
                 read(&wanted)
             };
-            crate::parser::nagz(running, merge, &mut load, allow, &mut lock(&cache))
+            crate::parser::nagz(running, merge, &mut load, allow, (&mut lock(&cache), own))
         };
         let lint = crate::parser::in_turn(self.github.repository_name(), self.goes_first(), lint);
         let done = span::traced("nagz.parse", lint).await;
