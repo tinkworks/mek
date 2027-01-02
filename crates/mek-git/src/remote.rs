@@ -2,19 +2,20 @@
 //! and packs are kept outside the machine, packs in an S3-compatible bucket and the list in a [`Manifest`],
 //! so the local repositories are a cache.
 //!
-//! **Publish**, after a fetch: pack what the row's packs don't have, upload each pack under its SHA-256, then
-//! swap the row. A pack is stored before a row names it. A writer whose row is stale loses the swap and
+//! **Publish**, after a fetch: pack what the row's packs don't have, upload each pack and its index under their
+//! SHA-256, then swap the row. A pack is stored before a row names it. A writer whose row is stale loses the swap and
 //! starts over: read the row, fetch, publish. Once [`COMPACT_AT`] small packs have gathered, the next publish
 //! packs everything again. **Nothing is deleted**: a machine that read an older row can still be downloading its packs.
 //!
-//! **Hydrate**: download the row's packs, check each one's length and SHA-256, index them, check that every
-//! object the refs reach is there, then move the refs. A repository that wasn't there is built beside its
+//! **Hydrate**: download the row's packs and their indexes, check each one's length and SHA-256, build the
+//! index of a pack whose own is missing or wrong, check that every object the refs reach is there, then move
+//! the refs. A repository that wasn't there is built beside its
 //! place and renamed into it whole, so a half-done hydration is never a mirror.
 //!
 //! A pack that is missing or wrong in the bucket fails the hydration, the caller fetches from its remote,
 //! and that [`Session`]'s publish writes all new packs.
 
-use crate::manifest::{Manifest, ManifestError, Pack, Row};
+use crate::manifest::{Manifest, ManifestError, Pack, PackIndex, Row};
 use crate::{Error, Name, Ref, Store, transfer};
 use bytes::Bytes;
 use mek_client::s3::Bucket;
@@ -181,6 +182,36 @@ fn key(name: &Name, sha256: &str) -> String {
     format!("git/{}/{sha256}.pack", name.full_name())
 }
 
+/// A pack index's key.
+fn index_key(name: &Name, sha256: &str) -> String {
+    format!("git/{}/{sha256}.idx", name.full_name())
+}
+
+/// Whether `bytes` are what `size` and `hash` say.
+fn matches(bytes: &[u8], size: u64, hash: &str) -> bool {
+    u64::try_from(bytes.len()).ok() == Some(size) && sha256(bytes) == hash
+}
+
+/// Whether `index` is a version 2 index of `pack`, whose object ids are `width` bytes: it ends with the
+/// pack's checksum and then its own.
+fn indexes(index: &[u8], pack: &[u8], width: usize) -> bool {
+    let named = index.len().checked_sub(width).and_then(|end| index.get(end.checked_sub(width)?..end));
+    let own = pack.len().checked_sub(width).and_then(|start| pack.get(start..));
+    index.starts_with(b"\xfftOc\0\0\0\x02") && named.is_some() && named == own
+}
+
+/// The bytes of the index mek stored for `pack`, if it is there and whole.
+fn stored_index<'a>(row: &'a Row, pack: &Pack) -> Option<&'a PackIndex> {
+    row.indexes.iter().find(|i| i.pack == pack.sha256)
+}
+
+/// Writes `index` as the index of the pack at `at`: whole or not at all.
+fn write_index(at: &Path, index: &[u8]) -> std::io::Result<()> {
+    let new = at.with_extension("idx.new");
+    std::fs::write(&new, index)?;
+    std::fs::rename(new, at.with_extension("idx"))
+}
+
 /// The distinct objects `refs` name.
 fn tips(refs: &[Ref]) -> Vec<&str> {
     let mut tips: Vec<&str> = refs.iter().map(|r| r.object.as_str()).collect();
@@ -219,6 +250,8 @@ pub struct Hydrated {
     pub packs: usize,
     /// Their bytes.
     pub bytes: u64,
+    /// Packs whose stored index was used, so that none was built.
+    pub reused: usize,
     /// Downloading them.
     pub download: Duration,
     /// Indexing them.
@@ -258,6 +291,8 @@ pub struct Remote {
     compact_at: usize,
     /// One publish or hydration of a repository at a time.
     locks: Mutex<HashMap<Name, Arc<tokio::sync::Mutex<()>>>>,
+    /// One index built at a time: it takes a core and memory, and repositories are filled side by side.
+    indexing: tokio::sync::Semaphore,
 }
 
 /// The manifest's row before the fetch.
@@ -266,6 +301,22 @@ enum Base {
     /// It couldn't be read: nothing is published.
     Unread,
     Read(Option<Row>),
+}
+
+/// How a downloaded pack got an index.
+enum Placed {
+    /// It had one.
+    Before,
+    /// The stored one.
+    Stored,
+    /// It needs one.
+    Not,
+}
+
+/// Fails unless every object the row's refs reach is in the repository at `dir`.
+async fn connected(dir: &Path, row: &Row) -> Result<(), RemoteError> {
+    let (dir, refs) = (dir.to_path_buf(), row.refs.clone());
+    blocking(move || transfer::connected(&dir, &tips(&refs)).map_err(RemoteError::Incomplete)).await
 }
 
 /// A repository held for one fetch and its publish: the row as it was before the fetch.
@@ -282,7 +333,17 @@ impl Remote {
     /// `store`'s mirrors, kept in `bucket` and listed in `manifest`.
     #[must_use]
     pub fn new(store: Store, bucket: Bucket, transport: Arc<dyn Transport>, manifest: Arc<dyn Manifest>, clock: SharedClock) -> Remote {
-        Remote { store, bucket, transport, manifest, clock, pack_size: PACK_SIZE, compact_at: COMPACT_AT, locks: Mutex::default() }
+        Remote {
+            store,
+            bucket,
+            transport,
+            manifest,
+            clock,
+            pack_size: PACK_SIZE,
+            compact_at: COMPACT_AT,
+            locks: Mutex::default(),
+            indexing: tokio::sync::Semaphore::new(1),
+        }
     }
 
     /// Other sizes, for tests: packs cut at `pack_size`, a full repack at `compact_at` packs.
@@ -299,6 +360,13 @@ impl Remote {
         &self.store
     }
 
+    /// How many bytes of packs `name`'s row names: 0 without a row, or when it can't be read. What is
+    /// filled first is chosen by it.
+    pub async fn stored_bytes(&self, name: &Name) -> u64 {
+        let row = self.manifest.read(&name.full_name()).await.ok().flatten();
+        row.map_or(0, |row| row.packs.iter().fold(0u64, |sum, p| sum.saturating_add(p.size)))
+    }
+
     /// Holds `name`, reads its row and fills the mirror from it if the row is new to this machine. Never
     /// fails: what goes wrong is logged, and the caller fetches from its remote as it would without this.
     /// The row is read before that fetch, so a publish can't put older refs over newer ones.
@@ -308,12 +376,17 @@ impl Remote {
         let repository = name.full_name();
         let (mut base, mut repair) = (Base::Unread, false);
         match self.manifest.read(&repository).await {
-            Ok(row) => {
-                if let Some(row) = &row
-                    && let Err(error) = self.hydrate(name, row).await
-                {
-                    repair = error.is_broken();
-                    tracing::warn!(repository, %error, repair, "couldn't fill the mirror from object storage; its remote has it");
+            Ok(mut row) => {
+                if let Some(row) = &mut row {
+                    match self.hydrate(name, row).await {
+                        // An index that wasn't used is forgotten, so that the publish stores one.
+                        Ok(Some((_, unused))) => row.indexes.retain(|i| !unused.contains(&i.pack)),
+                        Ok(None) => {}
+                        Err(error) => {
+                            repair = error.is_broken();
+                            tracing::warn!(repository, %error, repair, "couldn't fill the mirror from object storage; its remote has it");
+                        }
+                    }
                 }
                 base = Base::Read(row);
             }
@@ -322,8 +395,9 @@ impl Remote {
         Session { remote: self, name: name.clone(), _held: held, base, repair }
     }
 
-    /// Fills `name`'s mirror from `row`: `None` when it has that row already, or the row has no refs.
-    async fn hydrate(&self, name: &Name, row: &Row) -> Result<Option<Hydrated>, RemoteError> {
+    /// Fills `name`'s mirror from `row`: `None` when it has that row already, or the row has no refs. With what
+    /// it did come the packs whose stored index couldn't be used.
+    async fn hydrate(&self, name: &Name, row: &Row) -> Result<Option<(Hydrated, Vec<String>)>, RemoteError> {
         if row.refs.is_empty() {
             return Ok(None);
         }
@@ -369,38 +443,40 @@ impl Remote {
         };
         let mut done = Hydrated { generation: row.generation, cold: !live, ..Hydrated::default() };
         let filled = self.fill(name, row, &dir, have, &mut done).await;
-        if live {
-            filled?;
+        let unused = if live {
+            filled?
         } else {
             let filled = match filled {
-                Ok(()) => {
+                Ok(unused) => {
                     blocking(move || {
                         // A repository with no ref: a first fetch that failed.
                         remove_dir(&path)?;
                         Ok(std::fs::rename(&dir, &path)?)
                     })
                     .await
+                    .map(|()| unused)
                 }
-                error => error,
+                Err(error) => Err(error),
             };
             if filled.is_err() {
                 let _ = blocking(move || Ok(remove_dir(&staging)?)).await;
             }
-            filled?;
-        }
+            filled?
+        };
         tracing::info!(
             repository = name.full_name(),
             generation = done.generation,
             cold = done.cold,
             packs = done.packs,
             bytes = done.bytes,
+            indexes_reused = done.reused,
             download_ms = done.download.as_millis(),
             index_ms = done.index.as_millis(),
             check_ms = done.check.as_millis(),
             total_ms = self.since(started).as_millis(),
             "filled the mirror from object storage"
         );
-        Ok(Some(done))
+        Ok(Some((done, unused)))
     }
 
     /// Whether so many small packs have gathered that everything is packed again.
@@ -415,7 +491,7 @@ impl Remote {
     }
 
     /// The row's packs into the repository at `dir`, then its refs. `have` is `None` for an empty one, else
-    /// whether it has every tip and which packs it took before.
+    /// whether it has every tip and which packs it took before. The packs whose stored index couldn't be used.
     async fn fill(
         &self,
         name: &Name,
@@ -423,48 +499,114 @@ impl Remote {
         dir: &Path,
         have: Option<(bool, Vec<String>)>,
         done: &mut Hydrated,
-    ) -> Result<(), RemoteError> {
+    ) -> Result<Vec<String>, RemoteError> {
         let packs = dir.join("objects").join("pack");
         let (all, taken) = have.unwrap_or_default();
+        let width = row.refs.first().map_or(0, |r| r.object.len() / 2);
+        let (mut unused, mut reused) = (Vec::new(), Vec::new());
         for pack in row.packs.iter().filter(|p| !all && !taken.contains(&p.sha256)) {
             let asked = self.clock.now();
             let key = key(name, &pack.sha256);
-            let body = self.request("GET", &key, None).await?;
+            // Side by side: a small pack's index costs no round trip of its own.
+            let index = async {
+                match stored_index(row, pack) {
+                    Some(stored) => self.index_of(name, stored).await,
+                    None => None,
+                }
+            };
+            let (body, index) = tokio::join!(self.request("GET", &key, None), index);
+            let body = body?;
             done.download = done.download.saturating_add(self.since(asked));
             let got = self.clock.now();
-            let (pack, dir, packs, key) = (pack.clone(), dir.to_path_buf(), packs.clone(), key);
-            let length = pack.size;
-            blocking(move || {
-                if u64::try_from(body.len()).ok() != Some(pack.size) || sha256(&body) != pack.sha256 {
+            let (pack, packs, key, recorded) = (pack.clone(), packs.clone(), key, stored_index(row, pack).is_some());
+            let (length, sha) = (pack.size, pack.sha256.clone());
+            let (at, placed) = blocking(move || {
+                if !matches(&body, pack.size, &pack.sha256) {
                     return Err(RemoteError::Corrupt(key));
                 }
                 std::fs::create_dir_all(&packs)?;
                 let at = packs.join(format!("pack-{}.pack", pack.sha256));
                 // An index beside it means git has read it already.
-                if !at.with_extension("idx").is_file() {
-                    std::fs::write(&at, &body)?;
-                    if let Err(error) = transfer::index(&dir, &at) {
-                        let _ = std::fs::remove_file(&at);
-                        return Err(RemoteError::Incomplete(error));
-                    }
+                if at.with_extension("idx").is_file() {
+                    return Ok((at, Placed::Before));
                 }
-                Ok(())
+                std::fs::write(&at, &body)?;
+                match index.filter(|index| indexes(index, &body, width)) {
+                    Some(index) => {
+                        write_index(&at, &index)?;
+                        Ok((at, Placed::Stored))
+                    }
+                    None => Ok((at, Placed::Not)),
+                }
             })
             .await?;
+            match placed {
+                Placed::Before => {}
+                Placed::Stored => {
+                    done.reused = done.reused.saturating_add(1);
+                    reused.push((sha, at));
+                }
+                Placed::Not => {
+                    if recorded {
+                        tracing::warn!(repository = name.full_name(), pack = sha, "a pack's stored index is no use: building it");
+                        unused.push(sha);
+                    }
+                    self.build_index(dir, at).await?;
+                }
+            }
             done.index = done.index.saturating_add(self.since(got));
             done.packs = done.packs.saturating_add(1);
             done.bytes = done.bytes.saturating_add(length);
         }
         let checking = self.clock.now();
+        if let Err(error) = connected(dir, row).await {
+            if reused.is_empty() {
+                return Err(error);
+            }
+            // An index that passed its checks and is still wrong: build them all.
+            tracing::warn!(repository = name.full_name(), %error, "the stored indexes don't serve the mirror: building them");
+            done.reused = 0;
+            for (sha, at) in reused {
+                unused.push(sha);
+                std::fs::remove_file(at.with_extension("idx"))?;
+                self.build_index(dir, at).await?;
+            }
+            connected(dir, row).await?;
+        }
         let (row, dir) = (row.clone(), dir.to_path_buf());
         blocking(move || {
-            transfer::connected(&dir, &tips(&row.refs)).map_err(RemoteError::Incomplete)?;
             transfer::set_refs(&dir, &row.refs)?;
             Ok(write_marker(&dir, &row)?)
         })
         .await?;
         done.check = self.since(checking);
-        Ok(())
+        Ok(unused)
+    }
+
+    /// A stored index, if it can be had whole: without it the pack is indexed here.
+    async fn index_of(&self, name: &Name, stored: &PackIndex) -> Option<Bytes> {
+        let key = index_key(name, &stored.sha256);
+        match self.request("GET", &key, None).await {
+            Ok(body) => Some(body).filter(|body| matches(body, stored.size, &stored.sha256)),
+            Err(error) => {
+                tracing::warn!(%error, "couldn't get a pack's index");
+                None
+            }
+        }
+    }
+
+    /// Builds the index of the pack at `at`, and removes a pack git can't read.
+    async fn build_index(&self, dir: &Path, at: PathBuf) -> Result<(), RemoteError> {
+        // Never closed.
+        let _one = self.indexing.acquire().await.map_err(|e| std::io::Error::other(e.to_string()))?;
+        let dir = dir.to_path_buf();
+        blocking(move || {
+            transfer::index(&dir, &at).map_err(|error| {
+                let _ = std::fs::remove_file(&at);
+                RemoteError::Incomplete(error)
+            })
+        })
+        .await
     }
 
     /// Sends `method` for `key`, again after no answer or a server's error, and returns a success's body.
@@ -511,8 +653,9 @@ impl Session<'_> {
         if !self.repair
             && let Some(row) = base.as_ref().filter(|row| row.refs == refs)
         {
-            let (row, path) = (row.clone(), path.clone());
-            blocking(move || Ok(write_marker(&path, &row)?)).await?;
+            let (marked, path) = (row.clone(), path.clone());
+            blocking(move || Ok(write_marker(&path, &marked)?)).await?;
+            remote.store_missing_indexes(&self.name, row).await;
             return Ok(Published::Unchanged);
         }
         let compact = self.repair || base.as_ref().is_some_and(|row| remote.gathered(&row.packs));
@@ -536,16 +679,27 @@ impl Session<'_> {
         let _ = blocking(move || Ok(remove_dir(&out)?)).await;
         let uploaded = uploaded?;
         let upload_ms = remote.since(uploading).as_millis();
-        let bytes = uploaded.iter().fold(0u64, |sum, p| sum.saturating_add(p.size));
+        let bytes = uploaded.iter().fold(0u64, |sum, (p, _)| sum.saturating_add(p.size));
         let expected = base.as_ref().map(|row| row.generation);
         let generation = expected.unwrap_or(0).checked_add(1).ok_or(ManifestError::Row("a generation"))?;
-        let mut packs = base.filter(|_| !compact).map_or_default(|row| row.packs);
-        for pack in uploaded {
+        let kept = base.filter(|_| !compact);
+        let mut indexed = match &kept {
+            Some(row) => remote.upload_local_indexes(&self.name, row).await,
+            None => Vec::new(),
+        };
+        let mut packs = kept.map_or_default(|row| {
+            indexed.extend(row.indexes);
+            row.packs
+        });
+        for (pack, index) in uploaded {
+            indexed.retain(|i| index.is_none() || i.pack != pack.sha256);
+            indexed.extend(index);
             if !packs.contains(&pack) {
                 packs.push(pack);
             }
         }
-        let row = Row { generation, refs, packs };
+        indexed.retain(|i| packs.iter().any(|p| p.sha256 == i.pack));
+        let row = Row { generation, refs, packs, indexes: indexed };
         let swapping = remote.clock.now();
         let repository = self.name.full_name();
         let won = remote.manifest.swap(&repository, expected, &row).await?;
@@ -573,33 +727,84 @@ impl Session<'_> {
 }
 
 impl Remote {
-    async fn upload(&self, name: &Name, files: Vec<PathBuf>) -> Result<Vec<Pack>, RemoteError> {
+    async fn upload(&self, name: &Name, files: Vec<PathBuf>) -> Result<Vec<(Pack, Option<PackIndex>)>, RemoteError> {
         let mut packs = Vec::with_capacity(files.len());
         for file in files {
-            let (body, pack) = blocking(move || {
-                let length = std::fs::metadata(&file)?.len();
-                if length > MAX_PACK {
-                    return Err(RemoteError::TooLarge(length));
-                }
-                let body = std::fs::read(&file)?;
-                let size = u64::try_from(body.len()).map_err(|_| RemoteError::TooLarge(length))?;
-                let pack = Pack { sha256: sha256(&body), size };
-                Ok((Bytes::from(body), pack))
-            })
-            .await?;
-            let key = key(name, &pack.sha256);
-            if let Err(refused) = self.request("PUT", &key, Some(body)).await {
-                // A locked bucket refuses to write an object again: one that is there, whole, is stored.
-                let there = matches!(refused, RemoteError::Status { .. })
-                    && self.request("GET", &key, None).await.is_ok_and(|got| sha256(&got) == pack.sha256);
-                if !there {
-                    return Err(refused);
-                }
-            }
-            packs.push(pack);
+            let index = file.with_extension("idx");
+            let (body, sha256, size) = read_object(file).await?;
+            let at = key(name, &sha256);
+            let (stored, index) = tokio::join!(self.put(&at, body, &sha256), self.upload_index(name, &sha256, index));
+            stored?;
+            packs.push((Pack { sha256, size }, index));
         }
         Ok(packs)
     }
+
+    /// Stores the index at `file` of the pack `pack`. A failure only costs the next fill its building.
+    async fn upload_index(&self, name: &Name, pack: &str, file: PathBuf) -> Option<PackIndex> {
+        let stored = async {
+            let (body, sha256, size) = read_object(file).await?;
+            self.put(&index_key(name, &sha256), body, &sha256).await?;
+            Ok::<_, RemoteError>(PackIndex { pack: pack.to_owned(), sha256, size })
+        };
+        stored.await.inspect_err(|error| tracing::warn!(repository = name.full_name(), %error, "couldn't store a pack's index")).ok()
+    }
+
+    /// Stores the indexes that `row` lacks and this mirror has: of packs it filled itself from.
+    async fn upload_local_indexes(&self, name: &Name, row: &Row) -> Vec<PackIndex> {
+        let dir = self.store.path(name).join("objects").join("pack");
+        let mut stored = Vec::new();
+        for pack in row.packs.iter().filter(|p| stored_index(row, p).is_none()) {
+            let file = dir.join(format!("pack-{}.idx", pack.sha256));
+            if file.is_file() {
+                stored.extend(self.upload_index(name, &pack.sha256, file).await);
+            }
+        }
+        stored
+    }
+
+    /// Records in `row`, which stays at its generation, the indexes it lacks and this mirror has.
+    async fn store_missing_indexes(&self, name: &Name, row: &Row) {
+        let mut indexes = self.upload_local_indexes(name, row).await;
+        if indexes.is_empty() {
+            return;
+        }
+        let (repository, count) = (name.full_name(), indexes.len());
+        indexes.extend(row.indexes.iter().cloned());
+        match self.manifest.set_indexes(&repository, row.generation, &indexes).await {
+            Ok(true) => tracing::info!(repository, count, "stored the indexes of the mirror's packs"),
+            Ok(false) => {}
+            Err(error) => tracing::warn!(repository, %error, "couldn't record the packs' indexes"),
+        }
+    }
+
+    /// Stores `body`, whose SHA-256 is `hash`, at `key`.
+    async fn put(&self, key: &str, body: Bytes, hash: &str) -> Result<(), RemoteError> {
+        if let Err(refused) = self.request("PUT", key, Some(body)).await {
+            // A locked bucket refuses to write an object again: one that is there, whole, is stored.
+            let there =
+                matches!(refused, RemoteError::Status { .. }) && self.request("GET", key, None).await.is_ok_and(|got| sha256(&got) == hash);
+            if !there {
+                return Err(refused);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A file to store: its bytes, their SHA-256 and their length.
+async fn read_object(file: PathBuf) -> Result<(Bytes, String, u64), RemoteError> {
+    blocking(move || {
+        let length = std::fs::metadata(&file)?.len();
+        if length > MAX_PACK {
+            return Err(RemoteError::TooLarge(length));
+        }
+        let body = std::fs::read(&file)?;
+        let size = u64::try_from(body.len()).map_err(|_| RemoteError::TooLarge(length))?;
+        let hash = sha256(&body);
+        Ok((Bytes::from(body), hash, size))
+    })
+    .await
 }
 
 #[cfg(test)]

@@ -724,8 +724,11 @@ without the volume, or behind, fills its mirrors from there instead of fetching 
 
 - In the bucket, `git/<owner>/<name>/<sha256>.pack`: git packs, each named by its content, cut at about 32 MiB
   (a single object that is larger makes a larger pack). They hold the repositories' files and history.
+  Beside them, `git/<owner>/<name>/<sha256>.idx`: the packs' indexes, which git builds from a pack, so that a fill
+  needn't.
 - In Postgres, `mek_git_manifest`: one row per repository with its generation, every branch and tag, and the
-  packs' SHA-256 and length. The row is changed only by compare-and-swap on the generation.
+  packs' SHA-256 and length. The row is changed only by compare-and-swap on the generation. Its indexes' SHA-256 and
+  length are in the row too; they can be added without a new generation, as they change nothing of what it holds.
 
 **Publishing**, after each fetch: the row is read before the fetch; what its packs don't have is packed and
 uploaded; then the row is swapped. A pack is stored before a row names it. During a deploy two machines may
@@ -737,17 +740,21 @@ happens at the next start.
 So each full repack leaves the packs before it behind, and storage grows by about the repository's size every
 32 pushes. Don't expire objects with a lifecycle rule: age doesn't say whether a row still names one.
 
-**Filling** a mirror: the machine downloads the row's packs it lacks, checks each one's length and SHA-256,
-indexes it, checks that everything the refs reach is there, then moves the refs. A mirror that wasn't there is
+**Filling** a mirror: the machine downloads the row's packs it lacks and their indexes, and checks each one's length
+and SHA-256. An index is used if it names its pack's checksum; git builds it instead, one at a time, when the row has
+none, when it is missing or wrong, or when the mirror with it lacks something the refs reach. A pack whose row has no
+index gets one stored at the next publish of a mirror that built it, also when nothing changed. The machine checks
+that everything the refs reach is there, then moves the refs. A mirror that wasn't there is
 built beside its place and renamed into it, so a half-filled one is never read. A machine does this at start,
-before it takes over ([Handover](#handover)), while the one before still serves; after 75 s it takes over
+before it takes over ([Handover](#handover)), while the one before still serves, 4 repositories at once and the
+largest first; after 75 s it takes over
 anyway and the rest goes on. A pack that is missing or wrong is logged as a warning, the repository is
 fetched from GitHub, and all its packs are published anew.
 
 **Backups.** GitHub has every branch and tag, so the bucket is a copy. Keeping packs from being deleted or
 overwritten, with an R2 bucket lock rule, is the owner's option; mek works with one.
 
-**Measuring.** `filled the mirror from object storage` logs `cold`, `packs`, `bytes`, `download_ms`,
+**Measuring.** `filled the mirror from object storage` logs `cold`, `packs`, `bytes`, `indexes_reused`, `download_ms`,
 `index_ms`, `check_ms` and `total_ms`; `published the mirror to object storage` logs `bytes`, `packs`,
 `pack_ms`, `upload_ms`, `swap_ms` and `total_ms`.
 
