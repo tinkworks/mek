@@ -37,7 +37,7 @@ pub(crate) fn refuse(status: StatusCode, code: &'static str, message: &str) -> R
     no_store(ApiError::new(status, code, message))
 }
 
-fn bad(message: &str) -> Response {
+pub(crate) fn bad(message: &str) -> Response {
     refuse(StatusCode::BAD_REQUEST, "bad_request", message)
 }
 
@@ -85,7 +85,7 @@ pub(crate) fn reads(state: &AppState) -> Result<Arc<PullReads>, Response> {
 
 /// `state=open|closed` and `after=<page>`: whether the open ones, and which page. Unknown names are ignored; a value
 /// that doesn't read is refused, never taken for no value.
-fn asked(query: Option<&str>) -> Result<(bool, u32), &'static str> {
+pub(crate) fn asked(query: Option<&str>) -> Result<(bool, u32), &'static str> {
     let (mut open, mut page) = (true, 1);
     for pair in query.unwrap_or_default().split('&') {
         match pair.split_once('=') {
@@ -377,7 +377,7 @@ mod tests {
         assert!(!body.to_string().contains("cents") && !body.to_string().contains("javascript:"), "{body}");
         let checks: wire::PullChecks = serde_json::from_value(body).expect("checks");
         assert_eq!((checks.head, checks.truncated), (sha(1), false));
-        assert_eq!(checks.runs.iter().map(|r| (r.run.what.as_str(), r.jobs.len())).collect::<Vec<_>>(), [("#1", 1)]);
+        assert_eq!(checks.runs.iter().map(|r| (r.run.what.as_str(), r.jobs.len())).collect::<Vec<_>>(), [("gh-1", 1)]);
         let other: Vec<_> = checks.checks.iter().map(|c| (c.name.as_str(), c.conclusion.as_str(), c.url.is_some())).collect();
         assert_eq!(other, [("lint", "timed_out", false), ("build", "running", true)]);
     }

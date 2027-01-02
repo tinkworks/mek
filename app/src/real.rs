@@ -1,5 +1,5 @@
 //! The app on mek's server: repositories, a repository's runs, a run's jobs and a job's log, its code
-//! ([`code`]), its pull requests ([`pulls`]) and their diffs and conversations ([`diff`]), read from `/api/app/` (`mek_ux::wire`), where a pull request can also be acted on ([`act`]).
+//! ([`code`]), its issues and milestones ([`issues`]), its pull requests ([`pulls`]) and their diffs and conversations ([`diff`]), read from `/api/app/` (`mek_ux::wire`), where a pull request can also be acted on ([`act`]).
 //! The web build shows this; the sample screens of the other surfaces are at
 //! `/app/?sample`, and on the desktop, which can't sign in through Cloudflare Access yet.
 //!
@@ -19,6 +19,7 @@ use crate::{BASE, State};
 pub mod act;
 pub mod code;
 pub mod diff;
+mod issues;
 mod pulls;
 mod stack;
 pub use act::Act;
@@ -80,6 +81,26 @@ pub enum Page {
         repo: String,
         number: u64,
     },
+    /// The repository's open issues, or the closed ones.
+    Issues {
+        repo: String,
+        closed: bool,
+    },
+    Issue {
+        repo: String,
+        number: u64,
+    },
+    /// The repository's open milestones, or the closed ones.
+    Milestones {
+        repo: String,
+        closed: bool,
+    },
+    /// A milestone with its open issues, or the closed ones.
+    Milestone {
+        repo: String,
+        number: u64,
+        closed: bool,
+    },
     /// A screen of the repository's code, at a branch or tag; `None` for the default.
     Code {
         repo: String,
@@ -108,8 +129,13 @@ impl Page {
         let repo = format!("{owner}/{repo}");
         // As the server reads one: digits alone, from 1.
         let pull = |text: &str| text.bytes().all(|b| b.is_ascii_digit()).then(|| text.parse::<u64>().ok()).flatten().filter(|n| *n > 0);
+        let closed = query.split('&').any(|p| p == "state=closed");
         match rest {
-            ["pulls"] => Page::Pulls { repo, closed: query.split('&').any(|p| p == "state=closed") },
+            ["issues"] => Page::Issues { repo, closed },
+            ["issues", number] => pull(number).map_or(Page::Repositories, |number| Page::Issue { repo, number }),
+            ["milestones"] => Page::Milestones { repo, closed },
+            ["milestones", number] => pull(number).map_or(Page::Repositories, |number| Page::Milestone { repo, number, closed }),
+            ["pulls"] => Page::Pulls { repo, closed },
             ["pulls", number] => pull(number).map_or(Page::Repositories, |number| Page::Pull { repo, number }),
             ["pulls", number, "checks"] => pull(number).map_or(Page::Repositories, |number| Page::Checks { repo, number }),
             ["pulls", number, "stack"] => pull(number).map_or(Page::Repositories, |number| Page::Stack { repo, number }),
@@ -135,7 +161,12 @@ impl Page {
     }
 
     pub fn url(&self) -> String {
+        let state = |closed: &bool| if *closed { "?state=closed" } else { "" };
         match self {
+            Page::Issues { repo, closed } => format!("{BASE}/{repo}/issues{}", state(closed)),
+            Page::Issue { repo, number } => format!("{BASE}/{repo}/issues/{number}"),
+            Page::Milestones { repo, closed } => format!("{BASE}/{repo}/milestones{}", state(closed)),
+            Page::Milestone { repo, number, closed } => format!("{BASE}/{repo}/milestones/{number}{}", state(closed)),
             Page::Repositories => format!("{BASE}/"),
             // Ends in a word of ours: the server takes a last segment with a dot for a file's name.
             Page::Runs { repo } => format!("{BASE}/{repo}/runs"),
@@ -164,6 +195,10 @@ impl Page {
             Page::Log { run, job, .. } => wire::log(*run, *job),
             Page::Pulls { repo, closed } => wire::pulls(repo, closed.then_some("closed"), None),
             Page::Pull { repo, number } => wire::pull(repo, *number),
+            Page::Issues { repo, closed } => wire::issues(repo, closed.then_some("closed"), None),
+            Page::Issue { repo, number } => wire::issue(repo, *number),
+            Page::Milestones { repo, closed } => wire::milestones(repo, closed.then_some("closed"), None),
+            Page::Milestone { repo, number, closed } => wire::milestone(repo, *number, closed.then_some("closed"), None),
             Page::Checks { repo, number } => wire::pull_checks(repo, *number),
             Page::Stack { repo, number } => wire::pull_stack(repo, *number),
             Page::Files { repo, number } => wire::pull_files(repo, *number, None),
@@ -188,6 +223,10 @@ impl Page {
             | Page::Files { repo, .. }
             | Page::Diff { repo, .. }
             | Page::Conversation { repo, .. }
+            | Page::Issues { repo, .. }
+            | Page::Issue { repo, .. }
+            | Page::Milestones { repo, .. }
+            | Page::Milestone { repo, .. }
             | Page::Code { repo, .. } => repo,
         };
         let crumb = |name: String, page: Page| (format!("crumb-{name}"), name, page);
@@ -207,13 +246,19 @@ impl Page {
         {
             up.push(crumb("Pull requests".to_owned(), Page::Pulls { repo: repo.clone(), closed: false }));
         }
+        if let Page::Issue { .. } = self {
+            up.push(crumb("Issues".to_owned(), Page::Issues { repo: repo.clone(), closed: false }));
+        }
+        if let Page::Milestone { .. } = self {
+            up.push(crumb("Milestones".to_owned(), Page::Milestones { repo: repo.clone(), closed: false }));
+        }
         if let Page::Checks { number, .. }
         | Page::Stack { number, .. }
         | Page::Files { number, .. }
         | Page::Diff { number, .. }
         | Page::Conversation { number, .. } = self
         {
-            up.push(crumb(format!("#{number}"), Page::Pull { repo: repo.clone(), number: *number }));
+            up.push(crumb(format!("gh-{number}"), Page::Pull { repo: repo.clone(), number: *number }));
         }
         if let Page::Diff { number, .. } = self {
             up.push(crumb("Files".to_owned(), Page::Files { repo: repo.clone(), number: *number }));
@@ -319,6 +364,10 @@ pub enum Data {
     Files(Files),
     Patch(Box<wire::PullPatch>),
     Conversation(Box<wire::Conversation>),
+    Issues(wire::Issues),
+    Issue(Box<wire::IssueDetail>),
+    Milestones(wire::Milestones),
+    Milestone(Box<wire::MilestoneDetail>),
 }
 
 impl Data {
@@ -335,6 +384,10 @@ impl Data {
             Page::Files { .. } => Data::Files(Files::new(serde_json::from_str(body).ok()?)),
             Page::Diff { .. } => Data::Patch(serde_json::from_str(body).ok()?),
             Page::Conversation { .. } => Data::Conversation(serde_json::from_str(body).ok()?),
+            Page::Issues { .. } => Data::Issues(serde_json::from_str(body).ok()?),
+            Page::Issue { .. } => Data::Issue(serde_json::from_str(body).ok()?),
+            Page::Milestones { .. } => Data::Milestones(serde_json::from_str(body).ok()?),
+            Page::Milestone { .. } => Data::Milestone(serde_json::from_str(body).ok()?),
             Page::Code { view, .. } => return code::read(view, body),
         })
     }
@@ -476,8 +529,8 @@ impl Real {
         }
     }
 
-    /// Reads the page after what is shown: older runs or commits, or more of a directory, of the refs or of the
-    /// pull requests.
+    /// Reads the page after what is shown: older runs or commits, or more of a directory, of the refs, of the
+    /// pull requests, of the issues or of the milestones.
     pub fn read_older(&mut self) {
         let Load::Ready(data) = &self.load else { return };
         let path = match (&self.page, data) {
@@ -487,6 +540,15 @@ impl Real {
             }
             (Page::Files { repo, number }, Data::Files(files)) => {
                 files.list.next.as_deref().map(|after| wire::pull_files(repo, *number, Some(after)))
+            }
+            (Page::Issues { repo, closed }, Data::Issues(shown)) => {
+                shown.next.map(|before| wire::issues(repo, closed.then_some("closed"), Some(before)))
+            }
+            (Page::Milestones { repo, closed }, Data::Milestones(shown)) => {
+                shown.next.as_deref().map(|after| wire::milestones(repo, closed.then_some("closed"), Some(after)))
+            }
+            (Page::Milestone { repo, number, closed }, Data::Milestone(shown)) => {
+                shown.next.as_deref().map(|after| wire::milestone(repo, *number, closed.then_some("closed"), Some(after)))
             }
             // At the ref that was read, should the address name none.
             (Page::Code { repo, at, .. }, data) => code::next(repo, at.as_deref(), data),
@@ -565,6 +627,21 @@ impl Real {
                 (true, Ok(Data::Pulls(more))) => {
                     if let Load::Ready(Data::Pulls(shown)) = &mut self.load {
                         pulls::extend(shown, more);
+                    }
+                }
+                (true, Ok(Data::Issues(more))) => {
+                    if let Load::Ready(Data::Issues(shown)) = &mut self.load {
+                        issues::extend(shown, more);
+                    }
+                }
+                (true, Ok(Data::Milestones(more))) => {
+                    if let Load::Ready(Data::Milestones(shown)) = &mut self.load {
+                        issues::extend_milestones(shown, more);
+                    }
+                }
+                (true, Ok(Data::Milestone(more))) => {
+                    if let Load::Ready(Data::Milestone(shown)) = &mut self.load {
+                        issues::extend_milestone(shown, *more);
                     }
                 }
                 (true, Ok(Data::Files(more))) => {
@@ -960,12 +1037,18 @@ fn title(page: &Page, load: &Load) -> String {
         (Page::Log { .. }, _) => "Job".to_owned(),
         (Page::Pulls { closed: false, .. }, _) => "Open pull requests".to_owned(),
         (Page::Pulls { closed: true, .. }, _) => "Closed pull requests".to_owned(),
-        (Page::Pull { number, .. }, _) => format!("Pull request #{number}"),
-        (Page::Checks { number, .. }, _) => format!("Checks of #{number}"),
-        (Page::Stack { number, .. }, _) => format!("Stack of #{number}"),
-        (Page::Files { number, .. }, _) => format!("Files of #{number}"),
+        (Page::Pull { number, .. }, _) => format!("Pull request gh-{number}"),
+        (Page::Checks { number, .. }, _) => format!("Checks of gh-{number}"),
+        (Page::Stack { number, .. }, _) => format!("Stack of gh-{number}"),
+        (Page::Files { number, .. }, _) => format!("Files of gh-{number}"),
         (Page::Diff { path, .. }, _) => path.rsplit('/').next().unwrap_or(path).to_owned(),
-        (Page::Conversation { number, .. }, _) => format!("Conversation of #{number}"),
+        (Page::Conversation { number, .. }, _) => format!("Conversation of gh-{number}"),
+        (Page::Issues { closed: false, .. }, _) => "Open issues".to_owned(),
+        (Page::Issues { closed: true, .. }, _) => "Closed issues".to_owned(),
+        (Page::Issue { number, .. }, _) => format!("Issue gh-{number}"),
+        (Page::Milestones { closed: false, .. }, _) => "Open milestones".to_owned(),
+        (Page::Milestones { closed: true, .. }, _) => "Closed milestones".to_owned(),
+        (Page::Milestone { .. }, _) => "Milestone".to_owned(),
         (Page::Code { view, .. }, _) => code::title(view),
     }
 }
@@ -999,21 +1082,17 @@ fn head(real: &Real, p: &Pal) -> El {
     let bar = row().w_full().gap(ui::sp::X3).center_y().child(t(title(&real.page, &real.load), ui::title(), p.ink).grow(1.0).shrink());
     let mut head = col().w_full().gap(ui::sp::X1).child(crumbs).child(bar.child(refresh)).children(act::session_line(real, p));
     if let Page::Runs { repo } = &real.page {
-        let go = |key: &'static str, label: &str, to: Page| {
-            row().child(
-                ui::btn(key.to_owned(), label, Btn::Secondary, p).on_press(move |s: &mut State, tx: &mut Tx| open(s, to.clone(), tx)),
-            )
-        };
         let code = Page::Code { repo: repo.clone(), at: None, view: Code::Tree(String::new()) };
-        head = head.child(
-            row().key("real-repo-tools").w_full().gap(ui::sp::X2).center_y().flex_wrap().child(go("real-code", "Code", code)).child(go(
-                "real-pull-requests",
-                "Pull requests",
-                Page::Pulls { repo: repo.clone(), closed: false },
-            )),
-        );
+        let ways = [
+            ("real-code", "Code", code),
+            ("real-pull-requests", "Pull requests", Page::Pulls { repo: repo.clone(), closed: false }),
+            ("real-issues", "Issues", Page::Issues { repo: repo.clone(), closed: false }),
+            ("real-milestones", "Milestones", Page::Milestones { repo: repo.clone(), closed: false }),
+        ];
+        let ways = ways.map(|(key, label, to)| pulls::go(key, label, to, p));
+        head = head.child(row().key("real-repo-tools").w_full().gap(ui::sp::X2).center_y().flex_wrap().children(ways));
     }
-    if let Some(tools) = pulls::tools(&real.page, p) {
+    if let Some(tools) = pulls::tools(&real.page, p).or_else(|| issues::tools(&real.page, p)) {
         head = head.child(tools);
     }
     if let Page::Code { repo, at, view } = &real.page
@@ -1072,6 +1151,22 @@ pub fn view(s: &State, real: &Real, cx: &mut Cx<State>) -> El {
         },
         Load::Ready(Data::Stack(stack)) => match &real.page {
             Page::Stack { repo, number } => stack::one(real, repo, *number, stack, &p),
+            _ => placeholder(&p),
+        },
+        Load::Ready(Data::Issues(page)) => match &real.page {
+            Page::Issues { repo, closed } => issues::list(real, repo, *closed, page, &p),
+            _ => placeholder(&p),
+        },
+        Load::Ready(Data::Issue(detail)) => match &real.page {
+            Page::Issue { repo, .. } => issues::one(real, repo, detail, &p),
+            _ => placeholder(&p),
+        },
+        Load::Ready(Data::Milestones(page)) => match &real.page {
+            Page::Milestones { repo, closed } => issues::milestones(real, repo, *closed, page, &p),
+            _ => placeholder(&p),
+        },
+        Load::Ready(Data::Milestone(detail)) => match &real.page {
+            Page::Milestone { repo, closed, .. } => issues::milestone(real, repo, *closed, detail, &p),
             _ => placeholder(&p),
         },
         Load::Ready(Data::Tree(tree)) => match &real.page {

@@ -46,6 +46,15 @@ impl Place {
         Place { holder, me }
     }
 
+    /// Whether another mek still acts, asked once at boot. False when the database doesn't say: `/healthz` passes then.
+    pub(crate) async fn another_holds(&self) -> bool {
+        let Some(holder) = &self.holder else { return false };
+        holder.another(&self.me).await.unwrap_or_else(|error| {
+            tracing::warn!(%error, "handover: the database doesn't say who holds");
+            false
+        })
+    }
+
     /// Waits to hold, runs `before`, and only then opens the gate. Whether it took, and so has to release.
     pub(crate) async fn take(&self, open: watch::Sender<Option<bool>>, stop: impl Future<Output = ()>, before: impl Future) -> bool {
         let Some(holder) = &self.holder else {

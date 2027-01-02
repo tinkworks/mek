@@ -26,7 +26,7 @@ use super::Tools;
 const PACK: [&str; 3] = ["-T0", "-q", "-c"];
 
 /// zstd unpacks, in a pipe of its own before `tar`.
-const UNPACK: [&str; 3] = ["-d", "-q", "-c"];
+pub(super) const UNPACK: [&str; 3] = ["-d", "-q", "-c"];
 
 /// Where a level is unpacked on a warm slot, in the slot's own `~/.cache` ([`unpack_home`]).
 pub(super) const RESTORING: &str = "mek-restore";
@@ -35,7 +35,7 @@ pub(super) const RESTORING: &str = "mek-restore";
 /// minute, breaks the level, and the job goes on to the next one or fetches. A stall isn't tried again, only what fails in
 /// the first 30 s: a second try would send the part from its start into the same zstd. No limit on the whole, which can
 /// be 32 GiB.
-const STALLED: [&str; 8] = ["--connect-timeout", "30", "--speed-limit", "1000", "--speed-time", "60", "--retry-max-time", "30"];
+pub(super) const STALLED: [&str; 8] = ["--connect-timeout", "30", "--speed-limit", "1000", "--speed-time", "60", "--retry-max-time", "30"];
 
 /// curl's limits for crates, in place of [`STALLED`]: the fetch they stand in for takes some seconds, so a copy that doesn't
 /// come at once is no use. The manifest, the crates, and main's upload of them, which nothing waits for but its own job.
@@ -80,6 +80,12 @@ pub(super) fn curl_ended(status: std::process::ExitStatus, stderr: &[u8]) -> Res
     let length = answer.next().and_then(|n| n.parse::<u64>().ok());
     let whole = length.is_none() || length == came;
     if status.success() && (200..300).contains(&http) && whole { Ok(()) } else { Err(CurlFailed { http, said: said.trim().to_owned() }) }
+}
+
+/// The bytes of the last answer's body that a curl started with [`STATUS`] got.
+pub(super) fn bytes_came(stderr: &[u8]) -> u64 {
+    let stderr = String::from_utf8_lossy(stderr);
+    stderr.rsplit_once(STATUS_LINE).and_then(|(_, answer)| answer.split_whitespace().nth(1)?.parse().ok()).unwrap_or(0)
 }
 
 /// The most of a tool's messages that is kept, for the job's log.

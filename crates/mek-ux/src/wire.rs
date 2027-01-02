@@ -163,7 +163,19 @@ pub fn issue(repository: &str, number: u64) -> String {
     format!("{REPOSITORIES}/{repository}/issues/{number}")
 }
 
-/// [`IssueSync::problem`] while the GitHub App may not read the repository's issues.
+/// `GET`: a repository's milestones from GitHub, the least done first; `?state=open` (the default) or `closed`, and
+/// `?after=<next>`.
+pub fn milestones(repository: &str, state: Option<&str>, after: Option<&str>) -> String {
+    code(repository, "milestones", &[("state", state), ("after", after)])
+}
+
+/// `GET`: one milestone and a page of its issues from GitHub; `?state=open` (the default) or `closed`, of the issues,
+/// and `?after=<next>`.
+pub fn milestone(repository: &str, number: u64, state: Option<&str>, after: Option<&str>) -> String {
+    code(repository, &format!("milestones/{number}"), &[("state", state), ("after", after)])
+}
+
+/// [`IssueSync::problem`], and the milestones' error code, while the GitHub App may not read the repository's issues.
 pub const ISSUES_REFUSED: &str = "issues_refused";
 /// [`IssueSync::problem`] when GitHub couldn't be read; mek's log says why.
 pub const GITHUB_UNREAD: &str = "github_unread";
@@ -652,6 +664,37 @@ pub struct IssueDetail {
     pub sync: IssueSync,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Milestones {
+    pub milestones: Vec<Milestone>,
+    /// What to pass as `after` for the next page; `None` when this one is the last.
+    pub next: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Milestone {
+    pub number: u64,
+    pub title: String,
+    /// As its author wrote it (Markdown), to be shown as text, never as HTML.
+    pub description: String,
+    /// `open` or `closed`.
+    pub state: String,
+    /// Its open and its closed issues as GitHub counts them: pull requests are among them.
+    pub open: u64,
+    pub closed: u64,
+    pub due_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MilestoneDetail {
+    pub milestone: Milestone,
+    /// Issues alone, the newest first. mek's own fields aren't read here: [`issue`] has them.
+    pub issues: Vec<Issue>,
+    /// What to pass as `after` for the next page; `None` when this one is the last. A page can be short, or empty,
+    /// with more after it: GitHub's has the milestone's pull requests too.
+    pub next: Option<String>,
+}
+
 /// A question someone has to decide.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Decision {
@@ -930,6 +973,8 @@ mod tests {
         assert_eq!(pull_line_comments("o/r", 7), "/api/app/repositories/o/r/pulls/7/line-comments");
         assert_eq!(pull_merge("o/r", 7), "/api/app/repositories/o/r/pulls/7/merge");
         assert_eq!(pull_state("o/r", 7), "/api/app/repositories/o/r/pulls/7/state");
+        assert_eq!(milestones("o/r", Some("closed"), Some("2")), "/api/app/repositories/o/r/milestones?state=closed&after=2");
+        assert_eq!(milestone("o/r", 7, None, None), "/api/app/repositories/o/r/milestones/7");
         assert_eq!(refs("o/r", None), "/api/app/repositories/o/r/refs");
         assert_eq!(tree("o/r", None, "", None), "/api/app/repositories/o/r/tree");
         assert_eq!(file("o/r", Some("a&b"), "d/x y+%.é"), "/api/app/repositories/o/r/file?ref=a%26b&path=d/x%20y%2B%25.%C3%A9");

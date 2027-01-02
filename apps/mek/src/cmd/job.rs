@@ -32,6 +32,7 @@ use mek_core::retry::Sleeper;
 use mek_machines::job::{Ending, MAX_LOG, MAX_PIECE, Phases, Report, Source, Spec};
 
 mod bazel;
+mod beside;
 mod checkout;
 mod crates;
 mod egress;
@@ -123,15 +124,14 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     }
     let fetching = Instant::now();
     let (kind, mut moved) = (slot::kind(&spec), None);
-    let sourced = with_overlay(source(&spec, &src, &host, &kind, &mut moved).await, &spec, &mek, &host, &mut phases).await;
-    phases.source_ms = ms(fetching.elapsed());
+    let tools = Tools { host: &host, mek: &mek, home: &home, scratch: &a.scratch };
+    let sourced = with_source(&mut spec, root.as_deref(), &src, &kind, &mut moved, &tools, &mut phases).await;
     let fetched = match sourced {
         Ok(src) => {
             let readying = Instant::now();
             let ready = hand_to_job(&spec, &src, &a.dir, &home, root.as_deref(), &host, &mek);
             phases.ready_ms = ms(readying.elapsed());
             let cache = job_cache().filter(|_| host.switches_user());
-            let tools = Tools { host: &host, mek: &mek, home: &home, scratch: &a.scratch };
             match ready {
                 Ok(made) => {
                     fetching::say(&tools, found(&spec, &host, moved.as_ref(), made.as_ref(), &mut phases)).await;
@@ -140,7 +140,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
                 Err(e) => Err(e),
             }
         }
-        Err(e) => Err(e.context("the source didn't fetch")),
+        Err(e) => Err(e),
     };
     phases.fetch_ms = ms(fetching.elapsed());
     let src = match fetched {
@@ -189,6 +189,31 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     let tools = Tools { host: &host, mek: &mek, home: &home, scratch: &a.scratch };
     let (ending, summary) = handoff::after(&spec, &src.join(&spec.workspace), &tools, ending, summary, &mut phases).await;
     mek.report(&Report { ending, exit, summary, phases, parts, output_base: output_base(&spec, &host) }).await
+}
+
+/// The source, where it is, with a box run's overlay; beside it, a share's archive of tests unpacked in `root`
+/// ([`beside`]), from which its command then runs. In `phases`, the source's own time and what the archive took after it.
+async fn with_source(
+    spec: &mut Spec,
+    root: Option<&Path>,
+    src: &Path,
+    kind: &str,
+    moved: &mut Option<slot::Moved>,
+    t: &Tools<'_>,
+    phases: &mut Phases,
+) -> anyhow::Result<PathBuf> {
+    let began = Instant::now();
+    let (archive, stop) = (beside::archive(spec, root), beside::Stop::default());
+    let sourcing = async {
+        let sourced = source(spec, src, t.host, kind, moved, &stop).await;
+        let sourced = with_overlay(sourced, spec, t.mek, t.host, phases).await;
+        phases.source_ms = ms(began.elapsed());
+        sourced.context("the source didn't fetch")
+    };
+    let Some(archive) = archive else { return sourcing.await };
+    let sourced = archive.beside(sourcing, &stop, t, &mek_client::TokioSleeper).await;
+    phases.restore_ms = ms(began.elapsed()).saturating_sub(phases.source_ms);
+    sourced
 }
 
 /// What the job found on its warm slot, for its log and in `phases` ([`slot`]), with what was dropped for room.
@@ -650,8 +675,15 @@ impl Mek {
 /// ([`checkout::git_source`]); else the tarball unpacked into `dir`. A slot's checkout that fails falls back to
 /// the next of these. A failure to fetch with git is an error, not a tarball without the `.git` the job needs: the
 /// report is `Broken`, which says nothing about the repository's tests. `moved` gets what a slot's checkout did, for a job of
-/// `kind` ([`slot::kind`]).
-async fn source(spec: &Spec, dir: &Path, host: &Host, kind: &str, moved: &mut Option<slot::Moved>) -> anyhow::Result<PathBuf> {
+/// `kind` ([`slot::kind`]). `stop` can end the tarball's download.
+async fn source(
+    spec: &Spec,
+    dir: &Path,
+    host: &Host,
+    kind: &str,
+    moved: &mut Option<slot::Moved>,
+    stop: &beside::Stop,
+) -> anyhow::Result<PathBuf> {
     let Source::Tarball { url, token, commit } = &spec.source;
     let repo = checkout::github_repo(url);
     if let (Some(cache), Some((owner, name))) = (slot_for(spec).filter(|_| host.switches_user()), repo) {
@@ -676,7 +708,7 @@ async fn source(spec: &Spec, dir: &Path, host: &Host, kind: &str, moved: &mut Op
             .await?
             .context("preparing git for the job failed (mek's own step, not the repository's tests)");
     }
-    fetch(&spec.source, dir).await?;
+    fetch(&spec.source, dir, stop).await?;
     Ok(dir.to_path_buf())
 }
 
@@ -685,7 +717,7 @@ fn tarball_headers(auth: HeaderValue) -> [(HeaderName, HeaderValue); 2] {
     [(header::AUTHORIZATION, auth), (header::USER_AGENT, HeaderValue::from_static("mek"))]
 }
 
-async fn fetch(source: &Source, dir: &Path) -> anyhow::Result<()> {
+async fn fetch(source: &Source, dir: &Path, stop: &beside::Stop) -> anyhow::Result<()> {
     let Source::Tarball { url, token, commit } = source;
     let http =
         HttpClient::new(ClientOptions { timeout: Duration::from_secs(300), max_body: Some(MAX_TARBALL), ..ClientOptions::default() })?;
@@ -698,11 +730,12 @@ async fn fetch(source: &Source, dir: &Path) -> anyhow::Result<()> {
         let to = r.headers.get(header::LOCATION).and_then(|v| v.to_str().ok()).context("a redirect with no location")?.to_owned();
         anyhow::ensure!(to.starts_with("https://"), "a redirect off https");
         let streamed = {
-            let (to, dir, commit) = (to.clone(), dir.to_path_buf(), commit.clone());
-            tokio::task::spawn_blocking(move || stream_tries(&to, &dir, &commit, CRAWLING_SECS)).await?
+            let (to, dir, commit, stop) = (to.clone(), dir.to_path_buf(), commit.clone(), stop.clone());
+            tokio::task::spawn_blocking(move || stream_tries(&to, &dir, &commit, CRAWLING_SECS, &stop)).await?
         };
         match streamed {
             Ok(()) => return Ok(()),
+            Err(e) if stop.stopped() => return Err(e),
             Err(e) => {
                 tracing::warn!(error = %format!("{e:#}"), "streaming the tarball failed: downloading it whole");
                 std::fs::remove_dir_all(dir).with_context(|| format!("emptying {}", dir.display()))?;
@@ -726,11 +759,11 @@ pub(super) const CRAWLING: u32 = 1_000_000;
 const STREAMS: u32 = 2;
 
 /// [`stream_unpack`], again from the start in an empty `dir` when a try fails or crawls.
-fn stream_tries(url: &str, dir: &Path, commit: &str, crawling_secs: u32) -> anyhow::Result<()> {
+fn stream_tries(url: &str, dir: &Path, commit: &str, crawling_secs: u32, stop: &beside::Stop) -> anyhow::Result<()> {
     let mut tried = 1;
     loop {
-        match stream_unpack(url, dir, commit, crawling_secs) {
-            Err(e) if tried < STREAMS => {
+        match stream_unpack(url, dir, commit, crawling_secs, stop) {
+            Err(e) if tried < STREAMS && !stop.stopped() => {
                 tracing::warn!(error = %format!("{e:#}"), tried, "streaming the tarball failed: again");
                 remove_any(dir)?;
                 tried += 1;
@@ -744,49 +777,49 @@ fn stream_tries(url: &str, dir: &Path, commit: &str, crawling_secs: u32) -> anyh
 /// its first directory. The link goes to curl on its standard input, not its arguments: codeload's link carries a
 /// token. At most [`MAX_TARBALL`] bytes, and not at a crawl ([`CRAWLING_SECS`]).
 #[expect(clippy::disallowed_methods, reason = "once per job: curl and tar move the source, which no library here streams")]
-fn stream_unpack(url: &str, dir: &Path, commit: &str, crawling_secs: u32) -> anyhow::Result<()> {
+fn stream_unpack(url: &str, dir: &Path, commit: &str, crawling_secs: u32, stop: &beside::Stop) -> anyhow::Result<()> {
     anyhow::ensure!(!url.contains(['"', '\\', '\n', '\r']), "a tarball link curl's config can't quote");
     std::fs::create_dir_all(dir).with_context(|| format!("making {}", dir.display()))?;
     anyhow::ensure!(std::fs::read_dir(dir)?.next().is_none(), "{} isn't empty", dir.display());
-    let mut curl = Command::new("curl")
-        .args(["--fail", "--silent", "--show-error", "--max-time", "300", "--max-filesize"])
+    let mut curl = Command::new("curl");
+    curl.args(["--fail", "--silent", "--show-error", "--max-time", "300", "--max-filesize"])
         .arg(MAX_TARBALL.to_string())
         .args(["--connect-timeout", "10", "--speed-limit", &CRAWLING.to_string(), "--speed-time", &crawling_secs.to_string()])
         .args(["--config", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("starting curl")?;
+        .stderr(Stdio::piped());
+    let curl = stop.start(&mut curl).context("starting curl")?;
+    let (stdin, body, said) = {
+        let mut curl = mek_core::clock::lock(&curl);
+        (curl.stdin.take(), curl.stdout.take(), curl.stderr.take())
+    };
+    let fetched = fetching::listen(said);
     // The config is one line: curl reads it to the end before it starts, and the pipe holds it.
-    let config = curl
-        .stdin
-        .take()
+    let config = stdin
         .context("curl's stdin")
         .and_then(|mut stdin| stdin.write_all(format!("url = \"{url}\"\n").as_bytes()).context("giving curl the link"));
-    let body = curl.stdout.take().context("curl's stdout");
+    let body = body.context("curl's stdout");
     let tar = config.and(body).and_then(|body| {
-        Command::new("tar")
-            .args(["-xzf", "-", "--strip-components=1", "--no-same-owner", "-C"])
-            .arg(dir)
-            .stdin(body)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("starting tar")
+        let mut tar = Command::new("tar");
+        tar.args(["-xzf", "-", "--strip-components=1", "--no-same-owner", "-C"]).arg(dir);
+        stop.start(tar.stdin(body).stdout(Stdio::null()).stderr(Stdio::piped())).context("starting tar")
     });
     let tar = match tar {
         Ok(tar) => tar,
         Err(e) => {
+            let mut curl = mek_core::clock::lock(&curl);
             let _ = curl.kill();
             let _ = curl.wait();
             return Err(e);
         }
     };
-    let untarred = tar.wait_with_output()?;
-    let fetched = curl.wait_with_output()?;
-    anyhow::ensure!(fetched.status.success(), "curl failed: {}", String::from_utf8_lossy(&fetched.stderr).trim());
-    anyhow::ensure!(untarred.status.success(), "tar failed: {}", String::from_utf8_lossy(&untarred.stderr).trim());
+    let untarred = fetching::listen(mek_core::clock::lock(&tar).stderr.take());
+    // Their output to its end first: `stop` needs the lock a wait holds.
+    let (untarred, fetched) = (fetching::heard(untarred), fetching::heard(fetched));
+    let (tar, curl) = (mek_core::clock::lock(&tar).wait()?, mek_core::clock::lock(&curl).wait()?);
+    anyhow::ensure!(curl.success(), "curl failed: {fetched}");
+    anyhow::ensure!(tar.success(), "tar failed: {untarred}");
     tracing::info!(commit, "unpacked as it arrived");
     Ok(())
 }
@@ -874,7 +907,7 @@ async fn fetch_phase(spec: &Spec, dir: &Path, t: &Tools<'_>, phases: &mut Phases
         }
         _ => None,
     };
-    phases.restore_ms = ms(restoring.elapsed());
+    phases.restore_ms = phases.restore_ms.saturating_add(ms(restoring.elapsed()));
     let downloading = Instant::now();
     for d in &fetch.downloads {
         fetching::download(d, t).await.with_context(|| format!("downloading {}", d.to))?;
@@ -2144,7 +2177,7 @@ mod tests {
         assert!(out.status.success());
         let (url, served) = crawls_once(out.stdout);
         let dir = scratch.path().join("work");
-        stream_tries(&url, &dir, "abc", 1).expect("the second connection");
+        stream_tries(&url, &dir, "abc", 1, &beside::Stop::default()).expect("the second connection");
         assert_eq!(std::fs::read_to_string(dir.join("a.rs")).expect("read"), "fn main() {}");
         served.join().expect("both connections were used");
     }
@@ -2161,11 +2194,20 @@ mod tests {
         assert!(status.success());
         let url = format!("file://{}", tarball.display());
         let dir = scratch.path().join("work");
-        stream_unpack(&url, &dir, "abc", CRAWLING_SECS).expect("stream");
+        stream_unpack(&url, &dir, "abc", CRAWLING_SECS, &beside::Stop::default()).expect("stream");
         assert_eq!(std::fs::read_to_string(dir.join("crates/a.rs")).expect("read"), "fn main() {}");
-        assert!(stream_unpack(&url, &dir, "abc", CRAWLING_SECS).is_err(), "a second unpack into a full dir is refused");
+        assert!(
+            stream_unpack(&url, &dir, "abc", CRAWLING_SECS, &beside::Stop::default()).is_err(),
+            "a second unpack into a full dir is refused"
+        );
         let missing = format!("file://{}", scratch.path().join("missing.tgz").display());
-        assert!(stream_unpack(&missing, &scratch.path().join("other"), "abc", CRAWLING_SECS).is_err(), "curl's failure is the answer");
-        assert!(stream_unpack("https://x/\"y", &scratch.path().join("q"), "abc", CRAWLING_SECS).is_err(), "a link with a quote is refused");
+        assert!(
+            stream_unpack(&missing, &scratch.path().join("other"), "abc", CRAWLING_SECS, &beside::Stop::default()).is_err(),
+            "curl's failure is the answer"
+        );
+        assert!(
+            stream_unpack("https://x/\"y", &scratch.path().join("q"), "abc", CRAWLING_SECS, &beside::Stop::default()).is_err(),
+            "a link with a quote is refused"
+        );
     }
 }

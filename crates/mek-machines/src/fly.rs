@@ -35,7 +35,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::money::{Cents, Size};
-use crate::provider::{Job, List, Listed, MachineId, Provider, ProviderError, State, Status, Wait, Work};
+use crate::provider::{Job, List, Listed, MachineId, Provider, ProviderError, State, Status, Wait, Work, wanted, while_wanted};
 use crate::slots::{self, Slots, Taken};
 
 /// Fly's Machines API.
@@ -543,6 +543,7 @@ impl<H: Http> FlyProvider<H> {
         skip: &BTreeSet<u8>,
     ) -> Result<Option<Taken>, ProviderError> {
         let Some((slots, pool)) = self.slots.as_ref().zip(job.pool.as_ref()) else { return Ok(None) };
+        wanted()?;
         if let Some(taken) = slots.take_for_except(&pool.repo, &pool.kind, skip) {
             slots.acquired(&pool.repo, Duration::ZERO);
             return Ok(Some(taken));
@@ -554,14 +555,15 @@ impl<H: Http> FlyProvider<H> {
                 // As long as a slot has usually taken to come, and a second more (`Slots::patience`).
                 let patience = slots.patience(&pool.repo, cap);
                 tracing::info!(job = %job.id, ?patience, "every slot is busy; waiting for one, then a clean machine");
-                tokio::time::timeout(patience, slots.take_waiting_except(&pool.repo, &pool.kind, skip)).await.ok().flatten()
+                let waiting = tokio::time::timeout(patience, slots.take_waiting_except(&pool.repo, &pool.kind, skip));
+                while_wanted(waiting).await?.ok().flatten()
             }
             Wait::Always => {
                 tracing::info!(job = %job.id, "every slot is busy; waiting for one");
                 let waiting = slots.take_waiting_except(&pool.repo, &pool.kind, skip);
                 match deadline {
-                    Some(deadline) => tokio::time::timeout_at(deadline, waiting).await.map_err(|_| no_slot_came())?,
-                    None => waiting.await,
+                    Some(deadline) => while_wanted(tokio::time::timeout_at(deadline, waiting)).await?.map_err(|_| no_slot_came())?,
+                    None => while_wanted(waiting).await?,
                 }
             }
         };
@@ -635,6 +637,7 @@ impl<H: Http> FlyProvider<H> {
                 .await
                 .map_err(|_| ProviderError::Refused(format!("slot machine {id} is being stopped")))?,
         };
+        wanted()?;
         let mut config = self.config(job, Some((&name, volume.as_deref())))?;
         if let Some((board, _)) = &self.seats {
             config = self.seat_config(job, (&name, volume.as_deref()), &id.0)?;
@@ -743,6 +746,7 @@ impl<H: Http> FlyProvider<H> {
 
     /// Starts `job` on a new machine of its own.
     async fn start_clean(&self, job: &Job) -> Result<MachineId, ProviderError> {
+        wanted()?;
         let id = self.create(self.create_body(job, None)?).await?;
         tracing::info!(job = %job.id, machine = %id, "placed on a clean machine");
         Ok(id)
@@ -782,12 +786,15 @@ impl<H: Http> FlyProvider<H> {
                     None => None,
                 }
             };
-            let came = tokio::select! {
-                biased;
-                () = tokio::time::sleep_until(ask) => None,
-                Some(came) = a_slot => Some(came),
-                Some(came) = a_spare => Some(came),
-            };
+            let came = while_wanted(async {
+                tokio::select! {
+                    biased;
+                    () = tokio::time::sleep_until(ask) => None,
+                    Some(came) = a_slot => Some(came),
+                    Some(came) = a_spare => Some(came),
+                }
+            })
+            .await?;
             if let Some((pool, taken)) = came {
                 if let Some(id) = self.start_reused(job, pool, &taken).await? {
                     return Ok(id);
@@ -958,6 +965,10 @@ impl<H: Http> Provider for FlyProvider<H> {
         }
     }
 
+    fn keeps_volume(&self, machine: &MachineId) -> bool {
+        self.slots.as_ref().is_some_and(|slots| slots.of_machine(&machine.0).is_some())
+    }
+
     async fn start(&self, job: &Job) -> Result<MachineId, ProviderError> {
         if !is_job_id(&job.id) {
             return Err(ProviderError::Refused(format!("not a job id: {:?}", job.id)));
@@ -989,6 +1000,7 @@ impl<H: Http> Provider for FlyProvider<H> {
                     if mek_core::clock::lock(&self.wrong_size).contains(&taken.name()) {
                         wrong.insert(taken.n);
                     }
+                    wanted()?;
                     tried.insert(taken.n);
                     let other = job.pool.as_ref().and_then(|pool| slots.take_for_except(&pool.repo, &pool.kind, &tried));
                     if other.is_some() {
@@ -1788,6 +1800,13 @@ mod tests {
             assert_eq!(paths(&fly), ["GET /5683d920b1e08e", "POST /5683d920b1e08e/stop", "GET /5683d920b1e08e"]);
             assert!(slots.of_machine(&id.0).is_none());
         }
+    }
+
+    #[test]
+    fn a_slots_machine_keeps_a_volume_and_another_does_not() {
+        let Seated { fly: _fly, p, slots: _slots, board: _board, id } = seated_slot();
+        assert!(p.keeps_volume(&id));
+        assert!(!p.keeps_volume(&MachineId("148e21ea7e5089".to_owned())));
     }
 
     /// A look that fails doesn't leave a job's own machine running; a reused one may be another job's by now.
@@ -2595,6 +2614,47 @@ mod tests {
     /// Calls that made a machine: a create, which is a POST to the machines' own path.
     fn creates(fly: &Fly) -> usize {
         lock(&fly.sent).iter().filter(|s| s.0 == Method::POST && s.1.ends_with("/machines")).count()
+    }
+
+    /// A job whose run ends while it waits for its slot, or for the slot's machine to stop, starts nowhere: the slot is the
+    /// next job's, and the money goes back.
+    #[tokio::test(start_paused = true)]
+    async fn a_job_nobody_wants_stops_waiting_for_its_start() {
+        use crate::bookings::Bookings as _;
+        for stops in [false, true] {
+            let (fly, clock, p, slots) = slotted();
+            let held = if stops {
+                fly.answer(200, json!([slot_machine("started")]));
+                fly.answer(200, json!({ "ok": true }));
+                None
+            } else {
+                slots.take("o/r")
+            };
+            let gate = p.gate(&MachineId("5683d920b1e08e".to_owned())).lock_owned().await;
+            let board = Arc::new(crate::board::Board::new(b"a secret of thirty-two characters".to_vec()));
+            let bookings = Arc::new(crate::MemBookings::new());
+            let budget = crate::Budget { limit: crate::Cents(2_600), server: crate::Cents::ZERO, warns: false };
+            bookings.set_budget("tinkworks", budget).await.expect("a budget");
+            let ids = Arc::new(mek_core::idgen::Random::default());
+            let d = Arc::new(crate::dispatch::Dispatcher::new(p, bookings.clone(), board.clone(), clock, ids, "https://mek.example"));
+            let request = crate::dispatch::Request { pool: needing("job7").pool, ..crate::dispatch::tests::request(600) };
+            let run = tokio::spawn(async move { d.run(request).await });
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let open = bookings.all_open().await.expect("the store");
+            assert_eq!(open.len(), 1);
+            board.unwant(&open[0].id);
+            drop(gate);
+            let began = tokio::time::Instant::now();
+            let ended = run.await.expect("joined");
+            assert!(matches!(ended, Err(crate::dispatch::DispatchError::Start(ProviderError::Refused(_)))), "{ended:?}");
+            assert_eq!(began.elapsed(), Duration::ZERO, "at once");
+            assert_eq!(bookings.all_open().await.expect("the store"), []);
+            assert!(!paths(&fly).iter().any(|p| p.starts_with("POST")), "{:?}", paths(&fly));
+            if let Some(held) = held {
+                slots.release(&held, false);
+            }
+            assert!(slots.take("o/r").is_some(), "the slot is free");
+        }
     }
 
     #[tokio::test(start_paused = true)]

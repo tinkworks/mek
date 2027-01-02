@@ -26,6 +26,7 @@ use futures_util::stream::FuturesUnordered;
 use mek_core::clock::{Clock, lock};
 use mek_core::packages::Package;
 use mek_core::shell_inputs;
+use mek_core::span;
 use mek_machines::Size;
 use mek_machines::dispatch::Done;
 use mek_machines::fetch;
@@ -40,6 +41,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
+
+pub mod local;
 
 /// Where the answer to a wait goes.
 type Reply = oneshot::Sender<Result<Value, String>>;
@@ -1316,6 +1319,21 @@ pub(crate) fn machine_tools() -> String {
     TOOLS.clone()
 }
 
+/// What a [neutral](commands::is_neutral) function's answer depends on beside the files, where jobs see `packages`.
+fn neutral_facts(packages: Option<&[&'static Package]>) -> Vec<(String, String)> {
+    let mut facts = vec![("mek".to_owned(), MEK_VERSION.to_owned()), ("tools".to_owned(), machine_tools())];
+    // What the job sees, not how the setting says it: never set and all of them named are the same programs.
+    let seen = mek_core::packages::seen(packages);
+    facts.extend(seen.iter().map(|p| ("package".to_owned(), format!("{} {}", p.name, p.version))));
+    facts
+}
+
+/// `entries` without the files that `shellLint` doesn't read.
+fn shell_kept(entries: Vec<TreeEntry>) -> Vec<TreeEntry> {
+    let input = |entry: &TreeEntry| !matches!(entry.kind, Kind::File | Kind::Executable) || !shell_inputs::is_left_out(&entry.path);
+    entries.into_iter().filter(input).collect()
+}
+
 /// [`Inputs::new`] over owned facts and files, as naming a job's inputs gathers them.
 pub(crate) fn digest(function: &str, arguments: &Value, facts: &[(String, String)], files: &[(String, Kind, String)]) -> Inputs {
     Inputs::new(
@@ -1416,6 +1434,8 @@ pub(crate) struct Context<'a> {
     pub(crate) crates: Option<crate::crate_cache::Crates>,
     /// grotz, `bazel()`'s remote cache (#59); `None`: Bazel jobs build without one.
     pub(crate) grotz: Option<Arc<mek_machines::grotz::Grotz>>,
+    /// What nagz found before in this repository's files.
+    pub(crate) nagz: Arc<crate::nagz_cache::NagzCache>,
     /// Asks the store whether a partitioned `test()`'s archive is there already (#478).
     pub(crate) presence: Arc<dyn archive::Presence>,
     /// Makes the installation token a partitioned `test()`'s share fetches its source with, as the share starts (#477).
@@ -2370,14 +2390,7 @@ impl Context<'_> {
                     entries
                 };
                 let files: Vec<(String, Kind, String)> = entries.iter().map(|e| (e.path.clone(), e.kind, e.sha.clone())).collect();
-                let mut facts = vec![("mek".to_owned(), MEK_VERSION.to_owned()), ("tools".to_owned(), machine_tools())];
-                // What the job sees, not how the setting says it: never set and all of them named are the same programs.
-                facts.extend(
-                    mek_core::packages::seen(self.packages.as_deref())
-                        .iter()
-                        .map(|p| ("package".to_owned(), format!("{} {}", p.name, p.version))),
-                );
-                Ok(Some(digest(function, arguments, &facts, &files)))
+                Ok(Some(digest(function, arguments, &neutral_facts(self.packages.as_deref()), &files)))
             }
             _ => Ok(None),
         }
@@ -2398,8 +2411,7 @@ impl Context<'_> {
                 }
             }
         }
-        let input = |entry: &TreeEntry| !matches!(entry.kind, Kind::File | Kind::Executable) || !shell_inputs::is_left_out(&entry.path);
-        Ok(entries.into_iter().filter(input).collect())
+        Ok(shell_kept(entries))
     }
 
     /// `lockRules` inputs: each judged lockfile at the target's commit and at the merge, by slot, path,
@@ -2903,7 +2915,8 @@ impl Context<'_> {
             )
             .map_err(Error::Runs);
         };
-        let entries = self.tree_entries(self.merge).await?;
+        let (entries, kept) = tokio::join!(self.tree_entries(self.merge), self.nagz.get(&self.repository));
+        let entries = entries?;
         let (mut first, mut held, mut links, mut submodules) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for entry in entries {
             match entry.kind {
@@ -2929,6 +2942,8 @@ impl Context<'_> {
         // Whether the mirror failed, which says nothing of the code.
         let unread = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let broke = Arc::clone(&unread);
+        let again = Arc::new(Mutex::new(kept.to_vec()));
+        let cache = Arc::clone(&again);
         let lint = move |running: &crate::parser::Running| -> Result<Answer, crate::parser::Unjudged> {
             let mut reading = mirror.reading().map_err(|error| {
                 broke.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -2974,10 +2989,15 @@ impl Context<'_> {
                     paths.iter().filter_map(|path| ids.get(path).map(|id| (path.clone(), id.clone()))).collect();
                 read(&wanted)
             };
-            crate::parser::nagz(running, merge, &mut load, allow)
+            crate::parser::nagz(running, merge, &mut load, allow, &mut lock(&cache))
         };
-        let done = crate::parser::in_turn(self.github.repository_name(), self.goes_first(), lint).await;
+        let lint = crate::parser::in_turn(self.github.repository_name(), self.goes_first(), lint);
+        let done = span::traced("nagz.parse", lint).await;
         let unread = unread.load(std::sync::atomic::Ordering::Relaxed);
+        // A fork's pull request reads the cache and never writes it: what it holds then answers for the repository.
+        if self.own && !unread && done.is_ok() {
+            self.nagz.keep(&self.repository, &kept, std::mem::take(&mut *lock(&again)));
+        }
         match done {
             Err(crate::parser::Unjudged::Files(why)) if !unread => failed(why),
             Ok(answer) if !unread => Ok(answer),

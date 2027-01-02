@@ -1,7 +1,7 @@
 //! `a11yLint()`: from the webhook to the check, with the files from a real mirror.
 
 use super::rerun::Planned;
-use super::{App, app, lockfile, pipeline_app};
+use super::{App, app, lockfile, pipeline_app, until};
 use crate::turns::{PARSING, PATIENCE};
 use std::time::Duration;
 
@@ -89,9 +89,16 @@ async fn a_forks_files_are_not_judged() {
 }
 
 /// Both functions wait for their turn while another repository has it, `nagz()` in its second attempt too, and the run goes
-/// on: a machine's job is reported meanwhile. Paused time passes while nothing else can run.
+/// on: a machine's job is reported meanwhile.
+///
+/// `PARSING` is the process's, so a call of another test may be before `nagz()`, and here one is. This test's tasks are then
+/// all idle, and tokio would move the paused clock to the end of `nagz()`'s patience: a blocking task keeps it still, and
+/// only `advance` moves it.
 #[tokio::test(start_paused = true)]
 async fn machines_report_while_a_parse_waits_for_its_turn() {
+    let (_still, end) = std::sync::mpsc::channel::<()>();
+    tokio::task::spawn_blocking(move || end.recv());
+
     let scratch = mek_testkit::Scratch::new("parse-waits");
     let (mut app, _, merge) = mirrored(&scratch);
     let program = r#"await Promise.all([
@@ -102,30 +109,53 @@ async fn machines_report_while_a_parse_waits_for_its_turn() {
     let machines = Planned::new(&[], 1);
     app.worker.machines = Some(machines.clone());
     let turn = PARSING.turn("another/one", true, PATIENCE).await.expect("free");
-    let ended = |names: &[&str]| {
-        let checks = app.github.checks();
-        let ended = |name: &&&str| checks.iter().any(|c| c["name"] == format!("mek / {name}") && c["status"] == "completed");
-        names.iter().filter(ended).count()
+
+    // Another test's call, before this one's, on a clock that goes. It keeps its turn until it is told to end it.
+    let (has_it, had) = std::sync::mpsc::channel();
+    let (end_it, ended_it) = std::sync::mpsc::channel::<()>();
+    let other = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().expect("a runtime");
+        let turn = runtime.block_on(PARSING.turn(crate::fake::REPOSITORY, true, PATIENCE)).expect("its turn");
+        has_it.send(()).expect("the test listens");
+        let _ = ended_it.recv();
+        drop(turn);
+    });
+    let others = other.thread().id();
+    until("the other test's call to wait", move || PARSING.waiting_on(others).len() == 1).await;
+
+    let github = app.github.clone();
+    let reported = move |name: &str| {
+        let name = format!("mek / {name}");
+        github.checks().iter().any(|c| c["name"] == name && c["status"] == "completed")
     };
-    let reported = async |jobs: usize| {
-        while ended(&["tests", "docs"]) < jobs {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    };
+    let here = std::thread::current().id();
     app.deliver("opened");
     let meanwhile = async {
-        reported(1).await;
-        assert_eq!(ended(&["a11y", "nagz"]), 0, "both wait");
-        tokio::time::sleep(PATIENCE.saturating_add(Duration::from_secs(1))).await;
-        assert_eq!((ended(&["a11y"]), ended(&["nagz"])), (1, 0), "nagz() waits once more");
+        let is = reported.clone();
+        until("a machine's job to be reported", move || is("tests") || is("docs")).await;
+        until("both calls to wait", move || PARSING.waiting_on(here).len() == 2).await;
+        assert!(!reported("a11y") && !reported("nagz"), "both wait");
+        let first = PARSING.waiting_on(here);
+
+        tokio::time::advance(PATIENCE.saturating_add(Duration::from_secs(1))).await;
+        let is = reported.clone();
+        until("a11yLint() to give up", move || is("a11y")).await;
+        let again = move || matches!(PARSING.waiting_on(here)[..], [at] if !first.contains(&at));
+        until("nagz() to wait once more", again).await;
         machines.permits.add_permits(1);
-        reported(2).await;
-        assert_eq!(ended(&["nagz"]), 0);
+        let is = reported.clone();
+        until("the other machine's job to be reported", move || is("tests") && is("docs")).await;
+
         drop(turn);
+        until("the other test's call to have its turn", move || had.try_recv().is_ok()).await;
+        assert_eq!(PARSING.waiting_on(here).len(), 1, "nagz() still waits");
+        assert!(!reported("nagz"));
+        end_it.send(()).expect("it still has its turn");
+        let is = reported.clone();
+        until("nagz() to be reported", move || is("nagz")).await;
     };
-    let both = async { tokio::join!(app.work(), meanwhile) };
-    tokio::time::timeout(PATIENCE.saturating_mul(3), both).await.expect("each is reported");
-    assert_eq!(ended(&["nagz"]), 1);
+    tokio::join!(app.work(), meanwhile);
+    other.join().expect("no panic");
     assert!(app.started("mek / a11y").2.contains("mek is busy"), "{:?}", app.named());
     let nagz = app.started("mek / nagz");
     assert!(!nagz.2.contains("busy"), "its turn came: {nagz:?}");

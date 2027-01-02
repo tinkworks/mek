@@ -162,6 +162,54 @@ fails holds too: nothing partly scanned is ever sent. `--erk-state-dir DIR` also
 you enrolled with `erk known` (the store at `DIR/known.json` and `DIR/key`; nothing is created without
 the flag).
 
+### `mek check`
+
+The jobs that answer the same on every system (`format`, `goFormat`, `shellLint`, `textLint`) needn't wait for a machine of
+mek's: `mek check` runs those the pipeline calls for on this one, before the push.
+
+```text
+$ mek check --pr 12
+Checking 3 changed files on origin/main 1a2b3c4d; 1 untracked file left out
+  reused   shellLint  passed on the same files 12m ago
+  passed   textLint  0.4s
+  failed   format  1.9s
+
+format failed:
+Diff in src/lib.rs:12:
+...
+not formatted: app
+
+Left to mek: lint, test.
+1 failed, 1 passed, 1 reused in 2.3s.
+Sent 2 answers for #12: for a push of these files, while origin/main is at 1a2b3c4d.
+```
+
+- **What it checks:** the tracked files, committed or not, merged with the remote's default branch as last fetched (`--base`
+  names another), in a directory of their own. The worktree isn't written to.
+- **What it runs:** rustfmt and `cargo metadata`, gofmt, shellcheck, shfmt, actionlint, zizmor, yamllint, typos and lychee
+  from `PATH`, and no script of the repository. They get an empty home and nothing else of the environment, so neither a
+  setting of yours nor a secret reaches them. They run as you, with your network. Where a directory above the temporary one
+  has a configuration they would read, such as `/tmp/rustfmt.toml`, no job runs. Ctrl+C waits for the running tools to end.
+- **What it signs:** a pass, with the key `reseetz key new` made (`--key` or `MEK_CHECK_KEY` names another: an agent has its
+  own), and only when each tool has the version mek's machines have (`ci/tools.txt`, and the exact version in
+  `rust-toolchain.toml`). The very file that runs is asked: rustfmt and cargo are the ones of rustup's toolchain, whatever
+  `PATH` has, and a `go` reads gofmt's version in its file. With another version the job runs and its pass stays here; without the tool it isn't run.
+- **What it sends:** nothing without `--pr`. With it, the signed receipts, never a file or a log, to the server with
+  `MEK_DAEMON_TOKEN`. mek takes one only under [its rules](design.md#answers-from-the-owners-machine): that pull
+  request, a listed key, `trust` set to `local`, and the same inputs. `format` and `textLint` read every file, so any
+  commit to main changes theirs: `git fetch` first.
+- **What it reuses:** its own signed passes on the same inputs, kept in the git directory (`mek-check`, 200 at most);
+  `--fresh` runs all again.
+- **Exit codes:** 0 when all passed; 1 when one failed; 2 when nothing could be checked, such as without a pipeline, on a
+  conflict with the branch, or with a key that can't be used; 3 when an answer wasn't sent; 8 when a job couldn't run here or
+  a changed file was left out (over 4 MiB, a submodule, or unreadable); 130 when it was stopped.
+- **No app action:** it works on a checkout, which the app doesn't have, so like `mek daemon` it is an exception to the rule
+  that app actions and commands match.
+
+Not yet: finding the pull request by itself, telling whether mek will take an answer (the repository's `trust` and
+`packages` settings, and a mek built from other tools), and a pipeline that calls for more once a job passed: here every
+other function is skipped, and `plan`'s `reach` is every crate.
+
 ## Backends
 
 Each is behind one trait, `Backend`.

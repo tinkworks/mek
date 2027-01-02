@@ -15,11 +15,11 @@ use crate::State;
 use crate::activity::Status;
 use crate::ui::{self, Btn, Pal, t};
 
-fn counted(count: u64, one: &str) -> String {
+pub(super) fn counted(count: u64, one: &str) -> String {
     format!("{count} {one}{}", if count == 1 { "" } else { "s" })
 }
 
-fn by(author: &wire::Author) -> String {
+pub(super) fn by(author: &wire::Author) -> String {
     match (author.login.as_str(), author.bot) {
         ("", _) => "by a deleted account".to_owned(),
         (login, true) => format!("by {login} (bot)"),
@@ -58,7 +58,7 @@ pub(super) fn extend(shown: &mut wire::Pulls, next: wire::Pulls) {
     shown.next = next.next;
 }
 
-fn go(key: &'static str, label: &str, to: Page, p: &Pal) -> El {
+pub(super) fn go(key: &'static str, label: &str, to: Page, p: &Pal) -> El {
     row().child(ui::btn(key.to_owned(), label, Btn::Secondary, p).on_press(move |s: &mut State, tx: &mut Tx| open(s, to.clone(), tx)))
 }
 
@@ -98,7 +98,7 @@ pub(super) fn list(real: &Real, repo: &str, closed: bool, page: &wire::Pulls, p:
             Some(branches(repo, pull)),
         ]);
         let to = Page::Pull { repo: repo.to_owned(), number: pull.number };
-        c = c.child(entry(format!("pull-{}", pull.number), format!("#{} {}", pull.number, pull.title), line, Some(to), p));
+        c = c.child(entry(format!("pull-{}", pull.number), format!("gh-{} {}", pull.number, pull.title), line, Some(to), p));
     }
     more(real, c, page.next.is_some(), "More pull requests", p)
 }

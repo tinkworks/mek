@@ -108,7 +108,7 @@ fn git_routes(app: Router<AppState>) -> Router<AppState> {
         .route("/{owner}/{repo}/git-upload-pack", post(crate::git_http::upload_pack))
 }
 
-/// The configured repositories' pull requests for the app, read from GitHub (`pulls_api`): only with the GitHub
+/// The configured repositories' pull requests and milestones (`milestones_api`) for the app, read from GitHub (`pulls_api`): only with the GitHub
 /// App, and behind the pages' gate.
 fn pull_routes(app: Router<AppState>) -> Router<AppState> {
     app.route("/api/app/repositories/{owner}/{repo}/pulls", get(crate::pulls_api::pulls))
@@ -118,6 +118,8 @@ fn pull_routes(app: Router<AppState>) -> Router<AppState> {
         .route("/api/app/repositories/{owner}/{repo}/pulls/{number}/files", get(crate::pulls_api::files))
         .route("/api/app/repositories/{owner}/{repo}/pulls/{number}/patch", get(crate::pulls_api::patch))
         .route("/api/app/repositories/{owner}/{repo}/pulls/{number}/stack", get(crate::pulls_api::stack))
+        .route("/api/app/repositories/{owner}/{repo}/milestones", get(crate::milestones_api::milestones))
+        .route("/api/app/repositories/{owner}/{repo}/milestones/{number}", get(crate::milestones_api::milestone))
 }
 
 /// The configured repositories' issues for the app, from mek's store (`issues_api`): only with the GitHub App, and
@@ -314,6 +316,8 @@ fn compression() -> CompressionLayer<impl Predicate> {
 ///   it has the commits, else from GitHub) and what was said on it, and `.../stack` the stack it is in, behind the same
 /// - `GET /api/app/repositories/{owner}/{repo}/issues` and `.../issues/{number}` answer mek's copy of its issues, brought
 ///   up to date with GitHub as they are read, behind the same (`issues_api`)
+/// - `GET /api/app/repositories/{owner}/{repo}/milestones` and `.../milestones/{number}` answer its milestones and one's
+///   issues from GitHub, behind the same (`milestones_api`)
 ///
 /// - `GET /auth/github/start` and `/auth/github/callback` sign the admin in to GitHub, `GET /api/app/github` says who
 ///   is, and `POST /api/app/github/signout` ends it, only with Access and `MEK_GITHUB_ACTIONS_CLIENT_ID` and
@@ -582,14 +586,15 @@ async fn observe(State(s): State<AppState>, matched: Option<MatchedPath>, req: R
 /// Body of `/healthz`.
 #[derive(Serialize)]
 struct HealthStatus {
-    /// Always `ok`: a process that can't say so doesn't answer.
+    /// `ok`, or `warming` while the mek before still acts and this one isn't ready to follow it.
     status: &'static str,
 }
 
 /// The process is up and answering. It asks nothing else, on purpose: Fly calls this every few
 /// seconds, and a query would keep Neon's compute from ever suspending.
-async fn healthz() -> Response {
-    ([(header::CACHE_CONTROL, "no-store")], Json(HealthStatus { status: "ok" })).into_response()
+async fn healthz(State(s): State<AppState>) -> Response {
+    let (code, status) = if s.is_warming() { (StatusCode::SERVICE_UNAVAILABLE, "warming") } else { (StatusCode::OK, "ok") };
+    (code, [(header::CACHE_CONTROL, "no-store")], Json(HealthStatus { status })).into_response()
 }
 
 /// Body of `/github/webhook`'s good answers.
@@ -924,7 +929,7 @@ mod tests {
             }
             app.clone().oneshot(req.body(Body::empty()).expect("request"))
         };
-        let resp = get("/app/app_bg.wasm?v=0123456789abcdef", Some("gzip, deflate, br")).await.expect("response");
+        let resp = get("/app/app_bg.wasm?v=63d2ea0c51ff98fd", Some("gzip, deflate, br")).await.expect("response");
         assert_eq!(
             (resp.headers()[header::CONTENT_ENCODING].to_str().ok(), resp.headers()[header::CONTENT_TYPE].to_str().ok()),
             (Some("br"), Some("application/wasm"))
@@ -932,11 +937,19 @@ mod tests {
         assert_eq!(resp.headers()[header::CACHE_CONTROL], "public, max-age=31536000, immutable", "its address names its hash");
         let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.expect("body");
         assert_eq!(&body[..], b"brotli bytes");
+        let resp = get("/app/app_bg.wasm?v=0123456789abcdef", Some("br")).await.expect("response");
+        assert_eq!(
+            (resp.status(), &resp.headers()[header::CACHE_CONTROL]),
+            (StatusCode::OK, &HeaderValue::from_static("no-cache")),
+            "another build's"
+        );
         let resp = get("/app/app_bg.wasm", Some("gzip")).await.expect("response");
         assert!(resp.headers().get(header::CONTENT_ENCODING).is_none());
         assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-cache", "a bare address may change");
         let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.expect("body");
         assert_eq!(&body[..], b"\0asm plain");
+        let resp = get("/app/index.html?v=af98dc541b643a39", None).await.expect("response");
+        assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-cache", "the page is rewritten, so its hash isn't what is served");
         let resp = get("/app/", Some("br")).await.expect("response");
         assert!(resp.headers().get(header::CONTENT_ENCODING).is_none(), "the page is rewritten, never a copy");
         assert_eq!(status(app.clone(), "GET", "/app/app_bg.wasm.br").await, StatusCode::NOT_FOUND);
@@ -1040,6 +1053,17 @@ mod tests {
         assert_eq!(ping(internal_router(AppState::new(Config::default()))).await.0, StatusCode::NOT_FOUND, "no runner, no route");
         let _ = stop.send(());
         tokio::time::timeout(std::time::Duration::from_secs(5), run).await.expect("stops").expect("joins");
+    }
+
+    /// Fly stops the mek before once this one is healthy, so it isn't while it can't act yet. It answers all the same.
+    #[tokio::test]
+    async fn healthz_fails_while_warming() {
+        let state = AppState::new(Config::default());
+        state.set_warming(true);
+        assert_eq!(status(router(state.clone()), "GET", "/healthz").await, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(status(router(state.clone()), "GET", "/").await, StatusCode::OK);
+        state.set_warming(false);
+        assert_eq!(status(router(state), "GET", "/healthz").await, StatusCode::OK);
     }
 
     /// The health check leaves the database alone; only `/readyz`, on the internal listener, asks.

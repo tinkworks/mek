@@ -41,6 +41,7 @@ mod machines;
 mod mirrored;
 mod missed;
 mod nagz;
+pub mod nagz_cache;
 pub mod packages;
 pub mod parser;
 pub mod person;
@@ -72,6 +73,8 @@ pub use api::{Error, Http, http_client, is_login};
 pub use bisect::{Bisected, Progress};
 pub use lock::{Conclusion, Verdict};
 pub use machines::{Machines, Resumed, Running, RunsOf, Stoppable, booking_id};
+/// A pipeline's neutral jobs, as `mek check` runs them on a developer's machine.
+pub use pipeline::local;
 pub use pipeline::{PLACES, VERDICT, check_name, excluded_from_workspace, external_id, job_time_line, job_title, job_verdict, run_verdict};
 pub use provenance::{Logged, ProvenanceLog};
 pub use rerun::{KEPT as KEPT_NOTE, with_round};

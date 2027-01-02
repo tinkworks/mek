@@ -131,7 +131,7 @@ for the deployed image.
 ## What it shows
 
 On the web, `/app/` shows the server's own records (`src/real.rs`): repositories, a repository's
-runs, a run's jobs and a job's log, and its pull requests, read from `/api/app/` (`mek_ux::wire`), which answers only an
+runs, a run's jobs and a job's log, its pull requests, issues and milestones, read from `/api/app/` (`mek_ux::wire`), which answers only an
 admin signed in through Cloudflare Access (docs/access.md). It reads when a screen opens or a button
 is pressed, never on a timer. From a repository's runs, "Code" reads its code from mek's git mirror
 (`src/real/code.rs`): the branches and tags, one directory, one file and a ref's commits, a page at a time.
@@ -157,6 +157,14 @@ Markdown marks. Both are virtual rows, so only those in view are built. A list o
 the one last read says the pull request moved and offers to refresh. Their addresses are `/pulls/7/files`,
 `/pulls/7/diff?path=…&page=…` and `/pulls/7/conversation`; `mek` has no command for these. "Stack"
 (`src/real/stack.rs`, `/pulls/7/stack`) lists the layers of the stack it is in, as `mek pr stack` does, and lands them.
+
+"Issues" (`src/real/issues.rs`) lists the open or the closed ones from mek's copy, a page at a time, and shows one: who
+wrote it and what they are to the repository, labels, milestone, what blocks it, its decisions and its description as
+text. A line above says when the copy is unfinished or may be behind GitHub, and why. Comments aren't kept: a link opens
+the issue on GitHub. "Milestones" lists them from GitHub, the least done first, each with its closed share and when it is
+due; one shows its issues. Their addresses are `/app/o/r/issues` (`?state=closed`), `/issues/7`, `/milestones` and
+`/milestones/7`. These only read, as `mek issue list`, `issue view` and `milestone list` will.
+Issues and pull requests here are GitHub's, so issue 12 is shown as `gh-12`: plain numbers are for mek's own issues.
 
 A pull request, its diff and its conversation also act on GitHub as the person looking (`src/real/act.rs`,
 docs/access.md, "Acting as yourself"): who is signed in to GitHub, with "Sign in" and "Sign out"; a comment,
@@ -198,7 +206,8 @@ The page never says "Loading" (owner, 2026-12-19): its first paint is the app.
 - `mek serve` sends a Brotli copy (quality 11) of every wasm, script, manifest and font to a
   browser that takes it, and gzip (level 9) to one that only takes gzip. Before, it gzipped each
   response itself at the default level. An address that carries its hash (`?v=`, or a chunk's
-  name) is cached for good.
+  name) is cached for good; one whose `?v=` isn't this build's file, as a deploy's two machines
+  can meet, is not.
 - A surface whose chunk is still on its way shows its title and the shape of its rows.
 
 Tried and not taken, measured on 2026-12-19 in a 4-vCPU cloud container (shared, so its times are
