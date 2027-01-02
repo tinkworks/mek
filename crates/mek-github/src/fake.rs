@@ -279,6 +279,8 @@ struct State {
     branches: BTreeMap<String, String>,
     /// The files at each commit, by commit and path.
     files: BTreeMap<(String, String), Vec<u8>>,
+    /// Which of the files are symbolic links: the text is the target.
+    links: BTreeSet<(String, String)>,
     /// The repository's tags, by name.
     tags: BTreeSet<String>,
     /// Each commit's parents, for those that tests make.
@@ -667,6 +669,12 @@ impl FakeGithub {
     /// Gives a commit this file.
     pub fn file_at(&self, at: &str, path: &str, text: &str) {
         self.file_bytes_at(at, path, text.as_bytes());
+    }
+
+    /// Gives a commit a symbolic link at `path`.
+    pub fn link_at(&self, at: &str, path: &str, target: &str) {
+        self.file_at(at, path, target);
+        lock(&self.state).links.insert((at.to_owned(), path.to_owned()));
     }
 
     /// Gives a commit this file, byte for byte: also what isn't text.
@@ -1407,7 +1415,10 @@ impl State {
             // The blob id is a digest of the contents, as Git's is: the same contents, the same id.
             let listed: Vec<Value> = entries
                 .iter()
-                .map(|(file, bytes)| json!({"path": *file, "type": "blob", "mode": "100644", "sha": blob_id(bytes)}))
+                .map(|(file, bytes)| {
+                    let link = self.links.contains(&(held.to_owned(), (*file).clone()));
+                    json!({"path": *file, "type": "blob", "mode": if link { "120000" } else { "100644" }, "sha": blob_id(bytes)})
+                })
                 .collect();
             return ok(&json!({"sha": tree, "tree": listed, "truncated": self.truncated}));
         }
@@ -1465,12 +1476,16 @@ impl State {
         self.check_runs(path)
     }
 
-    /// `/git/ref/tags/{tag}` and `/git/commits/{sha}`.
+    /// `/git/ref/tags/{tag}`, `/git/blobs/{id}` and `/git/commits/{sha}`.
     fn git_object(&self, path: &str) -> Option<Answered> {
         let missing = || refused(StatusCode::NOT_FOUND);
         if let Some(tag) = path.strip_prefix("/git/ref/tags/") {
             let tag = decoded(tag);
             return Some(if self.tags.contains(&tag) { ok(&json!({"ref": format!("refs/tags/{tag}")})) } else { missing() });
+        }
+        if let Some(id) = path.strip_prefix("/git/blobs/") {
+            let found = self.files.values().find(|bytes| blob_id(bytes) == id);
+            return Some(found.map_or_else(missing, |bytes| (StatusCode::OK, HeaderMap::new(), bytes.clone())));
         }
         let at = path.strip_prefix("/git/commits/")?;
         Some(self.parents.get(at).map_or_else(missing, |parents| {
