@@ -75,6 +75,11 @@ impl IssuesApi {
         let mut problem = None;
         let mut ended = false;
         for _ in 0..IMPORT_PAGES {
+            // One that stopped following GitHub's issues keeps what it has, and GitHub isn't asked. Looked at before
+            // each page: the store refuses one that stopped while it was read.
+            if !self.store.follows_github(scope).await? {
+                return Ok(None);
+            }
             let from = self.store.synced(scope).await?.unwrap_or_default().at;
             match reads.issues_from(repository, from).await {
                 // `false`: another mek imported this page first, and the next turn goes on from there.
@@ -345,6 +350,21 @@ mod tests {
         assert_eq!(closed.issues.iter().map(|i| (i.number, i.state_reason.as_deref())).collect::<Vec<_>>(), [(2, Some("not_planned"))]);
         let admin = token("owner@example.com");
         assert_eq!(served.ask(&wire::issue(REPO, 3), Some(&admin)).await.0, StatusCode::NOT_FOUND, "a pull request");
+    }
+
+    #[tokio::test]
+    async fn a_repository_that_stopped_following_is_not_asked_for_on_github() {
+        let served = served(true, true);
+        served.has(1, 1, json!({}));
+        let _: wire::Issues = served.read(&wire::issues(REPO, None, None)).await;
+        served.store.set_follows_github(&Scope::parse(REPO).expect("a repository"), Some(0)).await.expect("stop");
+        served.has(1, 9, json!({"title": "renamed on GitHub"}));
+        served.clock.advance(FRESH_FOR);
+        let asked = served.github.requests();
+        let kept: wire::Issues = served.read(&wire::issues(REPO, None, None)).await;
+        assert_eq!(kept.issues.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(), ["issue 1"]);
+        assert_eq!(kept.sync, wire::IssueSync { complete: true, problem: None });
+        assert_eq!(served.github.requests(), asked);
     }
 
     #[tokio::test]
