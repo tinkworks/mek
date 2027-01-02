@@ -7,9 +7,8 @@
 # The default suits CI (fetch-depth: 2): a pull request's merge commit against main, or a push
 # against the commit before it. Locally, pass `origin/main`.
 #
-# A download that fails after its retries is a warning and exit 0: GitHub being slow must not block
-# every merge while the checks these rules will replace still run. Once those are deleted, make it
-# an error. A wrong SHA-256, a broken rule and a rule that can't be checked always fail.
+# A download that fails after its retries fails the job: no rule was checked, so it must not pass.
+# Rerun it. A wrong SHA-256, a broken rule and a rule that can't be checked fail too.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -33,8 +32,8 @@ if [[ ! -x "$bin" ]]; then
   trap 'rm -rf "$tmp"' EXIT
   if ! curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-max-time 60 --connect-timeout 5 --max-time 20 -o "$tmp/$archive" \
     "https://github.com/tinkworks/repo-rules/releases/download/v$version/$archive"; then
-    echo "::warning title=repo-rules didn't run::could not download $archive; its rules were not checked"
-    exit 0
+    echo "::error title=repo-rules didn't run::could not download $archive, so no rule was checked: rerun this job"
+    exit 1
   fi
   got=$(sha256sum "$tmp/$archive" | cut -d' ' -f1)
   [[ "$got" == "$want" ]] || { echo "$archive: SHA-256 $got, expected $want" >&2; exit 1; }
