@@ -348,9 +348,11 @@ pub(crate) fn is_machine(function: &str) -> bool {
 /// connection; the last try has no such limit. One connection to GitHub in some hundred crawls at about 300 kB/s: the
 /// 311 MB of simee's one git dependency then took 1,000 s, not 40 (2026-12-26).
 ///
-/// Each try says how long it took and its exit code, as the first one's errors aren't shown. `date` knows `%N` on Linux and
-/// macOS alike.
-const FETCH: &str = "try() { t=$(date +%s%N); \"$@\"; s=$?; echo \"$* took $((($(date +%s%N) - t) / 1000000)) ms, exit $s\"; return $s; }; \
+/// Each try says how long it took and its exit code, as the first one's errors aren't shown. Where `date` has no
+/// `%N`, as on an older macOS, it prints something that is no number, which would end the shell in the sum: then the time is
+/// in whole seconds.
+const FETCH: &str = "now() { n=$(date +%s%N); case $n in ''|*[!0-9]*) n=$(date +%s)000000000;; esac; echo $((n / 1000000)); }; \
+    try() { t=$(now); \"$@\"; s=$?; echo \"$* took $(($(now) - t)) ms, exit $s\"; return $s; }; \
     try cargo fetch --locked --offline 2>/dev/null \
     || try env CARGO_HTTP_LOW_SPEED_LIMIT=1000000 CARGO_HTTP_TIMEOUT=10 cargo fetch --locked \
     || try cargo fetch --locked";
@@ -1155,13 +1157,33 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn each_try_of_the_fetch_says_how_it_ended() {
-        use std::os::unix::fs::PermissionsExt as _;
         let scratch = mek_testkit::Scratch::new("fetch-tries");
-        let cargo = scratch.path().join("cargo");
+        tries_of_the_fetch(&scratch);
+    }
+
+    /// The fetch passes all the same, and its time is in whole seconds.
+    #[cfg(unix)]
+    #[test]
+    fn a_date_without_nanoseconds_fails_no_fetch() {
+        let scratch = mek_testkit::Scratch::new("fetch-tries-date");
+        script(&scratch, "date", "case $1 in +%s) echo 1798852452;; *) echo 1798852452N;; esac");
+        tries_of_the_fetch(&scratch);
+    }
+
+    /// Puts a program `name` in `scratch`.
+    #[cfg(unix)]
+    fn script(scratch: &mek_testkit::Scratch, name: &str, text: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = scratch.path().join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{text}\n")).expect("a script");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("executable");
+    }
+
+    /// Runs [`FETCH`] with the programs in `scratch` and a cargo that passes at the last try.
+    #[cfg(unix)]
+    fn tries_of_the_fetch(scratch: &mek_testkit::Scratch) {
         // A cargo that has nothing offline, and drops a slow connection until nothing tells it to.
-        std::fs::write(&cargo, "#!/bin/sh\necho why >&2\ncase \"$*$CARGO_HTTP_TIMEOUT\" in *--offline) exit 101;; *10) exit 7;; esac\n")
-            .expect("a script");
-        std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).expect("executable");
+        script(scratch, "cargo", "echo why >&2\ncase \"$*$CARGO_HTTP_TIMEOUT\" in *--offline) exit 101;; *10) exit 7;; esac");
         let path = format!("{}:/usr/bin:/bin", scratch.path().display());
         #[expect(clippy::disallowed_methods, reason = "what a shell makes of the line is what is tested")]
         let ran = std::process::Command::new("/bin/sh").args(["-c", FETCH]).env("PATH", path).output().expect("sh");
