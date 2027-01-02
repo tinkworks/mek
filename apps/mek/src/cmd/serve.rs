@@ -435,7 +435,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         });
     }
     // The mirrors are filled from object storage before this mek takes over, while the one before still serves:
-    // only the local disk is written.
+    // what is written is the local disk and, for a stored index that is no use, its removal from the repository's row.
     let warm_mirrors = mirrors.filter(|_| !served.is_empty()).map(|remote| (remote, served.clone()));
     let place = Arc::new(Place::new(crate::backend::holder(&a.db)?, std::env::var("FLY_MACHINE_ID").ok()));
     // Fly stops the mek before as soon as this one is healthy. So while another holds, this one isn't before its mirrors

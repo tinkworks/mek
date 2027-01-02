@@ -43,6 +43,9 @@ const EXPIRY: Duration = Duration::from_mins(15);
 const SENDS: usize = 3;
 /// How long one request may take: a pack of [`PACK_SIZE`] at 200 KiB a second still fits.
 const REQUEST: Duration = Duration::from_mins(5);
+/// How long one pack's index may take to fetch or to store, sends again and all: without it the index is built, so a
+/// stalled one isn't waited for as a pack is.
+const INDEX_LIMIT: Duration = Duration::from_secs(10);
 /// The file in a repository that says which row it last took or published.
 const MARKER: &str = "mek-manifest";
 
@@ -192,12 +195,28 @@ fn matches(bytes: &[u8], size: u64, hash: &str) -> bool {
     u64::try_from(bytes.len()).ok() == Some(size) && sha256(bytes) == hash
 }
 
-/// Whether `index` is a version 2 index of `pack`, whose object ids are `width` bytes: it ends with the
-/// pack's checksum and then its own.
+/// Whether `index` is a whole version 2 index of a repository whose object ids are `width` bytes: it ends with
+/// its own checksum.
+fn whole_index(index: &[u8], width: usize) -> bool {
+    let algorithm = match width {
+        20 => &ring::digest::SHA1_FOR_LEGACY_USE_ONLY,
+        32 => &ring::digest::SHA256,
+        _ => return false,
+    };
+    let Some((body, own)) = index.len().checked_sub(width).and_then(|end| index.split_at_checked(end)) else { return false };
+    index.starts_with(b"\xfftOc\0\0\0\x02") && ring::digest::digest(algorithm, body).as_ref() == own
+}
+
+/// Whether `index` is a whole index of `pack`: before its own checksum it names the pack's.
 fn indexes(index: &[u8], pack: &[u8], width: usize) -> bool {
     let named = index.len().checked_sub(width).and_then(|end| index.get(end.checked_sub(width)?..end));
     let own = pack.len().checked_sub(width).and_then(|start| pack.get(start..));
-    index.starts_with(b"\xfftOc\0\0\0\x02") && named.is_some() && named == own
+    whole_index(index, width) && named.is_some() && named == own
+}
+
+/// The length of the object ids `refs` name, in bytes.
+fn id_width(refs: &[Ref]) -> usize {
+    refs.first().map_or(0, |r| r.object.len() / 2)
 }
 
 /// The bytes of the index mek stored for `pack`, if it is there and whole.
@@ -289,6 +308,7 @@ pub struct Remote {
     clock: SharedClock,
     pack_size: u64,
     compact_at: usize,
+    index_limit: Duration,
     /// One publish or hydration of a repository at a time.
     locks: Mutex<HashMap<Name, Arc<tokio::sync::Mutex<()>>>>,
     /// One index built at a time: it takes a core and memory, and repositories are filled side by side.
@@ -341,6 +361,7 @@ impl Remote {
             clock,
             pack_size: PACK_SIZE,
             compact_at: COMPACT_AT,
+            index_limit: INDEX_LIMIT,
             locks: Mutex::default(),
             indexing: tokio::sync::Semaphore::new(1),
         }
@@ -351,6 +372,13 @@ impl Remote {
     pub fn with_limits(mut self, pack_size: u64, compact_at: usize) -> Remote {
         self.pack_size = pack_size;
         self.compact_at = compact_at;
+        self
+    }
+
+    /// Another limit on an index's transfer, for tests.
+    #[must_use]
+    pub fn with_index_limit(mut self, limit: Duration) -> Remote {
+        self.index_limit = limit;
         self
     }
 
@@ -379,9 +407,15 @@ impl Remote {
             Ok(mut row) => {
                 if let Some(row) = &mut row {
                     match self.hydrate(name, row).await {
-                        // An index that wasn't used is forgotten, so that the publish stores one.
-                        Ok(Some((_, unused))) => row.indexes.retain(|i| !unused.contains(&i.pack)),
-                        Ok(None) => {}
+                        Ok(Some((_, unused))) if !unused.is_empty() => {
+                            // Forgotten in the row itself: this session may publish nothing, as the fill at boot
+                            // does, and a later one stores what the row lacks.
+                            row.indexes.retain(|i| !unused.contains(&i.pack));
+                            if let Err(error) = self.manifest.set_indexes(&repository, row.generation, &row.indexes).await {
+                                tracing::warn!(repository, %error, "couldn't forget the indexes that are no use");
+                            }
+                        }
+                        Ok(_) => {}
                         Err(error) => {
                             repair = error.is_broken();
                             tracing::warn!(repository, %error, repair, "couldn't fill the mirror from object storage; its remote has it");
@@ -502,7 +536,7 @@ impl Remote {
     ) -> Result<Vec<String>, RemoteError> {
         let packs = dir.join("objects").join("pack");
         let (all, taken) = have.unwrap_or_default();
-        let width = row.refs.first().map_or(0, |r| r.object.len() / 2);
+        let width = id_width(&row.refs);
         let (mut unused, mut reused) = (Vec::new(), Vec::new());
         for pack in row.packs.iter().filter(|p| !all && !taken.contains(&p.sha256)) {
             let asked = self.clock.now();
@@ -586,13 +620,25 @@ impl Remote {
     /// A stored index, if it can be had whole: without it the pack is indexed here.
     async fn index_of(&self, name: &Name, stored: &PackIndex) -> Option<Bytes> {
         let key = index_key(name, &stored.sha256);
-        match self.request("GET", &key, None).await {
+        match self.limited("GET", &key, self.request("GET", &key, None)).await {
             Ok(body) => Some(body).filter(|body| matches(body, stored.size, &stored.sha256)),
             Err(error) => {
                 tracing::warn!(%error, "couldn't get a pack's index");
                 None
             }
         }
+    }
+
+    /// `work` on a pack's index, given up after the index's limit.
+    async fn limited<T>(
+        &self,
+        what: &'static str,
+        key: &str,
+        work: impl Future<Output = Result<T, RemoteError>>,
+    ) -> Result<T, RemoteError> {
+        tokio::time::timeout(self.index_limit, work)
+            .await
+            .unwrap_or_else(|elapsed| Err(RemoteError::Request { what, key: key.to_owned(), why: elapsed.to_string() }))
     }
 
     /// Builds the index of the pack at `at`, and removes a pack git can't read.
@@ -673,7 +719,7 @@ impl Session<'_> {
         let packed_ms = remote.since(started).as_millis();
         let uploading = remote.clock.now();
         let uploaded = match files {
-            Ok(files) => remote.upload(&self.name, files).await,
+            Ok(files) => remote.upload(&self.name, files, id_width(&refs)).await,
             Err(error) => Err(error),
         };
         let _ = blocking(move || Ok(remove_dir(&out)?)).await;
@@ -727,13 +773,13 @@ impl Session<'_> {
 }
 
 impl Remote {
-    async fn upload(&self, name: &Name, files: Vec<PathBuf>) -> Result<Vec<(Pack, Option<PackIndex>)>, RemoteError> {
+    async fn upload(&self, name: &Name, files: Vec<PathBuf>, width: usize) -> Result<Vec<(Pack, Option<PackIndex>)>, RemoteError> {
         let mut packs = Vec::with_capacity(files.len());
         for file in files {
             let index = file.with_extension("idx");
             let (body, sha256, size) = read_object(file).await?;
             let at = key(name, &sha256);
-            let (stored, index) = tokio::join!(self.put(&at, body, &sha256), self.upload_index(name, &sha256, index));
+            let (stored, index) = tokio::join!(self.put(&at, body, &sha256), self.upload_index(name, &sha256, index, width));
             stored?;
             packs.push((Pack { sha256, size }, index));
         }
@@ -741,10 +787,14 @@ impl Remote {
     }
 
     /// Stores the index at `file` of the pack `pack`. A failure only costs the next fill its building.
-    async fn upload_index(&self, name: &Name, pack: &str, file: PathBuf) -> Option<PackIndex> {
+    async fn upload_index(&self, name: &Name, pack: &str, file: PathBuf, width: usize) -> Option<PackIndex> {
         let stored = async {
             let (body, sha256, size) = read_object(file).await?;
-            self.put(&index_key(name, &sha256), body, &sha256).await?;
+            let key = index_key(name, &sha256);
+            if !whole_index(&body, width) {
+                return Err(RemoteError::Corrupt(key));
+            }
+            self.limited("PUT", &key, self.put(&key, body, &sha256)).await?;
             Ok::<_, RemoteError>(PackIndex { pack: pack.to_owned(), sha256, size })
         };
         stored.await.inspect_err(|error| tracing::warn!(repository = name.full_name(), %error, "couldn't store a pack's index")).ok()
@@ -757,7 +807,7 @@ impl Remote {
         for pack in row.packs.iter().filter(|p| stored_index(row, p).is_none()) {
             let file = dir.join(format!("pack-{}.idx", pack.sha256));
             if file.is_file() {
-                stored.extend(self.upload_index(name, &pack.sha256, file).await);
+                stored.extend(self.upload_index(name, &pack.sha256, file, id_width(&row.refs)).await);
             }
         }
         stored

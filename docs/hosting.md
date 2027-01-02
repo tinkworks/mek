@@ -738,11 +738,13 @@ happens at the next start.
 
 **mek never deletes an object**, since a machine that read an older row may still be downloading its packs.
 So each full repack leaves the packs before it behind, and storage grows by about the repository's size every
-32 pushes. Don't expire objects with a lifecycle rule: age doesn't say whether a row still names one.
+32 pushes. Don't expire objects with a lifecycle rule: age doesn't say whether a row still names one. Old `.idx` objects
+are left the same way: those of packs a repack replaced, and any that a fill found no use and that was stored anew.
 
 **Filling** a mirror: the machine downloads the row's packs it lacks and their indexes, and checks each one's length
 and SHA-256. An index is used if it names its pack's checksum; git builds it instead, one at a time, when the row has
-none, when it is missing or wrong, or when the mirror with it lacks something the refs reach. A pack whose row has no
+none, when it is missing or wrong or takes over 10 s to get, or when the mirror with it lacks something the refs reach.
+An index that was no use is taken out of the row there and then, so that a later publish stores one. A pack whose row has no
 index gets one stored at the next publish of a mirror that built it, also when nothing changed. The machine checks
 that everything the refs reach is there, then moves the refs. A mirror that wasn't there is
 built beside its place and renamed into it, so a half-filled one is never read. A machine does this at start,

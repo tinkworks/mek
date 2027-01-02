@@ -389,7 +389,7 @@ mod model {
 
     #[test]
     fn two_writers_never_move_the_row_back_and_it_always_hydrates() {
-        let runtime = tokio::runtime::Builder::new_current_thread().build().expect("a runtime");
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().expect("a runtime");
         property(gens::vec(gens::u64_range(0..=8), 0..=14), |_cx, steps: Vec<u64>| {
             let ran = runtime.block_on(run(&steps));
             prop_assert!(ran.is_ok(), "{steps:?}: {ran:?}");
@@ -459,10 +459,7 @@ async fn a_missing_or_wrong_index_is_built_and_stored_again() {
     let row = world.row().await;
     let at = stored_key(&row);
     let good = world.s3.get(&at).expect("an index");
-    let mut changed = good.to_vec();
-    // The first object's id, past the header and the fan-out table.
-    changed[1032] ^= 1;
-    let changed = Bytes::from(changed);
+    let changed = with_another_id(&good);
     // One the row itself records, so that only the check of what the refs reach can tell.
     let mut recorded = row.clone();
     recorded.indexes[0].sha256 = sha256(&changed);
@@ -503,4 +500,94 @@ async fn a_row_without_indexes_gets_them_from_the_machine_that_built_them() {
     let row = world.row().await;
     assert_eq!(row.indexes.len(), 2);
     assert_eq!(fills(&world, "d", &row).await.0.reused, 2);
+}
+
+/// A whole index that names another object than the pack holds: its own checksum is right.
+fn with_another_id(index: &[u8]) -> Bytes {
+    let mut body = index[..index.len() - 20].to_vec();
+    // The first object's id, past the header and the fan-out table.
+    body[1032] ^= 1;
+    let own = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, &body);
+    body.extend_from_slice(own.as_ref());
+    Bytes::from(body)
+}
+
+/// The fill at boot takes a session and drops it: a later one stores the index it couldn't use.
+#[tokio::test]
+async fn an_index_the_boot_fill_couldnt_use_is_stored_by_a_later_session() {
+    let world = World::new("remote-index-later");
+    let a = world.machine("a");
+    world.mirror(&a).await;
+    let row = world.row().await;
+    let at = stored_key(&row);
+    let good = world.s3.get(&at).expect("an index");
+    // Damaged where it is stored, and gone.
+    for (disk, body) in [("damaged", Some(good.slice(..100))), ("gone", None)] {
+        world.s3.set(&at, body);
+        let b = world.machine(disk);
+        drop(b.begin(&name()).await);
+        assert_eq!(world.row().await.indexes, Vec::new(), "{disk}: forgotten");
+        assert_eq!(world.mirror(&b).await, Published::Unchanged);
+        assert_eq!(world.row().await, row, "{disk}");
+        assert_eq!(world.s3.get(&at), Some(good.clone()), "{disk}: stored again");
+    }
+    // A wrong one that the row records.
+    let wrong = with_another_id(&good);
+    let recorded = PackIndex { sha256: sha256(&wrong), ..row.indexes[0].clone() };
+    world.s3.set(&index_key(&name(), &recorded.sha256), Some(wrong));
+    assert!(world.manifest.set_indexes("tinkworks/mek", row.generation, &[recorded]).await.expect("set"));
+    let c = world.machine("c");
+    drop(c.begin(&name()).await);
+    assert_eq!(world.mirror(&c).await, Published::Unchanged);
+    assert_eq!(world.row().await, row, "the right one is recorded");
+}
+
+#[tokio::test]
+async fn an_index_that_isnt_whole_is_never_stored() {
+    let world = World::new("remote-index-local");
+    let a = world.machine("a");
+    world.mirror(&a).await;
+    let row = world.row().await;
+    let b = world.hydrates("b").await;
+    assert!(world.manifest.set_indexes("tinkworks/mek", row.generation, &[]).await.expect("set"));
+    let file = b.store().path(&name()).join("objects").join("pack").join(format!("pack-{}.idx", row.packs[0].sha256));
+    let mut body = std::fs::read(&file).expect("an index");
+    body[1032] ^= 1;
+    std::fs::remove_file(&file).expect("remove");
+    std::fs::write(&file, body).expect("write");
+    let before = world.s3.requests().len();
+    b.store_missing_indexes(&name(), &world.row().await).await;
+    assert_eq!(world.s3.requests().len(), before, "nothing is sent");
+    assert_eq!(world.row().await.indexes, Vec::new());
+}
+
+/// A bucket that never answers for an index.
+struct Stalled(Arc<FakeS3>);
+
+impl Transport for Stalled {
+    fn send<'a>(&'a self, method: &'static str, url: &'a str, body: Option<Bytes>) -> BoxFut<'a, Result<(u16, Bytes), String>> {
+        if url.split('?').next().is_some_and(|path| path.ends_with(".idx")) {
+            return Box::pin(std::future::pending());
+        }
+        self.0.send(method, url, body)
+    }
+}
+
+#[tokio::test]
+async fn a_stalled_index_transfer_is_given_up_and_the_pack_goes_on() {
+    let world = World::new("remote-index-stalled");
+    let stalled = |disk: &str| {
+        let transport = Arc::new(Stalled(world.s3.clone()));
+        let store = Store::new(world.scratch.join(disk));
+        Remote::new(store, world.s3.bucket(), transport, world.manifest.clone(), world.clock.clone()).with_index_limit(Duration::ZERO)
+    };
+    let a = stalled("a");
+    assert!(matches!(world.mirror(&a).await, Published::Stored { .. }));
+    assert_eq!(world.row().await.indexes, Vec::new(), "the upload is given up");
+    // A machine that fills itself builds the index, and stores it.
+    assert_eq!(world.mirror(&world.machine("b")).await, Published::Unchanged);
+    assert_eq!(world.row().await.indexes.len(), 1);
+    let d = stalled("d");
+    drop(d.begin(&name()).await);
+    assert!(d.store().exists(&name()), "filled, with the index built");
 }
