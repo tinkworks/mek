@@ -52,6 +52,7 @@ mod queue;
 mod red_main;
 mod release;
 pub mod release_check;
+mod repo_toml;
 mod rerun;
 pub mod rules;
 mod rune_lint;

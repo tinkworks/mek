@@ -11,6 +11,7 @@ use crate::parser::{Limits, Running, Stopped, Unjudged, heard, receive, receive_
 use crate::pipeline::{
     Context, MAX_API_READS, MAX_MIRROR_FILES, MAX_REPO_FILES, MAX_REPO_TEXT, MAX_TEXT, RulesFile, unanswered as no_answer,
 };
+use crate::repo_toml;
 use crate::turns::{BUSY, PATIENCE, RULES, with_run};
 use mek_runs::{Answer, Kind, Outcome};
 use repo_rules::{Entry, Found, Rules};
@@ -118,12 +119,13 @@ fn agree_files(text: &str) -> Option<HashSet<String>> {
         #[serde(default)]
         agree: Vec<Agree>,
     }
-    let rules: Rules = toml::from_str(text).ok()?;
+    let rules: Rules = repo_toml::parse(text).ok()?;
     Some(rules.agree.into_iter().flat_map(|agree| agree.at.into_iter().map(|at| at.file)).collect())
 }
 
 /// For each entry, whether the check's answer depends on it (`Context::repo_inputs`); `None` for rules that can't be read.
 fn reads(question: &Question) -> Option<Vec<bool>> {
+    repo_toml::check(&question.rules).ok()?;
     let rules = Rules::parse(&question.rules).ok()?;
     let scope = rules.scope(&[]).ok()?;
     let agree = agree_files(&question.rules)?;
@@ -180,6 +182,9 @@ fn readable(text: &str) -> String {
 
 /// The job's answer. `fetch` is asked for each file as repo-rules comes to it.
 fn judge(question: &Question, fetch: &mut Fetch<'_>) -> Result<Answer, mek_runs::Error> {
+    if let Err(why) = repo_toml::check(&question.rules) {
+        return failed("Couldn't check", &[format!("mek doesn't read `repo-rules.toml`: {why}")]);
+    }
     let rules = match Rules::parse(&question.rules) {
         Ok(rules) => rules,
         Err(error) => return failed("Rules can't be parsed", &[format!("{error:#}")]),
@@ -244,7 +249,14 @@ fn check(
         }
         (fetch.borrow_mut())(from, path)
     };
-    let mut read = |path: &str| ask(ReadFrom::Merge, path).map_err(anyhow::Error::msg)?.ok_or_else(|| anyhow::anyhow!("no {path}"));
+    let mut read = |path: &str| {
+        let text = ask(ReadFrom::Merge, path).map_err(anyhow::Error::msg)?.ok_or_else(|| anyhow::anyhow!("no {path}"))?;
+        // A boundary rule parses the manifest.
+        if path.ends_with("Cargo.toml") {
+            repo_toml::check(&text).map_err(|why| anyhow::anyhow!("mek doesn't read {path}: {why}"))?;
+        }
+        Ok(text)
+    };
     let mut at_base = |path: &str| ask(ReadFrom::Base, path).map_err(anyhow::Error::msg);
     let tree = links_followed(entries, links, |link| ask(ReadFrom::Target, link));
     // As the command line: a link to a folder is no file, and no `files` pattern reads it.
@@ -526,8 +538,13 @@ impl Context<'_> {
             }
             RulesFile::TooLarge => {
                 return failed(
-                    "Too large to check",
-                    format!("`repo-rules.toml` is over {} KiB, the most mek reads of it.", MAX_TEXT >> 10),
+                    "Couldn't check",
+                    format!(
+                        "`repo-rules.toml` is over what mek reads of it: {} KiB, with at most {} keys and brackets inside each other, and {} keys, values and signs in all.",
+                        repo_toml::MAX_BYTES >> 10,
+                        repo_toml::MAX_LEVELS,
+                        repo_toml::MAX_SIZE.tokens
+                    ),
                 );
             }
             RulesFile::Text(text) => text,
