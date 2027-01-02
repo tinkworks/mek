@@ -1,8 +1,9 @@
 # Issues and requests: how mek stores them
 
 The owner's decision (2027-01-01): mek keeps its own issues, in its own store. Syncing with GitHub both ways
-stays a possible later feature at very low priority; nothing here waits for it or depends on it. GitHub's issues
-and mek's are numbered apart: GitHub's issue 12 is `gh-12` in mek, and mek's own count 1, 2, 3.
+stays planned at very low priority; nothing here waits for it or depends on it. GitHub's
+items and mek's are numbered apart: GitHub's issues and pull requests are `gh-12` in mek, and mek's own issues and
+change requests have normal numbers.
 
 The rest of this page is a proposal, except what it quotes from [platform.md](platform.md) and
 [PRODUCT.md](../PRODUCT.md). What is built is in [Built](#built); the choices left to the owner are in
@@ -46,21 +47,32 @@ check in the import ships in a deploy of its own, before any version that can st
 
 ## Numbers
 
-The owner's decision (2027-01-01): two series, never mixed.
+The owner's decision (2027-01-01): `gh-12` for GitHub's issues and pull requests, and normal numbers for mek's own
+issues, change requests (CRs) and the like.
 
 | | GitHub's | mek's |
 | --- | --- | --- |
 | Shown as | `gh-12` | `12` |
-| Given by | GitHub, as imported | mek: 1, 2, 3 and on, per repository |
+| Given to | its issues and its pull requests | its issues, its CRs and the like |
+| Given by | GitHub, as imported | mek: 1, 2, 3 and on |
 
-GitHub numbers issues and pull requests together, so its pull request 663 is `gh-663` too. An issue keeps its
-number for good, and a deleted one's isn't used again.
+Proposed, beyond that decision:
 
-Proposed, for a number inside text:
-
-- `gh-12` and `mek-12` mean the same everywhere. `mek-12` is only for text that GitHub also shows.
-- A bare `#12` means what it meant where it was written: mek's in text written in mek; GitHub's in imported
-  text, and in commits and pull requests of a repository whose code is on GitHub, where GitHub links it to its own.
+- **Each repository counts for itself.** An item keeps its number for good, and a deleted one's isn't used again.
+- **mek's issues and CRs share one sequence**, as GitHub's issues and pull requests do, so `#12` in mek is one
+  thing. If issue 12 is the newest, the next CR is 13. The owner hasn't decided this ([Open](#open)).
+- **A bare `#12` means what it meant where it was written**: mek's in text written in mek; GitHub's in the
+  text of every `gh-` item, also once it is edited in mek, and in commits made while the repository's code was on
+  GitHub, also once it has moved.
+- **Where GitHub shows the text, mek's item is named by its full address**, never by a number: GitHub would link
+  `#12` to its own. In Markdown the link's text is the item's title; a commit message, which GitHub shows as it
+  is, has the bare address. mek writes these itself, and reads them to know which change names an issue.
+  A title is escaped, and left out where people who may not read the item would see it.
+- **Addresses tell the two apart as well**: GitHub's are `/app/o/r/issues/gh-12` and `/app/o/r/pulls/gh-12`, and
+  mek's `/app/o/r/issues/12`. Today the bare ones show GitHub's. That changes in step 1 below, and until mek has
+  an item 12 of its own the bare address leads to `gh-12`. Once it has, a saved address opens mek's, so the screen
+  links to `gh-12` too if there is one.
+- **Milestones** are numbered apart in the same way: GitHub's is `gh-3`, mek's own is 3.
 
 ## Tables
 
@@ -69,9 +81,9 @@ Each row starts with `tenant` and `repository`, and a write holds the repository
 
 | Table | One row per | Holds |
 | --- | --- | --- |
-| `mek_issue` (built) | GitHub issue | the issue in GitHub's shape, state, when it changed; new: `revision`, `outside`, `accepted_revision` |
+| `mek_issue` (built) | GitHub issue | the issue in GitHub's shape, state, when it changed; new: `revision`, `outside`, `accepted` |
 | `mek_native_issue` | issue of mek's own | the same columns as `mek_issue`, and its author's mek account |
-| `mek_issue_home` | repository | mek's next number, `follows_github`, when that stopped, when its issues close |
+| `mek_issue_home` | repository | the next number (a CR takes it too, if they share a sequence), `follows_github`, when that stopped, when its issues close |
 | `mek_issue_comment` | comment | number, author, body, times, GitHub's id if imported, and the same three columns |
 | `mek_issue_text` | replaced title or body | the text before an edit, by revision |
 | `mek_issue_link` | link | `parent` or `blocked_by`, and the other issue, in any repository of the tenant |
@@ -81,15 +93,18 @@ Each row starts with `tenant` and `repository`, and a write holds the repository
 
 - **mek's own in a table of their own.** `mek_issue`'s key is the number alone, and the version before writes by
   that key: with both series in it, its import would put GitHub's issue 12 over mek's 12.
-- **Every table beside them names the series**, `gh` or `mek`, with the number. So do routes and the CLI.
+- **Every table beside them names the series**, `gh` or `mek`, with the number. So do the routes, the
+  `before` that pages a list of both, and the CLI.
 - **The shape stays GitHub's**, for imported and new issues alike. One reader serves both tables, the app's
-  screens show both, and an export is the rows as they are.
+  screens show both, and an export is the rows as they are, each series in a file of its own.
 - **`revision`** goes up with each edit. A write names the revision it read and is refused if another came
   first, as `Store::set_own` already does.
 - **Links in a table**, not in `own`, because "ready" and "what does this block" ask from both ends. For one
-  release both are written, so the version before still reads its own.
-- **Claims aren't stored again.** `mek_agent_claim` holds `gh-42` or `mek-42` with its time limit; `issue-42`, the
-  name used today, goes on meaning GitHub's. "Ready" is open, with every blocker closed and no claim in force.
+  release both are written, so the version before still reads its own. There `#12` means GitHub's, as it does today;
+  a link to an issue of mek's own is written only to the table, and only after that release.
+- **Claims aren't stored again.** `mek_agent_claim` will hold `gh-42` or `42` with its time limit. Today's name,
+  `issue-42`, means GitHub's: the server reads it as `gh-42`, so that two agents can't hold one issue by two names.
+  `pull-42`, in the events of reviews, stays GitHub's too. "Ready" is open, with every blocker closed and no claim in force.
 - **History is the action log.** Each write adds its `mek_action` row in the same transaction: who, for whom,
   under which grant, and how to undo it. An undo holds 4,096 bytes and a body more, so a text edit's undo names
   a revision in `mek_issue_text`.
@@ -103,7 +118,9 @@ Each row starts with `tenant` and `repository`, and a write holds the repository
 - `outside` is set when the author was below `vetted` at the time of writing, or, for an import, when GitHub
   calls them anything but owner, member or collaborator. The column's default is true: a row written by a
   version that doesn't know it is outside.
-- A maintainer accepts one issue or comment at one revision. A later edit by an outside author is outside again.
+- A maintainer accepts one issue or comment as it reads then: `accepted` is a digest of the title, body and labels,
+  compared at each read. So a changed text is outside again, also when a version that doesn't know the column
+  imported it.
 - Until then the CLI and MCP give an agent its number, state, author and the fact that it is outside, never its
   title, body or labels' text. People see it, marked.
 - Accepted text is still data: it keeps the `_untrusted` field that `mek mcp` puts on every answer.
@@ -160,11 +177,12 @@ per-repository readers, every route is for admins signed in through Cloudflare A
 
 One pull request each, in this order. Each works without the ones after it.
 
-1. `gh-12` in the app, the CLI and the routes, for GitHub's issues and pull requests.
+1. `gh-12` for GitHub's issues and pull requests in the CLI, the routes, the app's addresses, agents'
+   claims and the `/runs/` page. The app's screens have it already.
 2. `mek_issue_home`, and an import that leaves alone a repository that stopped following. Deployed before step 7.
 3. Writes to mek's own fields (blockers, route, decisions), with links in their table.
-4. `outside` and accepting, in the routes, the CLI and MCP.
-5. Comments, labels and milestones in the import and the store. Milestones are then read from the store.
+4. `outside` and accepting, in the routes, and `mek issue list` and `view` in the CLI and MCP.
+5. Comments, labels, milestones, sub-issues and GitHub's blocked-by in the import and the store. Milestones are then read from the store.
 6. mek's own issues: `mek_native_issue`, opening, editing and closing, with history and undo. mek's own
    repository goes first.
 7. Stopping following GitHub's issues: the last import, edits of `gh-12`, the export.
@@ -179,6 +197,6 @@ and a record of which `gh-` number each of mek's issues has there.
 
 For the owner, each with what this page assumes until then:
 
-- **Naming mek's issue where GitHub shows the text**: `mek-12`, as above, since `#12` there is GitHub's.
+- **Whether mek's issues and CRs share one sequence**: one, as on GitHub. With one each, `#12` could be either.
 - **How long requests are kept**: 30 days.
 - **When each repository stops following GitHub's issues**: none until the owner says so; mek's own first.
