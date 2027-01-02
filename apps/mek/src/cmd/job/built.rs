@@ -332,14 +332,17 @@ pub(super) async fn save(spec: &Spec, ending: Ending, made: Option<anyhow::Resul
         let (set, files) = pack_set(dir, Manifest { made, by: spec.id.clone(), parts: Vec::new() }, &pack)?;
         set.fits().map_err(anyhow::Error::msg)?;
         anyhow::ensure!(files.len() <= level.parts.len(), "more parts than URLs");
+        let manifest = pack.join("manifest");
+        // The parts take the place of those that main's manifest names. Should this job end before it writes its own, there
+        // is no set, which main sees and makes again: parts that their manifest doesn't fit look whole to main.
+        std::fs::write(&manifest, "none\n")?;
+        sent_one(&level.manifest, &manifest)?;
         let sent = std::thread::scope(|scope| {
             let sending: Vec<_> = files.iter().zip(&level.parts).map(|(file, url)| scope.spawn(move || sent_one(url, file))).collect();
             let sent = sending.into_iter().map(|thread| thread.join().unwrap_or_else(|_| Err(anyhow::anyhow!("a part's thread died"))));
             sent.collect::<Vec<_>>()
         });
         sent.into_iter().collect::<anyhow::Result<()>>()?;
-        // Last: until it is there, a job reads the manifest of the set before, whose parts are gone, and takes neither.
-        let manifest = pack.join("manifest");
         std::fs::write(&manifest, set.text())?;
         sent_one(&level.manifest, &manifest)?;
         Ok((set.packed(), set.parts.len()))

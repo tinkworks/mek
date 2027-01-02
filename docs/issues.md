@@ -5,16 +5,16 @@ stays planned at very low priority; nothing here waits for it or depends on it. 
 items and mek's are numbered apart: GitHub's issues and pull requests are `gh-12` in mek, and mek's own issues and
 change requests have normal numbers.
 
-The owner accepted this design on 2027-01-01. What is built is in [Built](#built), and the rest is in the order of
-[Next](#next). A choice marked "mek's addition" is part of the design but wasn't put to the owner by itself.
+The owner accepted this design on 2027-01-01, and then changed what deleting a request means: it hides it. What is
+built is in [Built](#built), and the rest is in the order of [Next](#next). A choice marked "mek's addition" is part of the design but wasn't put to the owner by itself.
 
 ## Two stores
 
 | | Issues | Requests |
 | --- | --- | --- |
 | Written by | people from `vetted` up, and agents under a grant | anyone, with no role |
-| Read by | those who may read the repository's issues, and their agents | people with `maintain` or `admin`; never an agent |
-| Kept | for as long as the repository | until someone deletes them: a maintainer, or who sent them |
+| Read by | those who may read the repository's issues, and their agents | people with `maintain` or `admin`, deleted ones only as [below](#requests); never an agent |
+| Kept | for as long as the repository | for good: deleting one hides it |
 | Tables | `mek_issue` (GitHub's), `mek_native_issue` (mek's) and those beside them | `mek_stranger_request` |
 
 No key, view or query joins them. An issue that came from a request doesn't name it: only the request's row
@@ -160,12 +160,13 @@ run of one, the issue stays open and says which it waits for.
 
 | Column | For |
 | --- | --- |
-| `sender_account`, `sender_github` | the mek account (`ON DELETE CASCADE`, behind the ordinary deletion below, for a version that doesn't know the column) or the GitHub id that sent it, once strangers can sign in; both empty means anonymous |
+| `sender_account`, `sender_github` | the mek account or the GitHub id that sent it, once strangers can sign in; both empty means anonymous |
 | `state` | `new`, `declined` or `became_issue` |
 | `decided_by`, `decided_ms` | the maintainer, and when |
 | `issue` | the number of the mek issue it became |
-| `removal_key` | a digest of the key its sender can remove it with |
-| `delete_action`, `delete_due_ms` | while its deletion waits: the action log's entry, and when the wait ends |
+| `removal_key` | a digest of the key its sender can delete it with |
+| `hidden_action`, `hidden_ms`, `hidden_until_ms`, `hidden` | a maintainer's deletion: the action log's entry, when, when the 7 days end (now, if an admin skips them), and whether it hides the request now |
+| `sender_hidden_action`, `sender_hidden_ms`, `sender_hidden_until_ms`, `sender_hidden` | the same for its sender's own deletion |
 
 **From a request to an issue.** A maintainer writes the issue in their own words, with the request beside the
 form. The form starts empty and mek copies nothing: the author is the maintainer, so agents may read it. That is
@@ -175,23 +176,33 @@ request's text gets this case too.
 **A reply** is a row of its own in a `mek_stranger_reply` table, read only by the sender and maintainers. It needs
 a signed-in sender.
 
-**Kept until deleted.** The owner's decision (2027-01-01): a request is kept "until you delete it". Nothing expires, and mek
-never drops a kept one to make room. The owner also decided that a maintainer's deletion has a short wait that can be skipped, and that a
-sender's own takes effect at once. The rest of this section, such as the limits and the ways to delete, is mek's addition.
+**Kept until deleted, and then hidden.** The owner's decisions (2027-01-01): a request is kept "until you delete it", and
+deleting has a "short wait and can always undo - the record isn't expunged, just hidden from all but repo admins and
+operators". Nothing expires, and mek never drops a request to make room. The rest of this section, such as the limits,
+the ways to delete and what exactly is hidden from whom, is mek's reading.
 
 **When there is no room.** The limits keep strangers from filling the store:
 
 | Limit | Past it |
 | --- | --- |
 | a title of 200 characters and a body of 4,000 | 400, as now |
-| 1,000 kept requests in a repository, 3,000 in a tenant | 429 `full`: "There is no room for more requests here until some are deleted. Yours wasn't kept." |
+| 1,000 requests in a repository, 3,000 in a tenant, without the deleted ones within their own limit | 429 `full`: "There is no room for more requests here. Yours wasn't kept." |
 | 20 from one client to one repository in 30 days, 100 from its network; counted in memory, so from zero after a restart | 429 `too_many`: "This repository has had too many requests from your address or network. This one wasn't kept: try again in some weeks." |
+| 5,000 deleted requests in a repository, 15,000 in a tenant | a deletion still hides the request, but makes no room |
 
-- At 4 bytes a character, the most UTF-8 uses, a tenant's 3,000 requests are at most about 50 MB of text.
-- Today the third one answers as if the request was kept. That ends: who sends one learns that it wasn't. The price
-  is that a patient stranger can tell which repositories mek serves, as `full` already does.
-- Decided requests count too, until they are deleted. Maintainers see how many are kept of how many, and a warning
-  from 80% on. It is worked out when they look, never on a timer.
+- At 4 bytes a character, the most UTF-8 uses, a tenant's 3,000 requests are at most about 50 MB of text, and its
+  15,000 deleted ones about 250 MB more.
+- Both refusals say that the request wasn't kept. The price is that a patient stranger can tell which repositories mek
+  serves.
+- Decided requests count until they are deleted. Deleted ones are still stored, so they have a limit of their own, and
+  a larger one: deleting makes room for new requests, and a stranger still can't fill the store.
+- **Deleting is never refused.** Past the limit of deleted ones it still hides the request at once, but makes
+  no room. The rule, worked out at each new request: the ones not deleted plus the deleted ones past 5,000 must be under
+  1,000, and the same for the tenant with 15,000 and 3,000. The answer to a maintainer says so, and that an admin can ask mek's
+  operators to raise the limit. A sender's answer is the same as always, as their request is hidden either way.
+- **Restoring is never refused** either, also past the first limit: new requests are then refused until there is room.
+- Admins see how many there are of how many, for both, and a warning from 80% on. It is worked out when they look,
+  never on a timer.
 
 **Deleting.** A maintainer deletes one request, those they picked, all declined ones, all older than a date, all from one
 signed-in sender, or all of a repository's. Anonymous requests have no sender to go by, and mek stores no address, so
@@ -199,42 +210,56 @@ those are picked by hand or by date.
 
 - Every deletion is asked a second time, with the number, and covers exactly the requests counted then: one that
   arrives in between stays.
-- **Then it waits 7 days**, and until they are over a maintainer can take it back. The question says so. An admin can
-  skip the wait when the text must go now. The length is mek's pick and can be configured; the owner said "short".
-- **While it waits** the request is in no list. Only the maintainers see it, in a view of waiting deletions, because they
-  may take it back. Agents never see a request, waiting or not. It still counts towards the limits, as its text is
-  still stored: room comes when the wait ends or is skipped.
-- **When the wait is over** it can't be taken back and nobody sees it. The row itself goes at the next read or write of any
-  request in mek, which first clears everything that is due, in every tenant. No timer does it, as that would wake the
-  database. So with no such read or write, the text can stay in the database for longer than 7 days, out of reach of every
-  route. A skipped wait removes the rows at once.
-- This is a fourth exception to "as reversible as possible" ([platform.md](platform.md)), approved by the owner. It has
-  the steps the action log already has for those: asked, confirmed, then skipped, taken back or completed. Completing
-  is recorded with the removal, for the person who confirmed.
-- The rows are deleted, replies with them, in one transaction. The action log says who deleted, when and how many. For
-  a sender's own deletion it says only that the sender did it, which needs a new kind of entry: an actor without a
-  name, and no wait. The ids of what was removed are in a table of their own, `mek_request_deleted`. Neither has a word
-  of a request, and neither does mek's own log.
-- Once the rows are gone, no answer of mek has the text. The database's provider can still restore an earlier state for as long as
-  its history goes back, and `docs/hosting.md` is to say how long that is. After such a restore the ids in
-  `mek_request_deleted`, saved before restoring, are deleted again before mek serves, and the
-  counter for new ids is moved past the highest of them, so that none is used twice.
-- An issue that came from it stays: it is the maintainer's own words. Names or details of the sender that the
-  maintainer wrote into it are theirs to remove, and removing them takes them out of `mek_issue_text` as well.
+- **It is hidden at once**: from every list, count and answer, for everyone but those named here, and its replies with
+  it. Its signed-in sender sees "deleted by a maintainer" in its place. An agent never sees a request, deleted or not.
+- **For 7 days** the maintainer who deleted it can take it back, and so can any admin of the repository. The length is
+  mek's pick and can be configured; the owner said "short". An admin can skip what is left of it, which only hides the
+  request from that maintainer sooner.
+- **The repository's admins and mek's operators** can see it and restore it at any time, from the start. After the
+  7 days they are the only ones. Nothing has to
+  happen when the 7 days are over: each read compares `hidden_until_ms` with the clock. No row is ever removed by this, and no
+  timer wakes the database.
+- **Operators** otherwise can't read what a project holds ([platform.md](platform.md)). The owner's words make this an
+  exception. Each time an operator opens deleted requests, that is logged too.
+- **It can always be undone**, so it isn't an irreversible action. Each deletion and each restoring is an entry in the
+  action log: who, when and how many, never a word of a request. The hidden rows name the entry, so one undo brings back
+  all that it hid. They keep that number after a restore, so that the restore can be undone too. Only the requests' store
+  writes these entries, under a verb of their own, in one transaction with the rows.
+- **A maintainer's deletion and the sender's are kept apart**, and either one hides the request: taking one back doesn't
+  undo the other. A second deletion of the same kind changes nothing. An admin can restore against the sender's wish; the
+  question says so first, and the action log records it.
+- **The button and the question say what happens**: "Delete: hidden from everyone but this repository's admins and mek's
+  operators, who can restore it. You can take it back for 7 days." Never "permanently", and never that the text is gone.
+- **Text that really has to go** is removed by the two exceptions [platform.md](platform.md) has for it: a secret purge
+  for a secret, a legal takedown for a legal demand, such as a person's right to have their data erased. An admin or an
+  operator does it, with the second confirmation and the wait those have, and entries in the action log.
+  - Only such a removal sets `mek.delete_requests` (step 1 below), and so do the purge of a removed repository and the
+    deletion of an account. The latter needs a version that sets it in the same transaction, deployed before requests
+    name an account: otherwise the trigger skips the cascade's rows and the requests stay.
+  - The ids of removed rows are kept in `mek_request_deleted`, never a word of them. The database's provider can restore
+    an earlier state for as long as its history goes back, and `docs/hosting.md` is to say how long that is. After such a
+    restore these ids, saved before it, are removed again before mek serves, and the counter for new ids is moved past
+    the highest of them.
+- An issue that came from a request stays: it is the maintainer's own words.
 
-**A sender's own request.** Who sent a request may have it removed, whatever a maintainer decided on it, without
-giving a reason. It goes at once, also when a maintainer's deletion of it is still waiting:
+**A sender's own request.** Who sent a request may delete it, whatever a maintainer decided on it, without giving a
+reason. It works the same way: hidden at once from everyone else, for 7 days theirs to take back, and still there for the
+admins and the operators, who see that its sender deleted it. The question
+says so: "Your request will be hidden, not erased. This repository's admins and mek's operators can still see it. To have
+it erased, ask them." With it is how to reach them.
 
-- **Signed in**, they see their requests and delete them, one or all. Everything kept for an
-  account goes when the account is deleted ([accounts.md](accounts.md)), and so do these, in the same transaction and
-  with their ids recorded.
-- **Anonymous**, they get a key with the answer to sending, shown once. Whoever has the key can delete that request
-  and do nothing else. mek stores only the key's digest. Every 202 has a key, also where nothing was kept, and
-  using a key always gets the same answer, so neither tells what mek keeps.
+- **Signed in**, they see their requests and delete them, one or all. Deleting the account removes them, as [accounts.md](accounts.md)
+  says of everything kept for an account ([Open](#open)). The action log says that the sender did it, without
+  the name, which needs an entry with an actor that has none.
+- **Anonymous**, they get a key with the answer to sending, shown once. Whoever has the key can delete that request, take
+  that back, and do nothing else. mek stores only the key's digest. Every 202 has a key, also where nothing was kept, and
+  using a key always gets the same answer, so neither tells what mek keeps. The answer is worded for that: "If this key's
+  request was deleted in the last 7 days, it is back."
 - **Without the key**, they ask the repository's maintainers, or who runs mek, and say what the request said. That is
-  also the way for a person whom somebody else's request is about.
+  also the way for a person whom somebody else's request is about, and for a demand to erase it.
 
-A repository that is removed takes its requests with it when it is purged, and its export leaves them out.
+A repository that is removed takes its requests with it when it is purged, after the 30 days that
+[PRODUCT.md](../PRODUCT.md) gives every removed repository, and its export leaves them out.
 
 ## Who may do what
 
@@ -244,7 +269,7 @@ A repository that is removed takes its requests with it when it is purged, and i
 | open an issue, comment, edit one's own text | vetted |
 | label, assign, link, close, reopen | collaborator |
 | accept outside text, decide or delete requests, edit another's text | maintainer |
-| skip the wait of a deletion | admin |
+| see and restore deleted requests at any time, skip the wait, remove one's text for a secret or a legal demand | admin, and mek's operators |
 | stop following GitHub's issues, follow them again | the repository's owner |
 
 An agent may do what its grant names, never more than its person, and never the last three rows. Until mek has
@@ -254,22 +279,26 @@ per-repository readers, every route is for admins signed in through Cloudflare A
 
 - The issue store with GitHub's issues and mek's own fields (`crates/mek-issues`, migration `000041_issues`), its
   import and its two routes.
-- Requests: sending, limits and the maintainers' route ([requests.md](requests.md)).
+- Requests: sending, limits, keeping them for good, and the maintainers' route for the newest 100
+  ([requests.md](requests.md)).
 - Agents' claims and events (`crates/mek-agents`, migration `000038_agents`).
 
 ## Next
 
 One pull request each, in this order. Each works without the ones after it.
 
-1. Requests that never expire, and both refusals. Live before 2027-01-17: the version that runs today deletes a request
-   older than 30 days when the tenant's next one is kept, and the oldest can be from 2026-12-18.
+1. Requests that never expire, and both refusals (built, migration `000050_requests_kept`). Live before 2027-01-17:
+   the version before it deletes a request older than 30 days when the tenant's next one is kept, and the oldest can
+   be from 2026-12-18.
    - Its migration adds a trigger that skips every deletion whose transaction hasn't set `mek.delete_requests`, which
-     only step 2 does. So a rollback keeps the old requests. The old version doesn't show them, but counts them, so it
+     nothing does yet. So a rollback keeps the old requests. The old version doesn't show them, but counts them, so it
      can answer `full` while it shows few.
-   - The down migration drops the trigger and its function. So does the step that adds `sender_account`, as the
-     version before it no longer deletes anything by age.
-2. The maintainers' route, paged, so that every kept request can be read, and deleting one, those picked, those older
-   than a date, or all, with the wait. Right after step 1: until then a full repository stays full.
+   - The trigger stays: deleting a request never removes a row, so it also keeps a mistake in later code from doing it.
+     The down migration drops it and its function.
+2. The maintainers' route, paged, so that every kept request can be read; deleting one, those picked, those older than a
+   date, or all, which hides them; restoring; and the limit of deleted ones. Until then a full repository stays full. A rollback to step 1 shows
+   maintainers the deleted ones again, and counts them, so it can answer `full`, until mek goes forward.
+   Removing a request for a secret or a legal demand is part of this step, as the sender is told to ask for it.
 3. `gh-12` for GitHub's issues and pull requests, and its milestones, in the CLI, the routes, the app's addresses,
    agents' claims and the `/runs/` page. The app's screens have it already for issues and pull requests.
 4. `mek_issue_home`, and an import that leaves alone a repository that stopped following. Deployed before step 9.
@@ -282,9 +311,18 @@ One pull request each, in this order. Each works without the ones after it.
 9. Stopping following GitHub's issues: the last import, edits of `gh-12`, the export.
 10. The "ready" view, acceptance checks and closing.
 11. Requests in the app, deciding them (and deleting all declined ones), from a request to an issue, and the key an
-    anonymous sender removes one with. Replies, a sender's own list and deleting by sender follow once strangers
+    anonymous sender deletes one with. Replies, a sender's own list and deleting by sender follow once strangers
     sign in.
 
 **Very low priority: syncing both ways.** Nothing above rules it out: issues keep GitHub's shape, and imported
 issues and comments keep GitHub's ids. It would still need writes to GitHub, a rule for two edits of one field,
 and a record of which `gh-` number each of mek's issues has there.
+
+## Open
+
+For the owner. It holds up no step until strangers can sign in.
+
+- **What happens to a person's requests when they delete their account.** This page keeps to what
+  [accounts.md](accounts.md) says: everything kept for the account goes with it. But the owner says that a deleted
+  request isn't expunged. Nothing before strangers can sign in stores who sent
+  a request.

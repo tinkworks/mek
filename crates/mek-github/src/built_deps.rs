@@ -20,7 +20,7 @@ use mek_machines::{Size, fetch};
 use mek_runs::Job;
 use serde_json::Value;
 
-use crate::api::TreeEntry;
+use crate::api::{Sha, TreeEntry};
 use crate::archive::{self, Mint};
 use crate::commands::{self, Command};
 use crate::machines::Machines;
@@ -123,8 +123,8 @@ impl Context<'_> {
             spec,
             mint: self.mint.clone(),
             presence: self.presence.clone(),
-            // Naming the call's inputs listed it.
-            files: self.listed(self.merge).map(files_of),
+            listed: self.listed(self.merge),
+            tree: self.mirror.clone().map(|mirror| (mirror, self.merge.clone())),
         })
     }
 
@@ -172,8 +172,9 @@ pub(crate) struct Trial {
     spec: Spec,
     mint: Mint,
     presence: Arc<dyn archive::Presence>,
-    /// What the job's set would be made of, when that is known without a machine.
-    files: Option<Files>,
+    /// The job's files, when the run listed them, and where to list them from when it didn't.
+    listed: Option<Vec<TreeEntry>>,
+    tree: Option<(crate::mirrored::Mirror, Sha)>,
 }
 
 /// Ends the one trial at a time.
@@ -204,8 +205,12 @@ impl Trial {
         let built = self.spec.fetch.built.as_ref().ok_or("its job has no set")?;
         let manifest = built.get.as_ref().map_or_default(|get| get.manifest.clone());
         let set = Manifest::read(&self.presence.text(manifest).await?.ok_or("main has no set")?)?;
-        // The rest only a machine can tell.
-        let mine = Made { files: self.files.unwrap_or_else(|| set.made.files.clone()), image: built.image.clone(), ..set.made.clone() };
+        let listed = match (self.listed, self.tree) {
+            (None, Some((mirror, at))) => mirror.tree(&at).await.ok(),
+            (listed, _) => listed,
+        };
+        // The rest only a machine can tell, and the files too when they couldn't be listed.
+        let mine = Made { files: listed.map_or_else(|| set.made.files.clone(), files_of), image: built.image.clone(), ..set.made.clone() };
         let differs = mine.differs(&set.made);
         if !differs.is_empty() {
             return Err(format!("main's is for another: {}", differs.join(", ")));

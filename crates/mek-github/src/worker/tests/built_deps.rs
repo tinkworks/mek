@@ -117,12 +117,14 @@ async fn a_pull_requests_job_counts_without_a_set_and_is_tried_with_it() {
         (None, 1),
     ] {
         let machines = passing();
-        let (app, _) = app(&machines, "await coverage({ floor: 5, report: \"cover\" });", "octo/repo", kept.clone());
+        let (app, _) = app(&machines, "await format(); await coverage({ floor: 5, report: \"cover\" });", "octo/repo", kept.clone());
         app.deliver("opened");
         app.work().await;
         let checks = app.github.checks();
         settled().await;
-        let specs = specs(&machines);
+        // `format` is there to have the run list its files, which a build alone doesn't.
+        let mut specs = specs(&machines);
+        specs.retain(|spec| spec.function == "coverage");
         assert_eq!(specs.len(), runs, "{kept:?}");
         assert!(specs[0].fetch.built.is_none() && specs[0].argv.contains(&"--floor".to_owned()), "{:?}", specs[0]);
         if let Some(trial) = specs.get(1) {

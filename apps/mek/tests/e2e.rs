@@ -2291,24 +2291,24 @@ async fn mek_job_with_a_damaged_kept_clone_fetches_it_afresh() {
     server.shutdown().await;
 }
 
-/// Compiled dependencies (`mek_machines::built`), with the real cargo: main's job saves them, and another with its own
-/// clone and a new cargo home compiles none of them again, build script and all. Were the set ignored, the count would say
-/// so. A set that isn't exactly the one this job needs, or isn't whole, leaves the job with nothing run and no `target/`.
+/// Jobs with a set of compiled dependencies (`mek_machines::built`) and the real cargo, all in one directory, as on a
+/// machine: where `target/` is counts.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[expect(clippy::disallowed_methods, reason = "git and cargo make the dependency and its lockfile, and tar a hostile part")]
-async fn mek_job_takes_mains_compiled_dependencies_whole_or_not_at_all() {
-    use mek_machines::built::{Built, NO_SET, PARTS, sha256};
-    use mek_machines::fetch::{Fetch, Object};
-    use mek_machines::job::{Ending, Report};
-    let scratch = mek_testkit::Scratch::new("mek-job-built");
-    let (server, board, objects) = job_server_with_bucket(&scratch).await;
-    let shell = |script: &str| {
-        let out = std::process::Command::new("sh").args(["-c", script]).current_dir(scratch.path()).env("ROOT", scratch.path()).output();
-        let out = out.expect("sh");
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    };
-    shell(
+struct BuiltJobs {
+    scratch: mek_testkit::Scratch,
+    server: Server,
+    board: Arc<mek_server::machine_jobs::Board>,
+    objects: Objects,
+}
+
+#[cfg(unix)]
+impl BuiltJobs {
+    /// With the project `user`, whose one dependency comes from git and has a build script.
+    async fn new(name: &str) -> BuiltJobs {
+        let scratch = mek_testkit::Scratch::new(name);
+        let (server, board, objects) = job_server_with_bucket(&scratch).await;
+        let jobs = BuiltJobs { scratch, server, board, objects };
+        jobs.shell(
         "set -e; mkdir -p dep/src user/src; cd dep
         echo 'pub fn a() -> &'\\''static str { include_str!(concat!(env!(\"OUT_DIR\"), \"/made\")) }' > src/lib.rs
         echo made > input; echo 'fn main() { println!(\"cargo::rerun-if-changed=input\");
@@ -2318,118 +2318,162 @@ async fn mek_job_takes_mains_compiled_dependencies_whole_or_not_at_all() {
         cd ../user; echo 'fn main() { print!(\"{}\", dep::a()); }' > src/main.rs
         printf '[package]\\nname = \"user\"\\nversion = \"1.0.0\"\\nedition = \"2024\"\\n[dependencies]\\ndep = { git = \"file://%s/dep\" }\\n' \"$ROOT\" > Cargo.toml
         CARGO_HOME=\"$ROOT/other\" cargo generate-lockfile",
-    );
-    let level = || Object {
-        manifest: server.url("http", "/bucket/set.manifest"),
-        parts: (0..PARTS).map(|n| server.url("http", &format!("/bucket/set.{n}"))).collect(),
-    };
-    // One directory for them all, as on a machine: where `target/` is counts.
-    let run_of = async |project: &str, id: &str, main: bool, image: &str, more: &str| -> (Report, String) {
+        );
+        jobs
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "git and cargo make the projects, and tar a hostile part")]
+    fn shell(&self, script: &str) {
+        let root = self.scratch.path();
+        let out = std::process::Command::new("sh").args(["-c", script]).current_dir(root).env("ROOT", root).output().expect("sh");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// Runs job `id` on `project`, once `more` has changed it: main's, which saves its set, or one that takes it.
+    async fn run(&self, project: &str, id: &str, main: bool, image: &str, more: &str) -> (mek_machines::job::Report, String) {
+        use mek_machines::{built::Built, fetch::Fetch, fetch::Object};
+        let level = || Object {
+            manifest: self.server.url("http", "/bucket/set.manifest"),
+            parts: (0..mek_machines::built::PARTS).map(|n| self.server.url("http", &format!("/bucket/set.{n}"))).collect(),
+        };
         let built = Built { name: "n".to_owned(), image: image.to_owned(), get: (!main).then(level), put: main.then(level) };
-        let source = format!("cp -R '{}/.' . && {more} cargo fetch --locked", scratch.join(project).display());
-        let posted = board.post(mek_machines::job::Spec {
+        let source = format!("cp -R '{}/.' . && {more} cargo fetch --locked", self.scratch.join(project).display());
+        let posted = self.board.post(mek_machines::job::Spec {
             fetch: Fetch { built: Some(built), ..Fetch::default() },
             prepare: vec![vec!["sh".to_owned(), "-c".to_owned(), source]],
-            ..job_spec(&server, id, &["cargo", "run", "--locked", "--offline"], 120)
+            ..job_spec(&self.server, id, &["cargo", "run", "--locked", "--offline"], 120)
         });
-        let mut command = job_command(&server, &scratch.join("work"), id, &posted.token, None);
+        let mut command = job_command(&self.server, &self.scratch.join("work"), id, &posted.token, None);
         command.arg("--clean");
         tokio::task::spawn_blocking(move || command.output().expect("mek job")).await.expect("join");
         let report = posted.report(Duration::from_secs(60)).await.expect("a report");
-        (report, String::from_utf8_lossy(&board.log(id).expect("log").0).into_owned())
-    };
-    let run = async |id: &str, main: bool, image: &str, more: &str| run_of("user", id, main, image, more).await;
-    let (report, log) = run("bbbbbb01", true, "i", "").await;
-    assert_eq!(report.ending, Ending::Passed, "{report:?}\n{log}");
-    assert!(log.contains("compiled dependencies saved: ") && log.contains("cargo compiled 1 crates that aren't"), "{log}");
-    let saved = mek_core::clock::lock(&objects).clone();
-    assert!(saved.contains_key("set.manifest") && saved.contains_key("set.0"), "{:?}", saved.keys());
+        (report, String::from_utf8_lossy(&self.board.log(id).expect("log").0).into_owned())
+    }
 
-    let (report, log) = run("bbbbbb02", false, "i", "").await;
-    assert_eq!(report.ending, Ending::Passed, "{report:?}\n{log}");
+    /// Main's job, and what it left in the store.
+    async fn saved(&self, project: &str, id: &str) -> std::collections::BTreeMap<String, bytes::Bytes> {
+        let (report, log) = self.run(project, id, true, "i", "").await;
+        assert_eq!(report.ending, mek_machines::job::Ending::Passed, "{report:?}\n{log}");
+        assert!(log.contains("compiled dependencies saved: ") && !log.contains("cargo compiled 0 crates"), "{log}");
+        let saved: std::collections::BTreeMap<_, _> = mek_core::clock::lock(&self.objects).clone().into_iter().collect();
+        assert!(saved.contains_key("set.manifest") && saved.contains_key("set.0"), "{:?}", saved.keys());
+        saved
+    }
+
+    /// Job `id` doesn't get the set, says `why`, runs nothing and leaves nothing of it.
+    async fn refused(&self, id: &str, image: &str, more: &str, why: &str) {
+        use mek_machines::{built::NO_SET, job::Ending};
+        let (report, log) = self.run("user", id, false, image, more).await;
+        assert!(report.ending == Ending::Broken && report.summary.contains(NO_SET), "{why}: {report:?}\n{log}");
+        assert!(report.summary.contains(why), "{why}: {report:?}");
+        assert!(!log.contains("Compiling") && !self.scratch.join("work/src/target").exists(), "{why}: {log}");
+        assert!(!self.scratch.join("work.built").exists(), "{why}: what came is gone");
+    }
+
+    fn put(&self, name: &str, bytes: Vec<u8>) {
+        mek_core::clock::lock(&self.objects).insert(name.to_owned(), bytes::Bytes::from(bytes));
+    }
+}
+
+/// Main's job saves what it compiled of the dependencies, and another with its own clone and a new cargo home compiles none of
+/// them again, build script and all. Were the set ignored, the count would say so. One thing other than main had, and the
+/// job runs nothing.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mek_job_takes_mains_compiled_dependencies_only_as_its_own_would_be() {
+    let jobs = BuiltJobs::new("mek-job-built").await;
+    let saved = jobs.saved("user", "bbbbbb01").await;
+    let (report, log) = jobs.run("user", "bbbbbb02", false, "i", "").await;
+    assert_eq!(report.ending, mek_machines::job::Ending::Passed, "{report:?}\n{log}");
     assert!(log.contains("main's compiled dependencies are in target/: ") && log.contains("made\n"), "{log}");
     assert!(log.contains("cargo compiled 0 crates that aren't the repository's own"), "the set was ignored: {log}");
     assert!(log.contains("Compiling user "), "the repository's own crates are in no set: {log}");
-    assert_eq!(*mek_core::clock::lock(&objects), saved, "a job that takes a set writes none");
+    let now: std::collections::BTreeMap<_, _> = mek_core::clock::lock(&jobs.objects).clone().into_iter().collect();
+    assert_eq!(now, saved, "a job that takes a set writes none");
 
-    let refused = async |id: &str, image: &str, more: &str, why: &str| {
-        let (report, log) = run(id, false, image, more).await;
-        assert!(report.ending == Ending::Broken && report.summary.contains(NO_SET), "{why}: {report:?}\n{log}");
-        assert!(report.summary.contains(why), "{why}: {report:?}");
-        assert!(!log.contains("Compiling") && !scratch.join("work/src/target").exists(), "{why}: {log}");
-        assert!(!scratch.join("work.built").exists(), "{why}: what came is gone");
-    };
-    refused("bbbbbb03", "other", "", "the machine's image").await;
-    refused("bbbbbb04", "i", "echo '# more' >> Cargo.toml &&", "Cargo.lock or a manifest").await;
-    refused("bbbbbb05", "i", "mkdir -p .cargo && echo '# more' > .cargo/config.toml &&", "cargo's configuration").await;
-
+    jobs.refused("bbbbbb03", "other", "", "the machine's image").await;
+    jobs.refused("bbbbbb04", "i", "echo '# more' >> Cargo.toml &&", "Cargo.lock or a manifest").await;
+    jobs.refused("bbbbbb05", "i", "mkdir -p .cargo && echo '# more' > .cargo/config.toml &&", "cargo's configuration").await;
+    jobs.refused("bbbbbb06", "i", "mkdir -p .cargo && echo '# native' > .cargo/config.toml &&", "this machine's own processor").await;
     let newer = format!(
         "(cd '{}' && echo newer > input && git -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -qam two) && cargo update -q dep &&",
-        scratch.join("dep").display()
+        jobs.scratch.join("dep").display()
     );
-    refused("bbbbbb16", "i", &newer, "Cargo.lock or a manifest").await;
-
-    let bad = |name: &str, bytes: Vec<u8>| {
-        let mut all = mek_core::clock::lock(&objects);
-        all.clone_from(&saved);
-        all.insert(name.to_owned(), bytes::Bytes::from(bytes));
-    };
-    bad("set.manifest", b"mek cache 2\n5\n".to_vec());
-    refused("bbbbbb06", "i", "", "the manifest").await;
+    jobs.refused("bbbbbb16", "i", &newer, "Cargo.lock or a manifest").await;
+    let text = String::from_utf8(saved["set.manifest"].to_vec()).expect("text");
     for (id, line, why) in [
         ("bbbbbb11", "system ", "the system's packages"),
         ("bbbbbb12", "compiler ", "the compiler or cargo"),
         ("bbbbbb13", "place ", "the environment or the path"),
         ("bbbbbb14", "cpu ", "the processor"),
     ] {
-        let text = String::from_utf8(saved["set.manifest"].to_vec()).expect("text");
-        bad("set.manifest", text.replace(line, &format!("{line}0")).into_bytes());
-        refused(id, "i", "", why).await;
+        jobs.put("set.manifest", text.replace(line, &format!("{line}0")).into_bytes());
+        jobs.refused(id, "i", "", why).await;
     }
-    // The right lengths, another content.
-    let text = String::from_utf8(saved["set.manifest"].to_vec()).expect("text");
+    jobs.server.shutdown().await;
+}
+
+/// A set that isn't whole, is another's or has in it what no set may leaves nothing behind, in `target/` or anywhere else.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mek_job_takes_nothing_of_a_broken_or_hostile_set() {
+    use mek_machines::built::{NO_SET, sha256};
+    let jobs = BuiltJobs::new("mek-job-built-bad").await;
+    let saved = jobs.saved("user", "cccccc01").await;
+    let (text, part) = (String::from_utf8(saved["set.manifest"].to_vec()).expect("text"), saved["set.0"].to_vec());
     let first = text.lines().find(|line| line.starts_with("part ")).expect("a part");
     let (sizes, _) = first.rsplit_once(' ').expect("a hash");
-    bad("set.manifest", text.replacen(first, &format!("{sizes} {}", sha256(b"")), 1).into_bytes());
-    refused("bbbbbb15", "i", "", "aren't the ones that were packed").await;
-    bad("set.0", saved["set.0"][..saved["set.0"].len() / 2].to_vec());
-    refused("bbbbbb07", "i", "", "part 0").await;
-    // Parts of a set made of the same by another job.
-    bad("set.manifest", text.replace("by bbbbbb01", "by bbbbbb99").into_bytes());
-    refused("bbbbbb08", "i", "", "another set's").await;
+    for (id, manifest, bytes, why) in [
+        ("cccccc02", "mek cache 2\n5\n".to_owned(), &part[..], "the manifest"),
+        ("cccccc03", text.clone(), &part[..part.len() / 2], "part 0"),
+        // The right lengths, another content.
+        ("cccccc04", text.replacen(first, &format!("{sizes} {}", sha256(b"")), 1), &part[..], "aren't the ones that were packed"),
+        // Parts of a set made of the same by another job.
+        ("cccccc05", text.replace("by cccccc01", "by cccccc99"), &part[..], "another set's"),
+    ] {
+        jobs.put("set.manifest", manifest.into_bytes());
+        jobs.put("set.0", bytes.to_vec());
+        jobs.refused(id, "i", "", why).await;
+    }
     // Whole parts, as their manifest says, that hold what no set may: links, a path out of it, a file written through a
     // link, and a file that is no dependency's. The last has more in it than the manifest says.
     let pack = "COPYFILE_DISABLE=1 tar -P -cf ../new.tar";
     let escape = format!(
         "ln -s '{}' target/l; {pack} *; rm target/l; mkdir target/l; echo x > target/l/escaped; tar -rf ../new.tar target/l/escaped",
-        scratch.path().display()
+        jobs.scratch.path().display()
     );
     for (id, plant, more, why) in [
-        ("bbbbbb09", format!("ln -s /etc/hosts target/link; {pack} *"), 0, "is a link or no file"),
-        ("bbbbbb17", format!("echo x > target/one; ln target/one target/two; {pack} *"), 0, "is a link or no file"),
-        ("bbbbbb10", format!("mkdir -p target/debug/build/user; echo x > target/debug/build/user/x; {pack} *"), 0, "isn't a dependency's"),
-        ("bbbbbb18", format!("echo x > ../escaped; {pack} * ../escaped; rm ../escaped"), 0, NO_SET),
-        ("bbbbbb19", escape, 0, NO_SET),
-        ("bbbbbb20", format!("{pack} *"), 512, "more than it may"),
+        ("cccccc06", format!("ln -s /etc/hosts target/link; {pack} *"), 0, "is a link or no file"),
+        ("cccccc07", format!("echo x > target/one; ln target/one target/two; {pack} *"), 0, "is a link or no file"),
+        ("cccccc08", format!("mkdir -p target/debug/build/user; echo x > target/debug/build/user/x; {pack} *"), 0, "isn't a dependency's"),
+        ("cccccc09", format!("echo x > ../escaped; {pack} * ../escaped; rm ../escaped"), 0, NO_SET),
+        ("cccccc10", escape, 0, NO_SET),
+        ("cccccc11", format!("{pack} *"), 512, "more than it may"),
     ] {
-        std::fs::write(scratch.join("part.zst"), &saved["set.0"]).expect("a part");
-        shell(&format!(
+        std::fs::write(jobs.scratch.join("part.zst"), &part).expect("a part");
+        jobs.shell(&format!(
             "set -e; rm -rf planted; mkdir planted; cd planted; zstd -dqc ../part.zst | tar -xf -
             {plant}
             zstd -qf ../new.tar -o ../new.zst"
         ));
-        let packed = std::fs::read(scratch.join("new.zst")).expect("packed");
-        let tar = std::fs::read(scratch.join("new.tar")).expect("a tar");
-        bad("set.0", packed.clone());
+        let packed = std::fs::read(jobs.scratch.join("new.zst")).expect("packed");
+        let tar = std::fs::read(jobs.scratch.join("new.tar")).expect("a tar");
         let manifest = text.replacen(first, &format!("part {} {} {}", packed.len(), tar.len() - more, sha256(&tar)), 1);
-        mek_core::clock::lock(&objects).insert("set.manifest".to_owned(), bytes::Bytes::from(manifest));
-        refused(id, "i", "", why).await;
-        assert!(!scratch.join("escaped").exists(), "{id}: a part wrote outside its directory");
+        jobs.put("set.0", packed);
+        jobs.put("set.manifest", manifest.into_bytes());
+        jobs.refused(id, "i", "", why).await;
+        assert!(!jobs.scratch.join("escaped").exists(), "{id}: a part wrote outside its directory");
     }
+    jobs.server.shutdown().await;
+}
 
-    // A dependency that uses a crate the repository patches to a path of its own is compiled again with it: that crate can
-    // change without a word in `Cargo.lock`.
-    shell(
+/// A dependency that uses a crate the repository patches to a path of its own is compiled again with it: that crate can change
+/// without a word in `Cargo.lock`.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mek_job_compiles_what_uses_a_patched_crate_over_a_set() {
+    let jobs = BuiltJobs::new("mek-job-built-patch").await;
+    jobs.shell(
         "set -e; commit() { git init -q; git add .; git -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -qm one; }
         crate() { mkdir -p $1/src; printf '[package]\\nname = \"%s\"\\nversion = \"1.0.0\"\\nedition = \"2024\"\\n' $2 > $1/Cargo.toml; }
         crate leaf leaf; echo 'pub const A: &str = \"git\";' > leaf/src/lib.rs; (cd leaf; commit)
@@ -2440,12 +2484,12 @@ async fn mek_job_takes_mains_compiled_dependencies_whole_or_not_at_all() {
         crate patched/leaf leaf; echo 'pub const A: &str = \"one\";' > patched/leaf/src/lib.rs
         cd patched; CARGO_HOME=\"$ROOT/other\" cargo generate-lockfile",
     );
-    let (report, log) = run_of("patched", "bbbbbb21", true, "i", "").await;
-    assert!(report.ending == Ending::Passed && log.contains("compiled dependencies saved: "), "{report:?}\n{log}");
+    jobs.saved("patched", "dddddda1").await;
     let two = "echo 'pub const A: &str = \"two\";' > leaf/src/lib.rs &&";
-    let (report, log) = run_of("patched", "bbbbbb22", false, "i", two).await;
-    assert!(report.ending == Ending::Passed && log.contains("are in target/: ") && log.contains("leaf is two\n"), "{report:?}\n{log}");
-    server.shutdown().await;
+    let (report, log) = jobs.run("patched", "dddddda2", false, "i", two).await;
+    assert_eq!(report.ending, mek_machines::job::Ending::Passed, "{report:?}\n{log}");
+    assert!(log.contains("are in target/: ") && log.contains("leaf is two\n"), "{log}");
+    jobs.server.shutdown().await;
 }
 
 /// A handoff (#407): the job that builds a file puts it after its command passed, and a job that needs it has it in
@@ -6149,6 +6193,40 @@ async fn stranger_requests_on_test_backend() {
             mek_server::requests::conformance::run(&mek_server::requests::PgRequests::with_caps(pool, small)).await;
         }
     }
+}
+
+/// A rollback (mek before migration 50): that version's deletion of old requests is skipped, without an error, and it
+/// still keeps new ones. Only a transaction that asks for it deletes, and the next one doesn't by itself.
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_version_before_deletes_no_request_on_test_backend() {
+    use mek_server::requests::{NewRequest, PgRequests, Requests as _};
+    let Some(db) = test_database().await else { return };
+    test_migrator(Some(&db)).up_all().await.expect("migrations");
+    let pool = mek_db::pg::pool(db.url(), 2).expect("pool");
+    let store = PgRequests::new(pool.clone());
+    let scope = mek_settings::store::Scope::repository("rolled-back", "r").expect("scope");
+    for (title, at_ms) in [("old", 5), ("new", 9)] {
+        store.add(&NewRequest::new(scope.clone(), title, "", at_ms).expect("a request")).await.expect("add");
+    }
+    let mut c = pool.get().await.expect("a connection");
+    // The statement of that version's `add`, in a transaction as there.
+    let old = "DELETE FROM mek_stranger_request WHERE tenant = $1 AND at_ms < $2";
+    let tx = c.transaction().await.expect("begin");
+    assert_eq!(tx.execute(old, &[&"rolled-back", &9i64]).await.expect("no error"), 0);
+    tx.execute("INSERT INTO mek_stranger_request (at_ms, tenant, repository, title, body) VALUES (10, 'rolled-back', 'r', 'its', '')", &[])
+        .await
+        .expect("it keeps the next one");
+    tx.commit().await.expect("commit");
+    let titles = async || store.list(&scope, 10).await.expect("list").into_iter().map(|r| r.title).collect::<Vec<_>>();
+    assert_eq!(titles().await, ["its", "new", "old"]);
+
+    let tx = c.transaction().await.expect("begin");
+    tx.query_one("SELECT set_config('mek.delete_requests', 'on', true)", &[]).await.expect("set");
+    assert_eq!(tx.execute(old, &[&"rolled-back", &9i64]).await.expect("delete"), 1);
+    tx.commit().await.expect("commit");
+    assert_eq!(titles().await, ["its", "new"]);
+    assert_eq!(c.execute(old, &[&"rolled-back", &99i64]).await.expect("no error"), 0, "the setting ended with its transaction");
 }
 
 /// Box runs kept for the next mek (mek#387): in memory and on Postgres.

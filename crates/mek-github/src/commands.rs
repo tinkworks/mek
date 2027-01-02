@@ -418,6 +418,14 @@ pub(crate) fn clone_shallow<'a>(prepares: impl Iterator<Item = &'a mut Vec<Vec<S
     }
 }
 
+/// Has main's job that keeps the crates clone git dependencies without their history first (`mek tool shallow-fetch`): what
+/// it keeps is then a third smaller for spectra's `desktop` (docs/machines.md). Its own answer is no pull request's.
+pub(crate) fn keep_shallow(prepare: &mut Vec<Vec<String>>) {
+    if let Some(at) = prepare.iter().position(|argv| *argv == fetch_locked()) {
+        prepare.insert(at, words(&["mek", "tool", "shallow-fetch"]));
+    }
+}
+
 /// `rustup show`, which installs the toolchain the repository pins, once per pin on a warm slot (its stamp in
 /// `RUSTUP_HOME`): 0.25 s of simee's warm lint (2026-12-19).
 fn rustup_show() -> Vec<String> {

@@ -38,10 +38,17 @@ pub(super) const RESTORING: &str = "mek-restore";
 pub(super) const STALLED: [&str; 8] = ["--connect-timeout", "30", "--speed-limit", "1000", "--speed-time", "60", "--retry-max-time", "30"];
 
 /// curl's limits for crates, in place of [`STALLED`]: the fetch they stand in for takes some seconds, so a copy that doesn't
-/// come at once is no use. The manifest, the crates, and main's upload of them, which nothing waits for but its own job.
+/// come at once is no use. The manifest, the crates ([`crates_get`] adds their time), and main's upload of them, which
+/// nothing waits for but its own job.
 pub(super) const CRATES_MANIFEST: &str = "connect-timeout = 2\nmax-time = 2\nretry = 0\n";
-const CRATES_GET: &str = "connect-timeout = 2\nspeed-limit = 1000000\nspeed-time = 2\nmax-time = 6\nretry = 0\n";
+const CRATES_GET: &str = "connect-timeout = 2\nspeed-limit = 1000000\nspeed-time = 2\nretry = 0\n";
 const CRATES_PUT: &str = "connect-timeout = 5\nspeed-limit = 1000000\nspeed-time = 10\nmax-time = 60\nretry = 0\n";
+
+/// [`CRATES_GET`] for crates of `bytes`, with how long they may take: 6 s, or what they take at 15 MB/s where that is more,
+/// up to 20 s. A large copy stands in for a long fetch: docs/machines.md, "Crates and git dependencies", has the times.
+fn crates_get(bytes: u64) -> String {
+    format!("{CRATES_GET}max-time = {}\n", (bytes / 15_000_000).clamp(6, 20))
+}
 
 /// Has curl end what it says on stderr with the last answer's HTTP status, the bytes of it that came, and the bytes its
 /// `Content-Length` said, for [`curl_ended`].
@@ -119,17 +126,17 @@ pub(super) async fn restore(cache: &Cache, t: &Tools<'_>) -> anyhow::Result<Opti
 
 /// Reads a level's manifest, then streams its parts in order into one `tar`.
 fn restore_level(level: &Object, cache: &Cache, t: &Tools<'_>) -> Result<(u64, usize), Missed> {
-    let (to_manifest, to_part) = if cache.crates { (CRATES_MANIFEST, CRATES_GET) } else { ("", "") };
-    let text = read_manifest(&level.manifest, t.scratch, to_manifest)?;
+    let text = read_manifest(&level.manifest, t.scratch, if cache.crates { CRATES_MANIFEST } else { "" })?;
     let of_lock = || manifest_lock(&text).and_then(|lock| level.of_lock(lock)).context("the manifest names no lockfile");
     let level = if cache.crates { &of_lock().map_err(Missed::Broken)? } else { level };
     let lengths = parse_manifest(&text, cache.part_bytes).map_err(|e| Missed::Broken(anyhow::anyhow!("the manifest: {e}")))?;
     if lengths.len() > level.parts.len() {
         return Err(Missed::Broken(anyhow::anyhow!("the manifest names {} parts; {} are signed", lengths.len(), level.parts.len())));
     }
+    let to_part = if cache.crates { crates_get(lengths.iter().copied().fold(0, u64::saturating_add)) } else { String::new() };
     let mut configs = Vec::new();
     for (n, url) in level.parts.iter().take(lengths.len()).enumerate() {
-        configs.push(config_with(t.scratch, &format!("restore-{n}"), url, to_part).map_err(Missed::Broken)?);
+        configs.push(config_with(t.scratch, &format!("restore-{n}"), url, &to_part).map_err(Missed::Broken)?);
     }
     let got = unpack_home(&cache.paths, t.home, |dir| unpack_from(&configs, &lengths, dir));
     for c in &configs {
@@ -560,6 +567,14 @@ pub(super) async fn say(t: &Tools<'_>, line: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// spectra's `desktop` is 179 MB, which 6 s would often cut off (docs/machines.md has how fast caches came).
+    #[test]
+    fn a_large_copy_of_crates_has_longer_to_come() {
+        for (bytes, secs) in [(0, 6), (56_000_000, 6), (179_000_000, 11), (u64::MAX, 20)] {
+            assert!(crates_get(bytes).ends_with(&format!("\nmax-time = {secs}\n")), "{bytes}: {}", crates_get(bytes));
+        }
+    }
 
     #[test]
     fn a_curl_config_is_private_and_refuses_what_it_would_misread() {
