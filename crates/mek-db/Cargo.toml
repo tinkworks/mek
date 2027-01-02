@@ -18,20 +18,28 @@ workspace = true
 
 [features]
 # Off by default: the migration list, Migrator trait and fakes build without any database crate.
-postgres = ["dep:tokio-postgres", "dep:deadpool-postgres", "dep:crc32fast", "dep:tokio-rustls"]
-valkey = ["dep:redis"]
+postgres = [
+    "dep:crc32fast",
+    "dep:deadpool-postgres",
+    "dep:mek-tls",
+    "dep:tokio",
+    "dep:tokio-postgres",
+    "dep:tokio-rustls",
+    "dep:tracing",
+]
+valkey = ["dep:mek-tls", "dep:redis"]
 
 [dependencies]
 mek-core.workspace = true
-mek-tls.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
-tracing.workspace = true
 crc32fast = { workspace = true, optional = true }
 deadpool-postgres = { workspace = true, optional = true }
+mek-tls = { workspace = true, optional = true }
 redis = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
 tokio-postgres = { workspace = true, optional = true }
 tokio-rustls = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
 
 # docs.rs: document every feature, with feature badges on gated items.
 [package.metadata.docs.rs]
