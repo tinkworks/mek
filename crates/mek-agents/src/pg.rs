@@ -4,7 +4,8 @@
 
 use crate::store::may_release;
 use crate::{
-    Ask, By, Caps, Claim, Event, MAX_CLAIMS, MAX_PAGE, MAX_PAGE_BYTES, NewClaim, NewEvent, Page, Store, StoreError, Subject, repository,
+    Ask, By, Caps, Claim, Event, MAX_CLAIMS, MAX_PAGE, MAX_PAGE_BYTES, NewClaim, NewEvent, Page, Store, StoreError, Subject, kept_as,
+    repository,
 };
 use mek_core::cache::BoxFut;
 use mek_db::pg::Pool;
@@ -120,9 +121,10 @@ async fn append(tx: &Transaction<'_>, event: &NewEvent, caps: Caps) -> Result<Ev
 /// Claim `id` on `subject`, if it is held at `now_ms`, under the repository's lock.
 async fn held(tx: &Transaction<'_>, scope: &Scope, subject: &Subject, id: u64, now_ms: u64) -> Result<Claim, StoreError> {
     let (owner, name) = names(scope)?;
-    let sql =
-        format!("SELECT {CLAIM} FROM mek_agent_claim WHERE tenant = $1 AND repository = $2 AND subject = $3 AND id = $4 AND until_ms > $5");
-    let row = tx.query_opt(&sql, &[&owner, &name, &subject.as_str(), &big(id)?, &big(now_ms)?]).await.map_err(store)?;
+    let sql = format!(
+        "SELECT {CLAIM} FROM mek_agent_claim WHERE tenant = $1 AND repository = $2 AND subject = ANY($3) AND id = $4 AND until_ms > $5"
+    );
+    let row = tx.query_opt(&sql, &[&owner, &name, &kept_as(subject.as_str()), &big(id)?, &big(now_ms)?]).await.map_err(store)?;
     row.as_ref().map_or(Err(StoreError::Over), claim)
 }
 
@@ -149,8 +151,11 @@ impl Store for PgStore {
             )
             .await
             .map_err(store)?;
-            let sql = format!("SELECT {CLAIM} FROM mek_agent_claim WHERE tenant = $1 AND repository = $2 AND subject = $3");
-            if let Some(row) = tx.query_opt(&sql, &[&owner, &name, &new.subject.as_str()]).await.map_err(store)? {
+            // Two of its names can be held at once, from before this release.
+            let sql = format!(
+                "SELECT {CLAIM} FROM mek_agent_claim WHERE tenant = $1 AND repository = $2 AND subject = ANY($3) ORDER BY id LIMIT 1"
+            );
+            if let Some(row) = tx.query_opt(&sql, &[&owner, &name, &kept_as(new.subject.as_str())]).await.map_err(store)? {
                 return Err(StoreError::Held(Box::new(claim(&row)?)));
             }
             let count: i64 = tx
@@ -205,7 +210,7 @@ impl Store for PgStore {
             }
             tx.execute(
                 "UPDATE mek_agent_claim SET until_ms = $4 WHERE tenant = $1 AND repository = $2 AND subject = $3",
-                &[&owner, &name, &subject.as_str(), &big(until_ms)?],
+                &[&owner, &name, &claim.subject, &big(until_ms)?],
             )
             .await
             .map_err(store)?;
@@ -235,7 +240,7 @@ impl Store for PgStore {
             append(&tx, &claim.released(scope, by, now_ms), self.caps).await?;
             tx.execute(
                 "DELETE FROM mek_agent_claim WHERE tenant = $1 AND repository = $2 AND subject = $3",
-                &[&owner, &name, &subject.as_str()],
+                &[&owner, &name, &claim.subject],
             )
             .await
             .map_err(store)?;
@@ -279,15 +284,16 @@ impl Store for PgStore {
             let (after, rows) = (big(ask.after)?, i64::try_from(limit).map_err(store)?);
             let most = big(MAX_PAGE_BYTES)?;
             let kind = ask.kind.map(crate::Kind::as_str);
+            let about = ask.about.as_deref().map(kept_as);
             let mut which = "tenant = $1 AND repository = $2 AND id > $3 AND id <= $4".to_owned();
             let mut with: Vec<&(dyn ToSql + Sync)> = vec![&owner, &name, &after, &end, &rows, &most];
-            for (column, value) in
-                [("kind", kind.as_ref().map(|k| k as &(dyn ToSql + Sync))), ("about", ask.about.as_ref().map(|a| a as _))]
-            {
-                if let Some(value) = value {
-                    with.push(value);
-                    which += &format!(" AND {column} = ${}", with.len());
-                }
+            if let Some(kind) = &kind {
+                with.push(kind);
+                which += &format!(" AND kind = ${}", with.len());
+            }
+            if let Some(names) = &about {
+                with.push(names);
+                which += &format!(" AND about = ANY(${})", with.len());
             }
             // The sizes decide how many events fit, and only those events' text is read.
             let sql = format!(

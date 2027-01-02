@@ -117,7 +117,9 @@ Each row starts with `tenant` and `repository`, and a write holds the repository
 - **Claims aren't stored again.** `mek_agent_claim` will hold `gh-42` or `42` with its time limit. Today's name,
   `issue-42`, means GitHub's: the server reads it as `gh-42`, so that two agents can't hold one issue by two names.
   For one release `gh-42` is still kept as `issue-42` and shown as `gh-42`, so that the version before, after a
-  rollback, sees who holds it.
+  rollback, sees who holds it. A claim or an event kept as `gh-42` from before is still found as that issue.
+  The limit: against a rolled-back server, a claim renewed or released as `gh-42` is refused and another can take
+  `gh-42`, until it lapses.
   `pull-42`, in the events of reviews, stays GitHub's too. "Ready" is open, with every blocker closed and no claim in force.
 - **History is the action log.** Each write adds its `mek_action` row in the same transaction: who, for whom,
   under which grant, and how to undo it. An undo holds 4,096 bytes and a body more, so a text edit's undo names
@@ -306,7 +308,8 @@ One pull request each, in this order. Each works without the ones after it.
 3. (Built.) `gh-12` for GitHub's issues and pull requests, and its milestones, in the CLI, the routes, the app's
    addresses, agents' claims and the `/runs/` page. A bare number is still read as GitHub's everywhere. Not changed:
    the `/repos/…` routes, which are GitHub's own shape; the numbers in JSON (`--json`, the app's API, a review's
-   `pull`); what mek writes to GitHub, where `#12` is GitHub's; and the commands that aren't built.
+   `pull`); what mek writes to GitHub, where `#12` is GitHub's; the action log's `owner/name#12`; and the commands
+   that aren't built.
 4. `mek_issue_home`, and an import that leaves alone a repository that stopped following. Deployed before step 9.
 5. Writes to mek's own fields (blockers, route, decisions), with links in their table.
 6. Working out who is outside, and accepting, in the routes, and `mek issue list` and `view` in the CLI and MCP.

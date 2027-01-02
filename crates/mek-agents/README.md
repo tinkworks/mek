@@ -13,7 +13,9 @@ The routes are in `crates/mek-server/src/agent_api.rs`, under `/api/repos/{owner
 posts with `agents:write`.
 
 - **Claims.** `PUT .../claims/{subject}` with `{"minutes": 30, "note": "..."}` takes `red-main` or `gh-42`, GitHub's issue 42
-  (`issue-42`, its name before, means the same). It
+  (`issue-42`, its name before, means the same). For one release it is kept as `issue-42`: against a server rolled
+  back to the version before, a claim renewed or released as `gh-42` is refused and another can take `gh-42`, until
+  it lapses. It
   answers the claim's `id`. While it lasts anyone else gets a 409 that names the holder, the same agent's other
   workers included. `{"claim": ID}` in the body renews it, and `DELETE .../claims/{subject}?claim=ID` releases it. A
   claim not renewed lapses by itself, and then its `id` is good for nothing, so a worker that slept learns it lost it.

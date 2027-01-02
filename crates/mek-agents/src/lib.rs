@@ -133,6 +133,13 @@ pub fn shown_name(kept: &str) -> Cow<'_, str> {
     numbered(kept, "issue-").map_or(Cow::Borrowed(kept), |n| Cow::Owned(format!("gh-{n}")))
 }
 
+/// The names `name`'s claims and events may be kept under: GitHub's issue 42 is `issue-42`, and `gh-42` where that
+/// was kept as it stands, by the version before this one. For one release.
+fn kept_as(name: &str) -> Vec<String> {
+    let issue = numbered(name, "issue-").or_else(|| numbered(name, "gh-"));
+    issue.map_or_else(|| vec![name.to_owned()], |n| vec![kept(n), format!("gh-{n}")])
+}
+
 /// A claim to make.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewClaim {
