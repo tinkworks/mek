@@ -102,12 +102,14 @@ for people, scoped grants for agents. Until then `mek_server::settings::allows` 
 | an agent, for a person | `settings:write` | yes | yes |
 | an agent, for a person | `checks:read` | no | no |
 | an agent, for a person | `agents:read` or `agents:write` | no | no |
+| an agent, for a person | `issues:read` | no | no |
 
 `checks:read` is a separate grant, read-only and off unless named: it reads a commit's checks
 ([github-api.md](github-api.md#who-may-read)) and settings nothing. Written beside a settings grant with
 `+` (`settings:read+checks:read`), each keeps its own meaning; neither implies the other, and a token
 made without it never has it. `agents:read` and `agents:write` are as separate: they read, or also post, claims,
-verdicts and reviews ([mek-agents](../crates/mek-agents/README.md)).
+verdicts and reviews ([mek-agents](../crates/mek-agents/README.md)). So is `issues:read`: it reads a repository's issues,
+without the words of one from outside that no maintainer accepted ([issues.md](issues.md#whose-words-an-agent-reads)).
 
 A grant covers one tenant and its repositories, never another tenant. The principals and their grants
 come from the Fly secret `MEK_API_TOKENS` ([hosting.md](hosting.md)): entries separated by commas or

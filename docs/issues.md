@@ -92,7 +92,7 @@ Each row starts with `tenant` and `repository`, and a write holds the repository
 
 | Table | One row per | Holds |
 | --- | --- | --- |
-| `mek_issue` (built) | GitHub issue | the issue in GitHub's shape, state, when it changed; new: `revision`, `accepted`, and `outside` and `imported`, both empty until it is edited in mek |
+| `mek_issue` (built) | GitHub issue | the issue in GitHub's shape, state, when it changed, `accepted` and `accepted_entry`, the action log's entry that set it; new: `revision`, and `outside` and `imported`, both empty until it is edited in mek |
 | `mek_native_issue` | issue of mek's own | the same columns as `mek_issue`, its author's mek account, and `outside` |
 | `mek_issue_home` (built) | repository | the next number, for issues and CRs alike, `follows_github`, when that stopped, when its issues close |
 | `mek_issue_comment` | comment | number, author, body, times, `revision`, `accepted`; `outside`; if imported, GitHub's id, `author_association` and `imported`, and `outside` is empty until it is edited in mek |
@@ -150,6 +150,11 @@ Each row starts with `tenant` and `repository`, and a write holds the repository
 - Until then an agent gets the number, state, author and the fact that it is outside, never the title, the body or
   the labels' text. This holds for every answer an agent can get: lists, links, milestones, search and exports too.
   Replaced text (`mek_issue_text`) is for people only, accepted or not. People see outside text, marked.
+- **Who counts as an agent**: a token with an agent's grant, and a person's token or an admin's sign-in sent with
+  `x-mek-acting-as`, which `mek mcp` and `mek` without a terminal send. An agent that holds a person's token and doesn't
+  say so can't be told from the person.
+- A milestone's issues come from GitHub, not from the store, until step 7 below. What was accepted isn't looked up
+  for them, so there an agent isn't told the words of an accepted issue either.
 - Accepted text is still data: it keeps the `_untrusted` field that `mek mcp` puts on every answer.
 
 ## Closing
@@ -278,9 +283,10 @@ A repository that is removed takes its requests with it when it is purged, after
 | stop following GitHub's issues, follow them again | the repository's owner |
 
 An agent may do what its grant names, never more than its person, and never the last three rows. Until mek has
-per-repository readers, every route is for admins signed in through Cloudflare Access, as now. A write also needs
+per-repository readers, the app's routes are for admins signed in through Cloudflare Access, as now, and with a token of
+`MEK_API_TOKENS` a person with any role in the tenant reads, and an agent with `issues:read`. A write also needs
 their GitHub sign-in, whose login the action log names. No grant names a write to an issue yet, so the routes refuse
-an agent; the store logs one under its grant.
+an agent; the store logs one under its grant. Accepting is refused to an agent by the store too.
 
 ## Built
 
@@ -322,7 +328,11 @@ One pull request each, in this order. Each works without the ones after it.
    their table: `POST .../issues/{number}/own` and `.../own/{entry}/undo`, each in the action log as `issue.fields`
    on `owner/name#gh-12`. A blocker is an issue of the same owner. The release after this one stops writing the
    links to `own`.
-6. Working out who is outside, and accepting, in the routes, and `mek issue list` and `view` in the CLI and MCP.
+6. (Built, migration `000057_issue_accepted`.) Working out who is outside, and accepting, in the routes:
+   `POST .../issues/{number}/accept` and `.../accept/{entry}/undo`, in the action log as `issue.accept`. And `mek issue
+   list` and `view` in the CLI and MCP, with the routes they ask, `/api/repos/{owner}/{repo}/issues`. The app marks what is
+   outside; its button for accepting comes with the forms of step 8, and has to show the text as it is, not rendered: Markdown
+   hides comments and the addresses of links.
 7. Comments, labels, milestones, sub-issues and GitHub's blocked-by in the import and the store. Milestones are then
    read from the store.
 8. mek's own issues: `mek_native_issue`, opening, editing and closing, with history and undo. mek's own

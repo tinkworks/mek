@@ -24,6 +24,8 @@ pub enum Answer {
     Changed(ChangeView),
     Settings(crate::table::SettingsView),
     People(crate::table::PeopleView),
+    Issues(crate::table::IssuesView),
+    Issue(Box<crate::table::IssueView>),
     Repo(crate::table::RepoView),
     Session(crate::table::SessionView),
     Stack(crate::table::StackView),
@@ -143,6 +145,8 @@ impl Answer {
             | Answer::Changed(_)
             | Answer::Settings(_)
             | Answer::People(_)
+            | Answer::Issues(_)
+            | Answer::Issue(_)
             | Answer::Repo(_)
             | Answer::Session(_) => Verdict::Green,
         };
@@ -153,15 +157,17 @@ impl Answer {
         }
     }
 
-    /// The fields named, of the answer or, for a list of runs, of each run.
+    /// The fields named, of the answer or, for a list of runs or issues, of each of them.
     pub fn pick(&self, fields: &[String]) -> Value {
         let pick = |value: Value| match value {
             Value::Object(all) => all.into_iter().filter(|(name, _)| fields.contains(name)).collect::<Map<_, _>>().into(),
             other => other,
         };
         let value = serde_json::to_value(self).unwrap_or_default();
+        let each = |list: &str| value[list].as_array().cloned().unwrap_or_default().into_iter().map(pick).collect();
         match self {
-            Answer::Runs(_) => value["runs"].as_array().cloned().unwrap_or_default().into_iter().map(pick).collect(),
+            Answer::Runs(_) => each("runs"),
+            Answer::Issues(_) => each("issues"),
             _ => pick(value),
         }
     }
@@ -178,6 +184,8 @@ impl Answer {
             Answer::Changed(view) => view.text(),
             Answer::Settings(view) => view.text(),
             Answer::People(view) => view.text(),
+            Answer::Issues(view) => view.text(),
+            Answer::Issue(view) => view.text(),
             Answer::Repo(view) => view.text(),
             Answer::Session(view) => view.text(),
             Answer::Stack(view) => view.text(),
@@ -310,7 +318,7 @@ fn age(at: Option<&Text>, now: u64) -> String {
     at.and_then(|at| time::unix(at.as_str())).map_or("-".to_owned(), |at| time::span(now.saturating_sub(at)))
 }
 
-fn short(text: &Text, length: usize) -> String {
+pub(crate) fn short(text: &Text, length: usize) -> String {
     match text.as_str().char_indices().nth(length) {
         Some((end, _)) => format!("{}…", &text.as_str()[..end]),
         None => text.as_str().to_owned(),
@@ -322,7 +330,7 @@ fn short_commit(commit: &Text) -> &str {
 }
 
 /// Rows of cells, each column as wide as its widest cell.
-fn columns(rows: &[Vec<String>]) -> String {
+pub(crate) fn columns(rows: &[Vec<String>]) -> String {
     let width = |column: usize| rows.iter().filter_map(|row| row.get(column)).map(|cell| cell.chars().count()).max().unwrap_or(0);
     let widths: Vec<usize> = (0..rows.first().map_or(0, Vec::len)).map(width).collect();
     rows.iter()

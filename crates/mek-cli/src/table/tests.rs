@@ -50,7 +50,7 @@ const SERVED: usize = 10;
 #[tokio::test]
 async fn what_isnt_served_says_so_and_a_person_only_operation_refuses_an_agent() {
     let (person, _) = context(Script::default(), Limits::TERMINAL);
-    // `repo view`, `settings`, `session`, `transfer`, `trust` and `vouch` ask mek's own server, which the e2e suite starts.
+    // `issue list` and `view`, `repo view`, `settings`, `session`, `transfer`, `trust` and `vouch` ask mek's own server, which the e2e suite starts.
     for o in OPERATIONS[SERVED..].iter().filter(|o| !o.built) {
         let mut arguments = Map::new();
         for p in o.params.iter().filter(|p| p.need == Need::Always) {
@@ -96,8 +96,8 @@ async fn what_isnt_built_says_so_before_it_asks_for_a_token() {
         asked: crate::Asked { host: None, repo: None },
     };
     let around = crate::fake::Around::default();
-    let error = crate::ask(asked("issue_list"), &around).await.expect_err("not built");
-    assert_eq!(error.to_string(), "`mek issue list` isn't built yet. On GitHub, use `gh issue list`");
+    let error = crate::ask(asked("issue_create"), &around).await.expect_err("not built");
+    assert_eq!(error.to_string(), "`mek issue create` isn't built yet. On GitHub, use `gh issue create`");
     assert_eq!((error.code(), error.exit()), ("unsupported", 7));
     let error = crate::ask(asked("billing_view"), &around).await.expect_err("not built");
     assert_eq!(error.to_string(), "`mek billing view` isn't built yet");
@@ -107,8 +107,8 @@ async fn what_isnt_built_says_so_before_it_asks_for_a_token() {
     assert_eq!((error.code(), error.exit()), ("forbidden", 4), "{error}");
     assert!(!error.to_string().contains("gh "), "{error}");
 
-    assert!(find("issue_list").about().starts_with("Not built yet. ") && !find("run_list").about().contains("Not built yet"));
-    assert_eq!(super::group_about("issue", "Issues"), "Issues (not built yet)");
+    assert!(find("issue_create").about().starts_with("Not built yet. ") && !find("run_list").about().contains("Not built yet"));
+    assert_eq!(super::group_about("billing", "Spend"), "Spend (not built yet)");
     assert_eq!(super::group_about("pr", "Changes"), "Changes", "`mek pr checks` is built");
 }
 

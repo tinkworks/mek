@@ -1328,6 +1328,7 @@ fn readme_route_table_matches_the_routers() {
         routes("fn git_routes(", "public"),
         routes("fn pull_routes(", "public"),
         routes("fn issue_routes(", "public"),
+        routes("fn issue_token_routes(", "public"),
         routes("fn act_routes(", "public"),
         routes("fn github_routes(", "public"),
         routes("fn request_routes(", "public"),
@@ -6586,6 +6587,153 @@ async fn no_agent_token_gets_a_strangers_request_from_any_route() {
     assert!(asked >= 6 * 15, "the walk asked every route: {asked}");
     let (_, still) = send("GET", "/api/repos/acme/widgets/requests/deleted", maintainer(), "").await;
     assert_eq!(still, deleted, "no agent restored it");
+    srv.shutdown().await;
+}
+
+const ISSUE_PERSON: &str = "e2e-issue-person-token-aaaaaaaaaaaaaaaaaaaaaaa";
+const ISSUE_READER: &str = "e2e-issue-reader-token-bbbbbbbbbbbbbbbbbbbbbbb";
+const ISSUE_OTHERS: &str = "e2e-issue-others-token-ccccccccccccccccccccccc";
+
+/// A server with the issues of `octo/repo`: 1 is a stranger's, which no maintainer accepted, and 2 a member's.
+async fn issue_server() -> (Server, Arc<mek_issues::MemStore>) {
+    use mek_github::fake::FakeGithub;
+    use serde_json::json;
+    let clock = Arc::new(mek_core::clock::Fake::at_unix(1_800_000_000));
+    let pem = mek_testkit::rsa_key();
+    let github = Arc::new(FakeGithub::new(&pem, clock.clone()));
+    let settings = FakeGithub::settings(&pem, "https://api.github.com");
+    let (receiver, _worker) = mek_github::start(settings, github.clone(), clock.clone(), mek_core::retry::Instant::default());
+    for (number, by, title) in [(1, "NONE", STRANGER_MARK), (2, "MEMBER", "a member's")] {
+        github.listed_issue(json!({
+            "id": number, "number": number, "title": title, "body": title, "state": "open", "comments": 0,
+            "user": {"login": "someone", "id": 7, "type": "User"}, "author_association": by,
+            "labels": [{"name": title}], "milestone": {"number": 1, "title": "M1"},
+            "created_at": "2026-12-01T00:00:00Z", "updated_at": format!("2026-12-01T00:0{number}:00Z"),
+        }));
+    }
+    github.milestone(json!({"number": 1, "title": "M1", "state": "open", "open_issues": 2, "closed_issues": 0}));
+    let tokens = mek_server::settings::ApiTokens::parse(&format!(
+        "user:ada octo admin {ISSUE_PERSON}\nagent:scout@ada octo issues:read {ISSUE_READER}\n\
+         agent:fixer@ada octo settings:write+checks:read+agents:write {ISSUE_OTHERS}"
+    ));
+    let actions = Arc::new(mek_settings::action::MemStore::new(clock.clone()));
+    let store = Arc::new(mek_issues::MemStore::new(actions));
+    let state = AppState::new(Config {
+        settings: Some(mek_server::settings::SettingsApi::new(tokens.expect("tokens"), Arc::new(mek_settings::store::MemStore::new()))),
+        github: Some(receiver),
+        issues: Some(Arc::new(mek_server::issues_api::IssuesApi::new(store.clone()))),
+        clock,
+        ..Config::default()
+    });
+    let srv = Server::start_app(mek_server::router(state.clone()), state, None).await;
+    (srv, store)
+}
+
+/// Every route of the README's table, asked with every agent's token and with a person's that an agent holds, answers
+/// without a word of an issue from outside; the person reads it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_agent_gets_an_issue_from_outside_from_any_route() {
+    let (srv, _) = issue_server().await;
+    let http = client(ClientOptions::default());
+    let send = async |method: &str, path: &str, token: &str, acting: bool| {
+        let mut headers = vec![(http::header::AUTHORIZATION, http::HeaderValue::from_str(token).expect("a header"))];
+        if acting {
+            headers.push((http::HeaderName::from_static("x-mek-acting-as"), http::HeaderValue::from_static("agent")));
+        }
+        let method = http::Method::from_bytes(method.as_bytes()).expect("a method");
+        let r = http.send(method, &srv.url("http", path), &headers, Some(b"{}".to_vec().into())).await.expect("an answer");
+        (r.status.as_u16(), String::from_utf8_lossy(&r.body).into_owned())
+    };
+    for path in ["/api/repos/octo/repo/issues", "/api/repos/octo/repo/issues/gh-1"] {
+        let (code, read) = send("GET", path, &format!("Bearer {ISSUE_PERSON}"), false).await;
+        assert!(code == 200 && read.contains(STRANGER_MARK), "the person reads it: {code} {read}");
+    }
+
+    let (mut asked, mut told) = (0, 0);
+    for row in repo_file("README.md").lines().filter(|l| l.contains("| public |")) {
+        let Some(route) = row.strip_prefix("| `").and_then(|r| r.split('`').next()) else { continue };
+        let (methods, path) = route.rsplit_once(' ').expect("METHODS /path");
+        let path = path
+            .replace("{owner}", "octo")
+            .replace("{repo}", "repo")
+            .replace("{number}", "1")
+            .replace("{key}", "trust")
+            .replace("{entry}", "1")
+            .replace("{id}", "1")
+            .replace("{ref}", &"c".repeat(40))
+            .replace("{hash}", &"d".repeat(64))
+            .replace("{index}", "0")
+            .replace("{*path}", "index.html");
+        for method in methods.split(", ") {
+            for (token, acting) in
+                [(ISSUE_READER, false), (ISSUE_READER, true), (ISSUE_OTHERS, false), (ISSUE_OTHERS, true), (ISSUE_PERSON, true)]
+            {
+                for form in ["Bearer", "token"] {
+                    let (code, answer) = send(method, &path, &format!("{form} {token}"), acting).await;
+                    assert!(!answer.contains(STRANGER_MARK), "{method} {path} as an agent ({code}): {answer}");
+                    asked += 1;
+                    told += usize::from(answer.contains(r#""withheld":true"#));
+                }
+            }
+        }
+    }
+    assert!(asked > 500, "the walk asked every route: {asked}");
+    assert!(told >= 6, "the routes with issues answered, and withheld it: {told}");
+    srv.shutdown().await;
+}
+
+/// `mek issue list` and `mek issue view`, as a person at a terminal and as an agent with the same token: only the person
+/// reads an issue from outside, until it is accepted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_agent_gets_an_issue_from_outside_from_a_command() {
+    use mek_issues::Store as _;
+    use serde_json::{Value, json};
+    let (srv, store) = issue_server().await;
+    let server = srv.url("http", "");
+    let person = async |command: (&str, &str), args: Value| {
+        let around = mek_cli::fake::Around::default().var("MEK_URL", &server).var("MEK_TOKEN", ISSUE_PERSON).at_a_terminal();
+        let asked = mek_cli::Asked { host: Some("mek".to_owned()), repo: Some("octo/repo".to_owned()) };
+        let ctx = mek_cli::connect(&asked, &around, mek_cli::Limits::TERMINAL, None, |_| ()).expect("connected");
+        let operation = mek_cli::OPERATIONS.iter().find(|o| o.command == command).expect("an operation");
+        let Value::Object(args) = args else { panic!("arguments are an object") };
+        operation.call(&ctx, args).await.map(|answer| answer.text(0)).map_err(|e| e.to_string())
+    };
+    let agent = |args: &[&str], token: &str| {
+        let run = std::process::Command::new(mek_bin())
+            .args(args)
+            .args(["--repo", "octo/repo"])
+            .env("MEK_URL", &server)
+            .env("MEK_TOKEN", token)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("mek runs");
+        let said = String::from_utf8_lossy(&run.stdout).into_owned() + &String::from_utf8_lossy(&run.stderr);
+        (run.status.success(), said)
+    };
+    let listed = person(("issue", "list"), json!({})).await.expect("the list");
+    assert!(listed.contains("gh-2") && listed.contains(&format!("[outside] {STRANGER_MARK}")), "{listed}");
+    let viewed = person(("issue", "view"), json!({"number": "gh-1"})).await.expect("the issue");
+    assert!(viewed.contains(STRANGER_MARK) && viewed.contains("from outside"), "{viewed}");
+    let paged = person(("issue", "list"), json!({"limit": 1})).await.expect("the list");
+    assert!(paged.contains("More: --before gh-2") && !paged.contains("gh-1 "), "{paged}");
+    let blocked = person(("issue", "list"), json!({"state": "blocked"})).await.expect_err("not worked out yet");
+    assert!(blocked.contains("open, closed or all"), "{blocked}");
+    for token in [ISSUE_PERSON, ISSUE_READER] {
+        for args in [&["issue", "list"][..], &["issue", "view", "gh-1"]] {
+            let (ok, said) = agent(args, token);
+            assert!(ok && said.contains("gh-1") && said.contains("no maintainer has accepted its text"), "{args:?}: {said}");
+            assert!(!said.contains(STRANGER_MARK), "{args:?}: {said}");
+        }
+    }
+    let (ok, said) = agent(&["issue", "list"], ISSUE_OTHERS);
+    assert!(!ok && said.contains("403"), "{said}");
+
+    let here = mek_issues::Scope::repository("octo", "repo").expect("a repository");
+    let who = mek_settings::action::Principal::person(mek_settings::action::Name::new("ada").expect("a name"));
+    let digest = store.one(&here, 1).await.expect("read").expect("kept").digest();
+    store.accept(&here, 1, &digest, &who).await.expect("accepted");
+    let (ok, said) = agent(&["issue", "view", "gh-1"], ISSUE_READER);
+    assert!(ok && said.contains(STRANGER_MARK), "{said}");
     srv.shutdown().await;
 }
 

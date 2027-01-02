@@ -163,6 +163,12 @@ pub fn issue(repository: &str, number: u64) -> String {
     format!("{REPOSITORIES}/{repository}/issues/gh-{number}")
 }
 
+/// `POST`: a maintainer accepts an issue's text, so that agents may read it: `{"digest"}`, the one [`IssueDetail`] came
+/// with; [`IssueAccepted`].
+pub fn issue_accept(repository: &str, number: u64) -> String {
+    format!("{}/accept", issue(repository, number))
+}
+
 /// A number of GitHub's issue, pull request or milestone, as a route, an address or a command names it: `gh-12`,
 /// or the bare `12` of before, which still means GitHub's (docs/issues.md, "Numbers"). From 1, in digits alone.
 pub fn github_number(text: &str) -> Option<u64> {
@@ -655,6 +661,25 @@ pub struct Issue {
     pub route: Option<String>,
     /// How many of its decisions have no answer.
     pub undecided: usize,
+    /// Whether its words are an outsider's that no maintainer accepted. In a milestone, which is read from GitHub and not
+    /// from mek's copy, also where one did.
+    #[serde(default)]
+    pub outside: bool,
+    /// Whether an agent asked and was therefore told only its number, state, author and that it is `outside`: every
+    /// other field is empty.
+    #[serde(default)]
+    pub withheld: bool,
+}
+
+impl Issue {
+    /// What an agent is told of it: all of it, or of one from outside that it is there and who opened it.
+    #[must_use]
+    pub fn for_agent(self) -> Issue {
+        if !self.outside {
+            return self;
+        }
+        Issue { number: self.number, state: self.state, author: self.author, outside: true, withheld: true, ..Issue::default() }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -672,6 +697,32 @@ pub struct IssueDetail {
     /// The revision of mek's own fields (`blocked_by`, `route`, `decisions`): what a write of them is sent with.
     #[serde(default)]
     pub own_revision: u64,
+    /// The digest of the whole title and body, to accept them with ([`issue_accept`]); `None` for an agent, and when one
+    /// of them is shown cut. Only who was shown both, as they are here, can accept them.
+    #[serde(default)]
+    pub digest: Option<String>,
+    /// The action log's entry that last accepted its text, or took that back: what undoes it.
+    #[serde(default)]
+    pub accepted_entry: Option<u64>,
+}
+
+impl IssueDetail {
+    /// What an agent is told of it: [`Issue::for_agent`], and nothing of the rest when that withholds.
+    #[must_use]
+    pub fn for_agent(self) -> IssueDetail {
+        let issue = self.issue.for_agent();
+        if issue.withheld {
+            return IssueDetail { issue, sync: self.sync, ..IssueDetail::default() };
+        }
+        IssueDetail { issue, digest: None, accepted_entry: None, ..self }
+    }
+}
+
+/// What accepting an issue's text, or an undo of that, answers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueAccepted {
+    /// The action log's entry, which undoes it.
+    pub entry: u64,
 }
 
 /// What a write or an undo of an issue's own fields answers.
@@ -712,6 +763,14 @@ pub struct MilestoneDetail {
     /// What to pass as `after` for the next page; `None` when this one is the last. A page can be short, or empty,
     /// with more after it: GitHub's has the milestone's pull requests too.
     pub next: Option<String>,
+}
+
+impl MilestoneDetail {
+    /// What an agent is told of it: each issue as [`Issue::for_agent`].
+    #[must_use]
+    pub fn for_agent(self) -> MilestoneDetail {
+        MilestoneDetail { issues: self.issues.into_iter().map(Issue::for_agent).collect(), ..self }
+    }
 }
 
 /// A question someone has to decide.

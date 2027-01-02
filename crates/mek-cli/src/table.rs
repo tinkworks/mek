@@ -351,8 +351,8 @@ pub static OPERATIONS: &[Operation] = &[
     forge::ISSUE_CLOSE,
     forge::ISSUE_CREATE,
     forge::ISSUE_IMPORT,
-    forge::ISSUE_LIST,
-    forge::ISSUE_VIEW,
+    issue::ISSUE_LIST,
+    issue::ISSUE_VIEW,
     forge::MILESTONE_LIST,
     forge::PIPELINE_VIEW,
     forge::PR_CLOSE,
@@ -726,11 +726,13 @@ pub(crate) fn judge(entries: usize, number: u64, found: Checks) -> ChecksView {
 }
 
 mod forge;
+mod issue;
 mod land;
 mod people;
 mod repo;
 mod session;
 mod settings;
+pub(crate) use issue::{IssueView, IssuesView};
 pub(crate) use land::StackView;
 pub(crate) use people::PeopleView;
 pub(crate) use repo::RepoView;

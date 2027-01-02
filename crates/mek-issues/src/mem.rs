@@ -1,5 +1,6 @@
 use crate::{
-    Ask, Cursor, Entry, MAX_PAGE, Own, Page, Scope, Store, StoreError, Synced, Written, changed, logged, replaced, replaced_by, target,
+    Ask, Cursor, Entry, MAX_PAGE, Own, Page, Scope, Store, StoreError, Synced, Written, acceptance, accepted_before, accepting, changed,
+    logged, person, replaced, replaced_by, target,
 };
 use mek_core::cache::BoxFut;
 use mek_core::clock::lock;
@@ -123,6 +124,40 @@ impl Store for MemStore {
             repository.replaced.insert((number, revision), std::mem::replace(&mut entry.own, own));
             entry.revision = next;
             Ok(Written { revision: next, entry: logged.id })
+        })
+    }
+
+    fn accept<'a>(&'a self, scope: &'a Scope, number: u64, text: &'a str, who: &'a Principal) -> BoxFut<'a, Result<u64, StoreError>> {
+        Box::pin(async move {
+            let mut all = lock(&self.repositories);
+            let repository = all.get_mut(scope).ok_or(StoreError::Missing)?;
+            let (entry, _) = repository.issues.get_mut(&number).ok_or(StoreError::Missing)?;
+            entry.may_accept(text, who)?;
+            let action = accepting(who, scope, number, entry.accepted.as_deref(), text)?;
+            let logged = self.actions.append_issue_now(&action).map_err(logged)?;
+            entry.accepted = Some(text.to_owned());
+            entry.accepted_entry = Some(logged.id);
+            Ok(logged.id)
+        })
+    }
+
+    fn undo_accept<'a>(&'a self, scope: &'a Scope, number: u64, id: u64, who: &'a Principal) -> BoxFut<'a, Result<u64, StoreError>> {
+        Box::pin(async move {
+            person(who)?;
+            let mut all = lock(&self.repositories);
+            let repository = all.get_mut(scope).ok_or(StoreError::Missing)?;
+            let (entry, _) = repository.issues.get_mut(&number).ok_or(StoreError::Missing)?;
+            let done = self.actions.get_now(id).ok_or(StoreError::NoChange)?;
+            let was = accepted_before(&done, &target(scope, number))?;
+            if entry.accepted_entry != Some(id) {
+                return Err(StoreError::Moved);
+            }
+            let redo = acceptance(entry.accepted.as_deref(), was.as_deref());
+            let undo = Action::undo(who.clone(), &done, &redo).map_err(|e| StoreError::Store(e.to_string()))?;
+            let logged = self.actions.append_issue_now(&undo).map_err(logged)?;
+            entry.accepted = was;
+            entry.accepted_entry = Some(logged.id);
+            Ok(logged.id)
         })
     }
 }

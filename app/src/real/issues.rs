@@ -1,7 +1,7 @@
 //! A repository's issues and milestones on mek's server (`mek_ux::wire`): the open or the closed ones, one issue, and
 //! one milestone with its issues. Issues come from mek's copy, which each read brings up to date with GitHub, and
-//! milestones from GitHub. They read what `mek issue list`, `mek issue view` and `mek milestone list` are for, which
-//! aren't served yet. Nothing here changes anything.
+//! milestones from GitHub. They read what `mek issue list`, `mek issue view` and `mek milestone list` are for, the last
+//! of which isn't served yet. Nothing here changes anything.
 //!
 //! Titles, names, labels and descriptions are strangers' text: all of it is drawn as plain text. The one way out of the
 //! app is the issue's own page on GitHub, whose address is made here and never read.
@@ -102,6 +102,7 @@ fn reason(issue: &wire::Issue) -> Option<String> {
 /// An issue's row; its milestone is left out in a list of that milestone's.
 fn issue_row(real: &Real, repo: &str, issue: &wire::Issue, in_milestone: bool, p: &Pal) -> El {
     let line = joined([
+        issue.outside.then(|| "from outside".to_owned()),
         waits(issue),
         decides(issue),
         reason(issue),
@@ -157,6 +158,7 @@ pub(super) fn one(real: &Real, repo: &str, detail: &wire::IssueDetail, p: &Pal) 
             association.map(str::to_owned),
             detail.locked.then(|| "locked".to_owned()),
         ]),
+        if issue.outside { "From outside: agents don't get this text until a maintainer accepts it.".to_owned() } else { String::new() },
         joined([waits(issue), issue.route.as_ref().map(|route| format!("next: {route}"))]),
         joined([
             issue.kind.clone(),

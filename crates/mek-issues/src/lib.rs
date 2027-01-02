@@ -7,6 +7,10 @@
 //! GitHub's issues ([`Store::set_follows_github`]) is imported into no more. [`MemStore`] is for tests and a server
 //! without a database; [`PgStore`] (feature `postgres`) is the same contract on Postgres, checked by [`conformance`].
 //!
+//! An issue's words are outside until a maintainer accepts them, unless its author is an owner, member or collaborator
+//! on GitHub ([`Entry::outside`]), judged at each read. [`Store::accept`] keeps the [`digest`] of the text that was
+//! accepted, so a changed text is outside again.
+//!
 //! Anyone may write an issue of a public repository: its text is data, to be shown as text and never followed.
 #![deny(clippy::arithmetic_side_effects)]
 
@@ -23,6 +27,7 @@ pub use pg::PgStore;
 use mek_core::cache::BoxFut;
 use mek_settings::action::{self, Action, AppendError, Principal, Step};
 pub use mek_settings::store::Scope;
+use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -35,6 +40,12 @@ pub const MAX_OWN_TEXT: usize = 4096;
 
 /// The action log's verb for a change of mek's own fields; its target is `owner/name#gh-12`.
 pub const VERB: &str = "issue.fields";
+/// The action log's verb for accepting an issue's text, with the same target.
+pub const ACCEPT: &str = "issue.accept";
+
+/// What GitHub says of an author whose words agents may read (`author_association`). Anything else is outside, one
+/// that is missing or that GitHub adds later too.
+const INSIDE: &[&str] = &["COLLABORATOR", "MEMBER", "OWNER"];
 
 /// An issue, with the names and the shape GitHub's REST API gives it. What GitHub adds later is left out until it
 /// has a field here.
@@ -132,6 +143,17 @@ pub struct Decision {
     pub answer: Option<String>,
 }
 
+/// The digest of an issue's whole title and body, each hashed as a field of its own, in hex: what a maintainer accepts
+/// ([`Store::accept`]). No body is an empty one, as both are shown the same.
+#[must_use]
+pub fn digest(title: &str, body: Option<&str>) -> String {
+    let mut both = Context::new(&SHA256);
+    for field in [title, body.unwrap_or_default()] {
+        both.update(ring::digest::digest(&SHA256, field.as_bytes()).as_ref());
+    }
+    both.finish().as_ref().iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 /// The repository (`None`: the same one) and number that `#12` or `owner/name#12` names.
 fn named_issue(text: &str) -> Option<(Option<Scope>, u64)> {
     let (repository, number) = text.split_once('#')?;
@@ -216,6 +238,33 @@ fn changed(who: &Principal, scope: &Scope, number: u64, revision: u64) -> Result
     Action::done(who.clone(), VERB, &target(scope, number), &replaced(revision)).map_err(|e| StoreError::Store(e.to_string()))
 }
 
+/// An undo's data for a change of what is accepted: the digest it was before and the one it is now, `-` for none.
+fn acceptance(was: Option<&str>, now: Option<&str>) -> String {
+    format!("accepted:{}:{}", was.unwrap_or("-"), now.unwrap_or("-"))
+}
+
+/// What was accepted before `entry`, which has to be a change of what is accepted of `target`.
+fn accepted_before(entry: &action::Entry, target: &str) -> Result<Option<String>, StoreError> {
+    let (Step::Done { undo } | Step::Undo { undo, .. }) = &entry.action.step else { return Err(StoreError::NoChange) };
+    let ours = entry.action.what == ACCEPT && entry.action.target == target;
+    let (was, _) = undo.strip_prefix("accepted:").filter(|_| ours).and_then(|undo| undo.split_once(':')).ok_or(StoreError::NoChange)?;
+    Ok(Some(was).filter(|was| *was != "-").map(str::to_owned))
+}
+
+/// The entry of `who` accepting `text`, a digest, of issue `number`, where `was` was accepted.
+fn accepting(who: &Principal, scope: &Scope, number: u64, was: Option<&str>, text: &str) -> Result<Action, StoreError> {
+    let undo = acceptance(was, Some(text));
+    Action::done(who.clone(), ACCEPT, &target(scope, number), &undo).map_err(|e| StoreError::Store(e.to_string()))
+}
+
+/// Only a person says which words an agent may read, or takes that back.
+fn person(who: &Principal) -> Result<(), StoreError> {
+    match who {
+        Principal::Person { .. } => Ok(()),
+        Principal::Agent { .. } => Err(StoreError::Refused("only a person accepts an issue's text")),
+    }
+}
+
 fn logged(error: AppendError) -> StoreError {
     StoreError::Store(error.to_string())
 }
@@ -236,6 +285,35 @@ pub struct Entry {
     pub own: Own,
     /// Goes up with every change of `own`: what [`Store::set_own`] is asked with.
     pub revision: u64,
+    /// The [`digest`] of the text a maintainer accepted, which may be an older one: [`Entry::outside`] compares it.
+    pub accepted: Option<String>,
+    /// The action log's entry that last changed `accepted`: what [`Store::undo_accept`] is asked with.
+    pub accepted_entry: Option<u64>,
+}
+
+impl Entry {
+    /// The [`digest`] of its text now.
+    #[must_use]
+    pub fn digest(&self) -> String {
+        digest(&self.issue.title, self.issue.body.as_deref())
+    }
+
+    /// Whether its words are an outsider's that no maintainer accepted as they are now: no agent gets its title, body
+    /// or labels. Who wrote it is judged by what GitHub last said, kept with the text.
+    #[must_use]
+    pub fn outside(&self) -> bool {
+        let inside = self.issue.author_association.as_deref().is_some_and(|what| INSIDE.contains(&what));
+        !inside && self.accepted.as_ref().is_none_or(|accepted| *accepted != self.digest())
+    }
+
+    /// Whether `who` may accept the text that has the digest `text`.
+    fn may_accept(&self, text: &str, who: &Principal) -> Result<(), StoreError> {
+        person(who)?;
+        if self.digest() != text {
+            return Err(StoreError::TextChanged);
+        }
+        if self.outside() { Ok(()) } else { Err(StoreError::Refused("agents may read this issue's text already")) }
+    }
 }
 
 /// Where an import goes on: the issues GitHub changed at `since_ms` or later, without the first `skip` of them.
@@ -315,12 +393,15 @@ pub enum StoreError {
     Store(String),
     #[error("no such issue")]
     Missing,
-    /// The action log has no such change of this issue's fields.
-    #[error("no such change of this issue's fields")]
+    /// The action log has no such change of this issue.
+    #[error("no such change of this issue")]
     NoChange,
-    /// Someone changed mek's fields first: read them again.
-    #[error("the issue's fields changed since they were read")]
+    /// Someone changed it first: read it again.
+    #[error("the issue changed since it was read")]
     Moved,
+    /// The title or the body isn't the one that was read: read the issue again.
+    #[error("the issue's text changed since it was read")]
+    TextChanged,
     #[error("{0}")]
     Refused(&'static str),
 }
@@ -362,6 +443,15 @@ pub trait Store: Send + Sync {
     /// Puts back what the change `entry` of this issue replaced, and logs that as the undo of it, as one: only while
     /// nothing changed the fields since, [`StoreError::Moved`] otherwise. An undo is undone the same way.
     fn undo_own<'a>(&'a self, scope: &'a Scope, number: u64, entry: u64, who: &'a Principal) -> BoxFut<'a, Result<Written, StoreError>>;
+
+    /// Accepts the title and body of an issue from outside, whose [`digest`] is `text`, so that agents may read them, and
+    /// logs it as `who`'s, as one; the log's entry. [`StoreError::TextChanged`] when they are others by now. Only a
+    /// person accepts, and whether they may is the caller's to decide.
+    fn accept<'a>(&'a self, scope: &'a Scope, number: u64, text: &'a str, who: &'a Principal) -> BoxFut<'a, Result<u64, StoreError>>;
+
+    /// Puts back what was accepted before the change `entry`, an acceptance or its undo, and logs that as the undo of it,
+    /// as one: only while nothing changed it since, [`StoreError::Moved`] otherwise. The log's entry, undone the same way.
+    fn undo_accept<'a>(&'a self, scope: &'a Scope, number: u64, entry: u64, who: &'a Principal) -> BoxFut<'a, Result<u64, StoreError>>;
 }
 
 #[cfg(test)]
@@ -385,6 +475,35 @@ mod tests {
         assert_eq!(second.after(55, Some((3, 8)), true), Cursor { since_ms: 5, skip: 55, anchor: 8 });
         assert_eq!(second.after(52, Some((5, 9)), false), at, "the end: from there again next time");
         assert_eq!(at.after(0, None, false), at);
+    }
+
+    #[test]
+    fn a_digest_is_of_both_texts_each_by_itself() {
+        let one = digest("ab", Some("c"));
+        assert_eq!(one, digest("ab", Some("c")));
+        assert!(one.len() == 64 && one.bytes().all(|b| b.is_ascii_hexdigit()));
+        for other in
+            [digest("a", Some("bc")), digest("abc", None), digest("", Some("abc")), digest("ab", Some("c\0")), digest("c", Some("ab"))]
+        {
+            assert_ne!(one, other);
+        }
+        assert_eq!(digest("a", None), digest("a", Some("")));
+    }
+
+    /// Only what GitHub says by exactly these words is inside.
+    #[test]
+    fn an_author_mek_doesnt_know_is_outside() {
+        let by = |what: Option<&str>| {
+            let issue = Issue { author_association: what.map(str::to_owned), ..Issue::default() };
+            Entry { issue, ..Entry::default() }.outside()
+        };
+        for inside in ["OWNER", "MEMBER", "COLLABORATOR"] {
+            assert!(!by(Some(inside)), "{inside}");
+        }
+        let others = ["NONE", "CONTRIBUTOR", "FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR", "MANNEQUIN", "", "owner", " OWNER", "OWNERS"];
+        for outside in others.into_iter().map(Some).chain([None]) {
+            assert!(by(outside), "{outside:?}");
+        }
     }
 
     #[test]

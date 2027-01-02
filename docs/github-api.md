@@ -92,8 +92,8 @@ They need the GitHub App beside what the checks need; without it they stay 501.
 
 | Endpoint or command | Status | What would make it served |
 | --- | --- | --- |
-| `gh issue list` | not served | a GitHub-shaped issue store (#52) |
-| `gh issue view` | not served | a GitHub-shaped issue store (#52) |
+| `gh issue list` | not served; `mek issue list` is | a GitHub-shaped issue store (#52) |
+| `gh issue view` | not served; `mek issue view` is | a GitHub-shaped issue store (#52) |
 | `gh issue create` | not served | a GitHub-shaped issue store (#52) |
 | `gh issue edit` | not served | a GitHub-shaped issue store (#52) |
 | `gh issue comment` | not served | a GitHub-shaped issue store (#52) |

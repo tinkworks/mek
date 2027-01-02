@@ -47,7 +47,7 @@ pub enum Access {
     Write,
 }
 
-/// What an agent's grant names: settings, and apart from them, reading checks. A grant is made when the
+/// What an agent's grant names: settings, and apart from them, checks, issues and what agents say. A grant is made when the
 /// token is; a token made before `checks:read` existed has none, and an agent never gets one from another.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct May {
@@ -57,6 +57,9 @@ pub struct May {
     /// `agents:read`, `agents:write`: read, or also post, claims, verdicts and reviews (`agent_api`). No other
     /// grant implies it.
     pub agents: Option<Access>,
+    /// `issues:read`: read a repository's issues, but no word of one from outside that no maintainer accepted
+    /// (docs/issues.md). Read only, and no other grant implies it.
+    pub issues: bool,
 }
 
 /// What `mek` sends, with the token, when an agent or a program without a terminal asks: the request is an
@@ -73,15 +76,17 @@ pub enum Grant {
 
 impl Grant {
     /// An agent may read settings (`settings:read`).
-    pub const READ_SETTINGS: Grant = Grant::Agent(May { settings: Some(Access::Read), checks: false, agents: None });
+    pub const READ_SETTINGS: Grant = Grant::Agent(May { settings: Some(Access::Read), checks: false, agents: None, issues: false });
     /// An agent may read and change settings (`settings:write`).
-    pub const WRITE_SETTINGS: Grant = Grant::Agent(May { settings: Some(Access::Write), checks: false, agents: None });
+    pub const WRITE_SETTINGS: Grant = Grant::Agent(May { settings: Some(Access::Write), checks: false, agents: None, issues: false });
     /// An agent may read checks and nothing else (`checks:read`).
-    pub const READ_CHECKS: Grant = Grant::Agent(May { settings: None, checks: true, agents: None });
+    pub const READ_CHECKS: Grant = Grant::Agent(May { settings: None, checks: true, agents: None, issues: false });
     /// An agent may read what agents posted and nothing else (`agents:read`).
-    pub const READ_AGENTS: Grant = Grant::Agent(May { settings: None, checks: false, agents: Some(Access::Read) });
+    pub const READ_AGENTS: Grant = Grant::Agent(May { settings: None, checks: false, agents: Some(Access::Read), issues: false });
     /// An agent may read and post claims, verdicts and reviews and nothing else (`agents:write`).
-    pub const WRITE_AGENTS: Grant = Grant::Agent(May { settings: None, checks: false, agents: Some(Access::Write) });
+    pub const WRITE_AGENTS: Grant = Grant::Agent(May { settings: None, checks: false, agents: Some(Access::Write), issues: false });
+    /// An agent may read issues and nothing else (`issues:read`).
+    pub const READ_ISSUES: Grant = Grant::Agent(May { settings: None, checks: false, agents: None, issues: true });
 }
 
 impl fmt::Display for Grant {
@@ -93,7 +98,15 @@ impl fmt::Display for Grant {
                 let settings = may.settings.map(|a| if a == Access::Write { "settings:write" } else { "settings:read" });
                 let checks = may.checks.then_some("checks:read");
                 let agents = may.agents.map(|a| if a == Access::Write { "agents:write" } else { "agents:read" });
-                f.write_str(&settings.into_iter().chain(checks).chain(agents).collect::<Vec<_>>().join("+"))
+                f.write_str(
+                    &settings
+                        .into_iter()
+                        .chain(checks)
+                        .chain(agents)
+                        .chain(may.issues.then_some("issues:read"))
+                        .collect::<Vec<_>>()
+                        .join("+"),
+                )
             }
         }
     }
@@ -116,6 +129,8 @@ pub enum Action {
     ReadAgents,
     /// Claim work on a repository, and post verdicts and reviews.
     WriteAgents,
+    /// Read a repository's issues (`issues_api::by_token`).
+    ReadIssues,
 }
 
 /// Who holds a token.
@@ -146,16 +161,19 @@ pub fn allows(tenant: &Scope, grant: Grant, action: Action, scope: &Scope) -> bo
     }
     match (grant, action) {
         (Grant::Role(role), Action::WriteSettings | Action::ReadRequests) => role >= Role::Maintain,
-        // A person with any role reads settings, checks, what agents say, and code and pull requests, as GitHub's
+        // A person with any role reads settings, checks, issues, what agents say, and code and pull requests, as GitHub's
         // read role does. An agent reads checks only with `checks:read`, which reads nothing else, and settings only
         // with a settings grant. Strangers' requests never reach an agent, so no agent's grant reads them
         // (docs/platform.md), and none names a repository's code yet.
-        (Grant::Role(_), Action::ReadSettings | Action::ReadChecks | Action::ReadAgents | Action::ReadRepository) => true,
+        (Grant::Role(_), Action::ReadSettings | Action::ReadChecks | Action::ReadAgents | Action::ReadRepository | Action::ReadIssues) => {
+            true
+        }
         (Grant::Agent(may), Action::ReadSettings) => may.settings.is_some(),
         (Grant::Agent(may), Action::WriteSettings) => may.settings == Some(Access::Write),
         (Grant::Agent(may), Action::ReadChecks) => may.checks,
         (Grant::Agent(_), Action::ReadRequests | Action::ReadRepository) => false,
         (Grant::Role(role), Action::WriteAgents) => role >= Role::Write,
+        (Grant::Agent(may), Action::ReadIssues) => may.issues,
         (Grant::Agent(may), Action::ReadAgents) => may.agents.is_some(),
         (Grant::Agent(may), Action::WriteAgents) => may.agents == Some(Access::Write),
     }
@@ -191,7 +209,7 @@ pub enum TokensError {
     #[error("MEK_API_TOKENS entry {0}: the tenant isn't a GitHub owner")]
     Tenant(usize),
     #[error(
-        "MEK_API_TOKENS entry {0}: a user's grant is a role (read, triage, write, maintain, admin), an agent's one or more of `settings:read` or `settings:write`, `checks:read`, and `agents:read` or `agents:write`, joined by `+`"
+        "MEK_API_TOKENS entry {0}: a user's grant is a role (read, triage, write, maintain, admin), an agent's one or more of `settings:read` or `settings:write`, `checks:read`, `agents:read` or `agents:write`, and `issues:read`, joined by `+`"
     )]
     Grant(usize),
     #[error("MEK_API_TOKENS entry {0}: the token is shorter than {MIN_TOKEN} characters")]
@@ -206,8 +224,8 @@ fn name(text: &str) -> Option<String> {
     ok.then(|| text.to_owned())
 }
 
-/// An agent's grants, joined by `+`: at most one of `settings:read` and `settings:write`, `checks:read`, and
-/// at most one of `agents:read` and `agents:write`, each once. None for anything else, an empty part included.
+/// An agent's grants, joined by `+`: at most one of `settings:read` and `settings:write`, `checks:read`, at most one
+/// of `agents:read` and `agents:write`, and `issues:read`, each once. None for anything else, an empty part included.
 fn agent_grant(names: &str) -> Option<Grant> {
     let mut may = May::default();
     for part in names.split('+') {
@@ -216,6 +234,7 @@ fn agent_grant(names: &str) -> Option<Grant> {
                 may.settings = Some(if part == "settings:write" { Access::Write } else { Access::Read });
             }
             "checks:read" if !may.checks => may.checks = true,
+            "issues:read" if !may.issues => may.issues = true,
             "agents:read" | "agents:write" if may.agents.is_none() => {
                 may.agents = Some(if part == "agents:write" { Access::Write } else { Access::Read });
             }
@@ -891,7 +910,7 @@ mod tests {
         assert_eq!(grant("settings:read"), Some(Grant::READ_SETTINGS));
         assert_eq!(grant("settings:write"), Some(Grant::WRITE_SETTINGS));
         assert_eq!(grant("checks:read"), Some(Grant::READ_CHECKS));
-        let both = Grant::Agent(May { settings: Some(Access::Read), checks: true, agents: None });
+        let both = Grant::Agent(May { settings: Some(Access::Read), checks: true, ..May::default() });
         assert_eq!(grant("settings:read+checks:read"), Some(both));
         assert_eq!(grant("checks:read+settings:read"), Some(both), "in either order");
         assert_eq!(both.to_string(), "settings:read+checks:read");
@@ -904,6 +923,30 @@ mod tests {
         }
         let person = ApiTokens::parse(&format!("user:alice acme checks:read {long}"));
         assert_eq!(person.err(), Some(TokensError::Grant(1)), "a person has a role");
+    }
+
+    /// `issues:read` reads issues and nothing else, and no other grant of an agent does; a person reads with any role.
+    #[test]
+    fn issues_read_is_its_own_grant() {
+        let acme = Scope::tenant("acme").expect("ok");
+        let widgets = Scope::repository("acme", "widgets").expect("ok");
+        let other = Scope::repository("other", "widgets").expect("ok");
+        assert_eq!(agent_grant("issues:read"), Some(Grant::READ_ISSUES));
+        assert!(allows(&acme, Grant::READ_ISSUES, Action::ReadIssues, &widgets));
+        assert!(!allows(&acme, Grant::READ_ISSUES, Action::ReadIssues, &other), "never another tenant");
+        for action in [Action::ReadSettings, Action::WriteSettings, Action::ReadChecks, Action::ReadAgents, Action::ReadRequests] {
+            assert!(!allows(&acme, Grant::READ_ISSUES, action, &widgets), "{action:?}");
+        }
+        let all = agent_grant("issues:read+settings:write+checks:read+agents:write").expect("a grant");
+        assert_eq!(all.to_string(), "settings:write+checks:read+agents:write+issues:read");
+        let others = agent_grant("settings:write+checks:read+agents:write").expect("a grant");
+        assert!(!allows(&acme, others, Action::ReadIssues, &widgets), "a token from before gains nothing");
+        for role in [Role::Read, Role::Triage, Role::Write, Role::Maintain, Role::Admin] {
+            assert!(allows(&acme, Grant::Role(role), Action::ReadIssues, &widgets), "{role:?}");
+        }
+        for bad in ["issues", "issues:write", "issues:read+issues:read"] {
+            assert_eq!(agent_grant(bad), None, "{bad}");
+        }
     }
 
     /// The agents grants read and post what agents say, in their tenant, and nothing else; no other grant does,

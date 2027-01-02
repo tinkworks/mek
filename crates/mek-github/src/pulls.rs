@@ -16,7 +16,7 @@ pub use as_github::{Answered, Ask};
 pub use files::{FILE_PAGES, FILES_PAGE, MAX_PATCH, MAX_PATCH_LINES};
 #[cfg(any(test, feature = "fake"))]
 pub(crate) use issues::ISSUE_PERMISSIONS;
-pub use issues::{issue_detail, issue_row};
+pub use issues::{Reader, issue_detail, issue_row};
 pub use stack::Stack;
 
 use crate::READ_PERMISSIONS;

@@ -1666,6 +1666,7 @@ dependencies = [
  "mek-core",
  "mek-db",
  "mek-settings",
+ "ring",
  "serde",
  "serde_json",
  "thiserror",

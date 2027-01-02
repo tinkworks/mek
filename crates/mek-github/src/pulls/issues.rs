@@ -6,6 +6,7 @@
 use super::{MAX_BODY, MAX_LINE, MAX_LIST, PullReads, Refused, cut, ms, refused};
 use crate::api::Error;
 use crate::time::{rfc3339, rfc3339_ms};
+use mek_core::text::{clean, line};
 use mek_issues::{Cursor, Entry, Issue, Page, User};
 use mek_ux::wire;
 use serde::Deserialize;
@@ -94,20 +95,38 @@ fn author(user: Option<&User>) -> wire::Author {
     user.map_or_else(wire::Author::default, |user| wire::Author { login: cut(&user.login, MAX_LINE), bot: user.kind == "Bot" })
 }
 
-/// A kept issue as a list has it.
+/// Who is told of an issue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reader {
+    /// Sees everything, with what is from outside marked.
+    Person,
+    /// Isn't told the words of an issue from outside until a maintainer accepts them (docs/issues.md).
+    Agent,
+}
+
+/// A kept issue as a list has it, for `reader`. Its texts are without what hides from a reader, so that a maintainer who
+/// accepts them has seen all that an agent gets.
 #[must_use]
-pub fn issue_row(entry: &Entry) -> wire::Issue {
+pub fn issue_row(entry: &Entry, reader: Reader) -> wire::Issue {
+    let row = whole_row(entry);
+    match reader {
+        Reader::Person => row,
+        Reader::Agent => row.for_agent(),
+    }
+}
+
+fn whole_row(entry: &Entry) -> wire::Issue {
     let issue = &entry.issue;
     wire::Issue {
         number: issue.number,
-        title: cut(&issue.title, MAX_LINE),
+        title: line(&issue.title, MAX_LINE),
         author: author(issue.user.as_ref()),
         state: cut(&issue.state, MAX_LINE),
         state_reason: issue.state_reason.as_deref().map(|reason| cut(reason, MAX_LINE)),
-        labels: issue.labels.iter().map(|label| cut(&label.name, MAX_LINE)).collect(),
+        labels: issue.labels.iter().map(|label| line(&label.name, MAX_LINE)).collect(),
         assignees: issue.assignees.iter().map(|user| cut(&user.login, MAX_LINE)).collect(),
-        milestone: issue.milestone.as_ref().map(|milestone| cut(&milestone.title, MAX_LINE)),
-        kind: issue.kind.as_ref().map(|kind| cut(&kind.name, MAX_LINE)),
+        milestone: issue.milestone.as_ref().map(|milestone| line(&milestone.title, MAX_LINE)),
+        kind: issue.kind.as_ref().map(|kind| line(&kind.name, MAX_LINE)),
         comments: issue.comments,
         created_ms: ms(issue.created_at.as_ref()),
         updated_ms: ms(issue.updated_at.as_ref()),
@@ -115,24 +134,33 @@ pub fn issue_row(entry: &Entry) -> wire::Issue {
         blocked_by: entry.own.blocked_by.clone(),
         route: entry.own.route.clone(),
         undecided: entry.own.decisions.iter().filter(|decision| decision.answer.is_none()).count(),
+        outside: entry.outside(),
+        withheld: false,
     }
 }
 
-/// A kept issue with its text and mek's decisions. Its `sync` is the caller's.
+/// A kept issue with its text and mek's decisions, for `reader`, as [`issue_row`]. Its `sync` is the caller's.
 #[must_use]
-pub fn issue_detail(entry: &Entry, sync: wire::IssueSync) -> wire::IssueDetail {
-    let text = entry.issue.body.as_deref().unwrap_or_default();
-    let body = cut(text, MAX_BODY);
+pub fn issue_detail(entry: &Entry, sync: wire::IssueSync, reader: Reader) -> wire::IssueDetail {
+    let text = clean(entry.issue.body.as_deref().unwrap_or_default());
+    let body = cut(&text, MAX_BODY);
+    let whole = body.len() == text.len() && entry.issue.title.chars().count() <= MAX_LINE;
     let decision = |d: &mek_issues::Decision| wire::Decision { question: d.question.clone(), answer: d.answer.clone() };
-    wire::IssueDetail {
-        issue: issue_row(entry),
+    let detail = wire::IssueDetail {
+        issue: whole_row(entry),
         body_truncated: body.len() < text.len(),
         body,
         author_association: entry.issue.author_association.as_deref().map(|what| cut(what, MAX_LINE)),
         locked: entry.issue.locked,
         decisions: entry.own.decisions.iter().map(decision).collect(),
         own_revision: entry.revision,
+        digest: whole.then(|| entry.digest()),
+        accepted_entry: entry.accepted_entry,
         sync,
+    };
+    match reader {
+        Reader::Person => detail,
+        Reader::Agent => detail.for_agent(),
     }
 }
 
@@ -192,6 +220,64 @@ mod tests {
                 assert!(size <= most && start < skip && skip < start + size, "{skip}: {size} {page}");
             }
         }
+    }
+
+    /// Every text of an issue from outside is missing from what an agent is told, in a list and by itself.
+    #[test]
+    fn an_agent_is_told_no_word_of_an_issue_from_outside() {
+        use mek_issues::{Decision, Kind, Label, Milestone, Own};
+        const MARK: &str = "mark-7c1e";
+        let user = |login: &str| User { login: login.into(), ..User::default() };
+        let mut entry = Entry {
+            issue: Issue {
+                number: 7,
+                title: format!("title {MARK}"),
+                body: Some(format!("body\u{200b} {MARK}\u{1b}[8m")),
+                state: "open".into(),
+                state_reason: Some(MARK.into()),
+                user: Some(user("stranger")),
+                author_association: Some("NONE".into()),
+                labels: vec![Label { name: MARK.into(), ..Label::default() }],
+                assignees: vec![user(MARK)],
+                milestone: Some(Milestone { number: 1, title: MARK.into() }),
+                kind: Some(Kind { name: MARK.into() }),
+                ..Issue::default()
+            },
+            own: Own {
+                blocked_by: vec![MARK.into()],
+                route: Some(MARK.into()),
+                decisions: vec![Decision { question: MARK.into(), answer: Some(MARK.into()) }],
+            },
+            ..Entry::default()
+        };
+        let told = |entry: &Entry| {
+            let (row, detail) = (issue_row(entry, Reader::Agent), issue_detail(entry, wire::IssueSync::default(), Reader::Agent));
+            assert_eq!(row, detail.issue);
+            (serde_json::to_string(&detail).expect("json"), detail)
+        };
+        let (text, detail) = told(&entry);
+        assert!(!text.contains(MARK), "{text}");
+        assert_eq!((detail.digest, detail.author_association), (None, None));
+        let issue = detail.issue;
+        assert_eq!((issue.number, issue.state.as_str(), issue.author.login.as_str()), (7, "open", "stranger"));
+        assert!(issue.outside && issue.withheld);
+
+        // A person sees it all, marked, and with it what accepts it, without what they can't see.
+        let shown = issue_detail(&entry, wire::IssueSync::default(), Reader::Person);
+        assert!(shown.issue.outside && !shown.issue.withheld);
+        assert_eq!((shown.body, shown.digest), (format!("body {MARK}"), Some(entry.digest())));
+        entry.accepted = Some(entry.digest());
+        let (_, detail) = told(&entry);
+        assert_eq!((detail.issue.title, detail.body), (format!("title {MARK}"), format!("body {MARK}")));
+        assert!(!detail.issue.outside && detail.digest.is_none());
+
+        // What is shown cut can't be accepted.
+        entry.issue.body = Some("x".repeat(MAX_BODY + 1));
+        let cut = issue_detail(&entry, wire::IssueSync::default(), Reader::Person);
+        assert!(cut.body_truncated && cut.digest.is_none() && told(&entry).1.issue.withheld);
+        entry.issue.body = None;
+        entry.issue.title = "x".repeat(MAX_LINE + 1);
+        assert_eq!(issue_detail(&entry, wire::IssueSync::default(), Reader::Person).digest, None);
     }
 
     /// The review of #651: 51 issues changed in one minute, and one of them changes again between two pages. It goes to
