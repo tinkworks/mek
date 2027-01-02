@@ -1,6 +1,6 @@
 //! A merge with more files than mek lists: every function that needs the listing says so, once.
 
-use super::{app, job_of, lockfile, sha};
+use super::{app, job_of, jobs_of, lockfile, sha};
 use mek_runs::Outcome;
 
 #[tokio::test]
@@ -8,10 +8,13 @@ async fn a_tree_longer_than_mek_lists_fails_every_function_that_needs_it() {
     let scratch = mek_testkit::Scratch::new("long-tree");
     let source = scratch.join("remote");
     std::fs::create_dir(&source).expect("dir");
+    let input = scratch.join("input");
+    std::fs::write(&input, "").expect("write");
     let git = |args: &[&str]| {
         #[expect(clippy::disallowed_methods, reason = "a real repository for the mirror to fetch")]
         let mut command = std::process::Command::new("git");
         command.arg("-C").arg(&source).args(["-c", "user.name=t", "-c", "user.email=t@example.com"]).args(args);
+        command.stdin(std::fs::File::open(&input).expect("open"));
         let output = command.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").output().expect("git");
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         String::from_utf8_lossy(&output.stdout).trim().to_owned()
@@ -21,24 +24,14 @@ async fn a_tree_longer_than_mek_lists_fails_every_function_that_needs_it() {
     git(&["add", "."]);
     git(&["commit", "--quiet", "-m", "base"]);
     let base = git(&["rev-parse", "HEAD"]);
-    git(&["checkout", "--quiet", "-b", "topic"]);
     // Folders of ten entries each, one in the other, so that the test makes few objects.
-    let mut entry = format!("100644,{}", git(&["rev-parse", "HEAD:Cargo.lock"]));
-    for level in 0..7 {
-        git(&["read-tree", "--empty"]);
-        for n in 0..10 {
-            if level == 0 {
-                git(&["update-index", "--add", "--cacheinfo", &format!("{entry},{n}")]);
-            } else {
-                git(&["read-tree", &format!("--prefix={n}/"), &entry]);
-            }
-            if level > 3 && n == 1 {
-                break;
-            }
-        }
-        entry = git(&["write-tree"]);
+    let mut entry = format!("100644 blob {}", git(&["rev-parse", "HEAD:Cargo.lock"]));
+    for _ in 0..6 {
+        std::fs::write(&input, (0..10).map(|n| format!("{entry}\t{n}\n")).collect::<String>()).expect("write");
+        entry = format!("040000 tree {}", git(&["mktree"]));
     }
-    let merge = git(&["commit-tree", &entry, "-p", &base, "-m", "merge"]);
+    let tree = entry.trim_start_matches("040000 tree ");
+    let merge = git(&["commit-tree", tree, "-p", &base, "-m", "merge"]);
     git(&["update-ref", "refs/heads/topic", &merge]);
 
     let store = mek_git::Store::new(scratch.join("mirror"));
@@ -54,9 +47,9 @@ async fn a_tree_longer_than_mek_lists_fails_every_function_that_needs_it() {
     app.work().await;
 
     let why = "couldn't check: the tree has more than 100000 files";
-    let run = app.runs().await.pop().expect("a run");
+    let jobs = jobs_of(&app, 5, &base, &merge).await;
     for function in ["nagz", "plan"] {
-        let job = job_of(&run, function);
+        let job = job_of(&jobs, function);
         assert_eq!(job.answer.as_ref().map(|answer| answer.outcome), Some(Outcome::Failed), "{function}");
         assert_eq!(job.attempt, 1, "{function}: another attempt finds the same");
         assert!(job.answer.as_ref().is_some_and(|answer| answer.summary.contains(why)), "{function}: {:?}", job.answer);
