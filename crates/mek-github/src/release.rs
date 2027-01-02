@@ -122,7 +122,7 @@ impl Context<'_> {
             File::TooLarge => Err(format!("`{path}` is over {} KiB, the most mek reads of it", MAX_TEXT >> 10)),
             File::Bytes(bytes) => match String::from_utf8(bytes.into()) {
                 Ok(text) if path == MANIFEST && repo_toml::check(&text).is_err() => Err(format!("`{path}` is over what mek reads of it")),
-                Ok(text) => Ok(Some((text, (format!("{slot}:{path}"), entry.kind, entry.sha.clone())))),
+                Ok(text) => Ok(Some((text, (format!("{slot}:{path}"), entry.kind, entry.sha.to_owned())))),
                 Err(_) => Err(format!("`{path}` isn't UTF-8 text")),
             },
         })

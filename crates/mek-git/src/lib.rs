@@ -371,10 +371,23 @@ impl Store {
     }
 
     fn tree_within(&self, name: &Name, commit: &str, most: Most) -> Result<Vec<Entry>, Error> {
+        self.entries(name, commit, most, Entry::parse)
+    }
+
+    fn entries<T>(&self, name: &Name, commit: &str, most: Most, one: impl FnMut(&[u8]) -> Result<T, Error>) -> Result<Vec<T>, Error> {
         let rev = format!("{}^{{tree}}", hex(commit)?);
         let mut command = git(&self.path(name));
         command.args(["ls-tree", "-r", "-z", "--full-tree", &rev]);
-        listed("ls-tree", command, most, Entry::parse)
+        listed("ls-tree", command, most, one)
+    }
+
+    /// Gives `one` every file of `commit`'s tree, as [`Store::tree`] lists them, each as git prints it. After an error it has
+    /// had some of them.
+    ///
+    /// # Errors
+    /// As [`Store::tree`].
+    pub fn each_file(&self, name: &Name, commit: &str, mut one: impl FnMut(Entry)) -> Result<(), Error> {
+        self.entries(name, commit, MOST, |line| Entry::parse(line).map(&mut one)).map(|_: Vec<()>| ())
     }
 
     /// The paths that `head` changed since it and `base` met (`base...head`), a rename under both names, as
@@ -960,7 +973,10 @@ pub(crate) mod tests {
         assert!(matches!(reader.read("HEAD", "a.txt", 10), Err(Error::Id(_))));
         assert!(matches!(store.tree(&name, "--output=x"), Err(Error::Id(_))));
 
-        let ids: Vec<String> = store.tree(&name, &merge).expect("tree").into_iter().map(|e| e.object).collect();
+        let mut each = Vec::new();
+        store.each_file(&name, &merge, |entry| each.push(entry)).expect("tree");
+        assert_eq!(each, store.tree(&name, &merge).expect("tree"));
+        let ids: Vec<String> = each.into_iter().map(|e| e.object).collect();
         let mut asked: Vec<&str> = ids.iter().map(String::as_str).collect();
         asked.push(&merge);
         asked.push("0000000000000000000000000000000000000000");

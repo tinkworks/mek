@@ -97,6 +97,7 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
         presence: None,
         grotz: None,
         nagz: Arc::default(),
+        trees: Arc::default(),
         trust: None,
         packages: None,
         reruns: crate::rerun::Reruns::default(),
@@ -166,6 +167,8 @@ pub struct Worker<S> {
     presence: Option<Arc<dyn crate::archive::Presence>>,
     /// What `nagz()` found before, for each repository.
     nagz: Arc<crate::nagz_cache::NagzCache>,
+    /// The files of the commits its runs look at.
+    trees: Arc<crate::trees::Trees>,
     /// grotz, `bazel()`'s remote cache over Fly's private network, when it is configured.
     grotz: Option<Arc<mek_machines::grotz::Grotz>>,
     /// Where the `trust` setting is read; `None`: no change takes an answer from the owner's machine.
@@ -1089,7 +1092,8 @@ impl<S: Sleeper> Worker<S> {
             merge: &files.merge,
             head: subject.head,
             change: subject.change.clone(),
-            trees: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            trees: self.trees.clone(),
+            unlisted: std::sync::Mutex::default(),
             rules_file: std::sync::Mutex::new(None),
             tree: std::sync::OnceLock::new(),
             released: crate::release::Gathered::default(),

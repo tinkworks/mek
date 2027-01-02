@@ -2293,8 +2293,9 @@ async fn mek_job_keeps_mains_crates_and_a_pull_request_only_reads_them() {
     let saved = mek_core::clock::lock(&objects).clone();
     let manifest = String::from_utf8_lossy(&saved["main.manifest"]).into_owned();
     let digest = lock_digest(CARGO_LOCK.as_bytes());
-    assert_eq!(manifest_lock(&manifest), Some(digest.as_str()));
     let part = format!("main.{}", &digest[..1]);
+    let sha256 = lock_digest(&saved[&part]);
+    assert_eq!(manifest_lock(&manifest), Some((digest.as_str(), sha256.as_str())));
     assert!(saved.len() == 2 && saved.contains_key(&part), "the part is named by its lockfile: {:?}", saved.keys());
 
     let has = "cd ~/.cargo && test -f registry/cache/r/one-1.0.0.crate && test -f registry/index/r/i && test -f git/db/d/o \
@@ -2312,9 +2313,25 @@ async fn mek_job_keeps_mains_crates_and_a_pull_request_only_reads_them() {
     let log = run(job("aaaaaae5", false, refuses, "true"), None).await;
     assert!(log.contains("once more, without the restored crates"), "{log}");
 
+    // Another archive, whole and of the same length: only its SHA-256 tells, and nothing of it is used.
+    let other = manifest.replace(&sha256, &lock_digest(b"another"));
+    mek_core::clock::lock(&objects).insert("main.manifest".to_owned(), other.into());
+    let log = run(job("aaaaaae6", false, "test ! -e ~/.cargo/registry/cache/r/one-1.0.0.crate", "true"), None).await;
+    assert!(log.contains("part 0 hasn't the manifest's SHA-256") && !log.contains("once more"), "{log}");
+    mek_core::clock::lock(&objects).insert("main.manifest".to_owned(), manifest.into());
+
     mek_core::clock::lock(&objects).insert(part, bytes::Bytes::from_static(b"half"));
     let log = run(job("aaaaaae4", false, "mkdir -p ~/.cargo/registry/cache/r", "true"), None).await;
     assert!(log.contains("cache level 0: ") && !log.contains("cache saved"), "{log}");
+
+    // A store that fails at the part leaves no manifest that names one: main would take it for whole and never store again.
+    let mut fails = job("aaaaaae7", true, fetch, "true");
+    let put = fails.fetch.cache.as_mut().and_then(|cache| cache.put.as_mut()).expect("main writes");
+    put.parts.iter_mut().for_each(|part| *part = server.url("http", "/no-bucket/part"));
+    let log = run(fails, None).await;
+    assert!(log.contains("cache not saved"), "{log}");
+    let manifest = String::from_utf8_lossy(&mek_core::clock::lock(&objects)["main.manifest"]).into_owned();
+    assert_eq!(manifest_lock(&manifest), None, "{manifest}");
     server.shutdown().await;
 }
 

@@ -77,6 +77,7 @@ pub(crate) fn why_unreachable(error: &mek_client::Error) -> String {
         // Its own text can hold the URL, and a log's URL is a password for that log.
         mek_client::Error::Url(..) => "not a URL".to_owned(),
         mek_client::Error::Request(e) => std::error::Error::source(e).map_or_else(|| "no connection".to_owned(), ToString::to_string),
+        mek_client::Error::Dial(e) => why_unreachable(e),
         other => other.to_string(),
     }
 }
