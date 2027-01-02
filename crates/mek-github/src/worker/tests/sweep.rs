@@ -213,6 +213,15 @@ fn a_resumed_run_keeps_its_machine() {
         assert_eq!(w.closed(&booking).await, Some(ten_minutes()));
     });
     assert!(posted_in(&github, VERDICT).last().expect("a verdict").starts_with("completed success "));
+    // Ten minutes before the restart; the worker's clock stands still after it.
+    let listed = w.runs.recent(None).now_or_never().expect("in memory").expect("the runs");
+    let value = &listed[0].jobs[0].0.answer.as_ref().expect("an answer").value;
+    assert_eq!(
+        (&value["timing"]["report_ms"], &value["timing"]["taken_over"]),
+        (&serde_json::json!(600_000), &serde_json::json!("booked"))
+    );
+    let timing = listed[0].run.timing.as_ref().expect("the run's timing");
+    assert_eq!((timing.run_ms, timing.computed_ms, timing.push_to_verdict_ms), (600_000, 600_000, None), "from its start, not the restart");
 }
 
 /// mek stops while a merge group's machine works. No look goes on with the group's run, so the next start ends it, stops

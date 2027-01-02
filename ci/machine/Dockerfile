@@ -6,7 +6,7 @@
 ARG MEK_FROM=build
 
 # The same stage as in ci/Dockerfile, which says why: a deploy compiles mek once for both images.
-FROM rust:1.100.1-slim-bookworm AS build
+FROM rust:1.101.0-slim-bookworm AS build
 ARG PROFILE=dist
 ARG FEATURES=full
 WORKDIR /src

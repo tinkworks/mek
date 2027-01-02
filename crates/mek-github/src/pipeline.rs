@@ -28,7 +28,7 @@ use mek_core::packages::Package;
 use mek_core::shell_inputs;
 use mek_core::span;
 use mek_machines::Size;
-use mek_machines::dispatch::Done;
+use mek_machines::dispatch::{self, Done, TakenOver};
 use mek_machines::fetch;
 use mek_machines::job::{self as machine, Handoff, Spec, Splitting};
 use mek_machines::provider::{Pool, Wait};
@@ -397,37 +397,37 @@ pub(crate) fn run_verdict_with_jobs(run: &Run, jobs: &[Job], note: Option<&str>)
     verdict
 }
 
-/// How long a machine job took this run, start to settle, for the verdict's table: the job's own section can be cut
-/// past GitHub's limit, the table never is. `None` for a job with no machine timing or an answer from elsewhere.
-fn job_time(job: &Job) -> Option<String> {
-    if job.source() != Source::Mek {
-        return None;
-    }
-    let timing = job.answer.as_ref()?.value.get("timing")?;
-    let ms = ["start_ms", "report_ms", "settle_ms"].iter().try_fold(0u64, |sum, key| sum.checked_add(timing.get(key)?.as_u64()?))?;
-    Some(format!("{}.{:02} s", ms / 1000, ms % 1000 / 10))
+/// A time as the checks show it.
+fn secs(ms: u64) -> String {
+    format!("{}.{:02} s", ms / 1000, ms % 1000 / 10)
 }
 
-/// Where a machine job's time went this run, as its check's `Time:` line says, read back from its answer: for
-/// the runs page, which shows it for a job that passed as for one that failed. Only what the answer's `timing`
-/// and `phases` hold, the same numbers as that line without the provider's calls by kind. `None` for a job with
-/// no machine timing, an answer from elsewhere or one kept from an earlier round (its time isn't this round's).
-pub fn job_time_line(job: &Job) -> Option<String> {
+/// The whole time of a machine job, start to settle: `at least` what is known of it, for one that was taken over from an
+/// earlier start of mek with nothing to say when it began.
+fn whole(timing: &dispatch::Timing) -> String {
+    let ms = timing.start_ms.saturating_add(timing.report_ms).saturating_add(timing.settle_ms);
+    let least = if timing.taken_over == Some(TakenOver::Unknown) { "at least " } else { "" };
+    format!("{least}{}", secs(ms))
+}
+
+/// The time of a machine job this run, read back from its answer, without the provider's calls by kind. `None` for a job
+/// with no machine timing or an answer from elsewhere.
+///
+/// A mek before 2027-01-02 stored the time of a job it took over as if the job began then. The machine's phases show it
+/// where they are longer than that: such an answer reads as [`TakenOver::Unknown`].
+fn kept_time(job: &Job) -> Option<(dispatch::Timing, Option<machine::Phases>)> {
     if job.source() != Source::Mek {
         return None;
     }
-    let answer = job.answer.as_ref()?;
-    if answer.summary.starts_with(KEPT) {
-        return None;
-    }
-    let value = &answer.value;
+    let value = &job.answer.as_ref()?.value;
     let number = |from: &Value, key: &str| from.get(key)?.as_u64();
     let timing = value.get("timing")?;
-    let timing = mek_machines::dispatch::Timing {
+    let mut timing = dispatch::Timing {
         start_ms: number(timing, "start_ms")?,
         start_steps: String::new(),
         report_ms: number(timing, "report_ms")?,
         settle_ms: number(timing, "settle_ms")?,
+        taken_over: timing.get("taken_over").and_then(|t| serde_json::from_value(t.clone()).ok()),
     };
     let phases = value.get("phases").filter(|p| p.is_object()).map(|p| {
         let ms = |key| number(p, key).unwrap_or(0);
@@ -442,6 +442,27 @@ pub fn job_time_line(job: &Job) -> Option<String> {
             ..machine::Phases::default()
         }
     });
+    let on_machine = phases.as_ref().map_or(0, machine::Phases::on_machine_ms);
+    if timing.taken_over.is_none() && on_machine > timing.start_ms.saturating_add(timing.report_ms) {
+        (timing.start_ms, timing.report_ms, timing.taken_over) = (0, on_machine, Some(TakenOver::Unknown));
+    }
+    Some((timing, phases))
+}
+
+/// How long a machine job took this run, start to settle, for the verdict's table: the job's own section can be cut
+/// past GitHub's limit, the table never is. `None` as for `kept_time`.
+fn job_time(job: &Job) -> Option<String> {
+    kept_time(job).map(|(timing, _)| whole(&timing))
+}
+
+/// Where a machine job's time went this run, as its check's `Time:` line says, read back from its answer: for
+/// the runs page, which shows it for a job that passed as for one that failed. `None` as for the table, and for an
+/// answer kept from an earlier round (its time isn't this round's).
+pub fn job_time_line(job: &Job) -> Option<String> {
+    if job.answer.as_ref()?.summary.starts_with(KEPT) {
+        return None;
+    }
+    let (timing, phases) = kept_time(job)?;
     Some(time_line(&timing, phases.as_ref()))
 }
 
@@ -1164,7 +1185,7 @@ fn machine_answer(done: &Done, wrote: Option<Masked>) -> Result<Answer, mek_runs
             "spec_ms": phases.spec_ms, "fetch_ms": phases.fetch_ms, "source_ms": phases.source_ms, "ready_ms": phases.ready_ms,
             "run_ms": phases.run_ms, "publish_ms": phases.publish_ms, "slot": phases.slot,
         },
-        "timing": {"start_ms": done.timing.start_ms, "report_ms": done.timing.report_ms, "settle_ms": done.timing.settle_ms},
+        "timing": {"start_ms": done.timing.start_ms, "report_ms": done.timing.report_ms, "settle_ms": done.timing.settle_ms, "taken_over": done.timing.taken_over},
         "cents": done.cost.0,
         "machine": done.machine.0,
         MASKED: true,
@@ -1177,14 +1198,18 @@ fn machine_answer(done: &Done, wrote: Option<Masked>) -> Result<Answer, mek_runs
 
 /// Where a machine job's time went, from its dispatch to its answer, as one line of its check: mek's calls,
 /// then the machine's phases. What the machine reports leaves its boot and the report's way back, which is
-/// the rest of `report_ms`.
-pub(crate) fn time_line(timing: &mek_machines::dispatch::Timing, phases: Option<&machine::Phases>) -> String {
-    let secs = |ms: u64| format!("{}.{:02} s", ms / 1000, ms % 1000 / 10);
+/// the rest of `report_ms`. The start of a job that was taken over from an earlier start of mek is in that rest too, or
+/// isn't known.
+pub(crate) fn time_line(timing: &dispatch::Timing, phases: Option<&machine::Phases>) -> String {
     let steps = if timing.start_steps.is_empty() { String::new() } else { format!(" ({})", timing.start_steps) };
-    let mut parts = vec![format!("start {}{steps}", secs(timing.start_ms))];
+    let rest = timing.report_ms.saturating_sub(phases.map_or(0, machine::Phases::on_machine_ms));
+    let after = if phases.is_some() { "boot and report" } else { "waiting" };
+    let mut parts = match timing.taken_over {
+        None => vec![format!("start {}{steps}", secs(timing.start_ms)), format!("{after} {}", secs(rest))],
+        Some(TakenOver::Booked) => vec![format!("start, {after} {} (an earlier attempt began it)", secs(rest))],
+        Some(TakenOver::Unknown) => vec![format!("start, {after} at least {} (an earlier attempt began it)", secs(rest))],
+    };
     if let Some(p) = phases {
-        let on_machine = p.spec_ms.saturating_add(p.fetch_ms).saturating_add(p.run_ms).saturating_add(p.publish_ms);
-        parts.push(format!("boot and report {}", secs(timing.report_ms.saturating_sub(on_machine))));
         parts.push(format!("spec {}", secs(p.spec_ms)));
         parts.push(format!("source {}", secs(p.source_ms)));
         parts.push(format!("ready {}", secs(p.ready_ms)));
@@ -1194,16 +1219,13 @@ pub(crate) fn time_line(timing: &mek_machines::dispatch::Timing, phases: Option<
         if p.publish_ms > 0 {
             parts.push(format!("publish {}", secs(p.publish_ms)));
         }
-    } else {
-        parts.push(format!("waiting {}", secs(timing.report_ms)));
     }
     // An answer that didn't wait for it has none (#408).
     if timing.settle_ms > 0 {
         parts.push(format!("settle {}", secs(timing.settle_ms)));
     }
-    let total = timing.start_ms.saturating_add(timing.report_ms).saturating_add(timing.settle_ms);
     let slot = phases.and_then(|p| p.slot).map_or_default(|s| format!(" {}", on_slot(&s)));
-    format!("Time: {} in all: {}.{slot}", secs(total), parts.join(", "))
+    format!("Time: {} in all: {}.{slot}", whole(timing), parts.join(", "))
 }
 
 /// What a job found on its warm slot, which explains its command's time: after the `Time:` line, on the same one.
@@ -2028,8 +2050,13 @@ impl Context<'_> {
     /// The answer to a wait on a machine job whose machine has reported (or failed), as [`Self::wait`] gives it.
     async fn machine_done(&self, id: JobId, started: Instant, done: Result<Done, String>, ran: &mut Ran) -> Result<Value, String> {
         let Some(job) = ran.jobs.get(&id).cloned() else { return Err(MEK_FAILED.to_owned()) };
+        // What a job that was taken over took before this start of mek waited for it.
+        let taken = done.as_ref().ok().filter(|done| done.timing.taken_over.is_some()).map(|done| done.timing.report_ms);
+        let waited = self.clock.now().saturating_duration_since(started).as_millis();
+        let unseen = taken.map_or(0, |ms| i64::try_from(u128::from(ms).saturating_sub(waited)).unwrap_or(i64::MAX));
         let answer = self.machine_answered(&job, done).await;
         self.count(started, ran);
+        ran.computed_ms = ran.computed_ms.saturating_add(unseen);
         match self.conclude(&job, answer, ran).await {
             Some(value) => value,
             None => self.wait(Some(id), ran).await,
@@ -3723,11 +3750,12 @@ mod tests {
 
     #[test]
     fn a_machine_jobs_time_line_attributes_every_millisecond() {
-        let timing = mek_machines::dispatch::Timing {
+        let timing = dispatch::Timing {
             start_ms: 1_234,
             start_steps: "get 0.12 s, update 0.40 s, start 0.70 s".to_owned(),
             report_ms: 6_000,
             settle_ms: 310,
+            taken_over: None,
         };
         let phases =
             machine::Phases { spec_ms: 120, fetch_ms: 3_000, source_ms: 2_100, ready_ms: 400, run_ms: 610, ..machine::Phases::default() };
@@ -3736,13 +3764,53 @@ mod tests {
             "Time: 7.54 s in all: start 1.23 s (get 0.12 s, update 0.40 s, start 0.70 s), boot and report 2.27 s, spec 0.12 s, source 2.10 s, ready 0.40 s, \
              fetch phase 0.50 s, command 0.61 s, settle 0.31 s."
         );
-        let bare = mek_machines::dispatch::Timing { start_steps: String::new(), ..timing };
+        let bare = dispatch::Timing { start_steps: String::new(), ..timing };
         assert_eq!(time_line(&bare, None), "Time: 7.54 s in all: start 1.23 s, waiting 6.00 s, settle 0.31 s.");
+    }
+
+    /// tinkworks/erk#227, 2027-01-02 00:54 UTC: a deploy in the middle of a job of 33.6 s, and its check said 1.91 s.
+    #[test]
+    fn a_job_taken_over_from_an_earlier_mek_says_what_is_known_of_its_time() {
+        use TakenOver::{Booked, Unknown};
+        let phases = json!({"spec_ms": 100, "fetch_ms": 4_000, "source_ms": 500, "ready_ms": 100, "run_ms": 22_900});
+        let job = |timing: Value| {
+            let value = json!({"timing": timing, "phases": phases});
+            Job {
+                id: 1,
+                function: "lint".to_owned(),
+                arguments: json!([]),
+                machine: true,
+                inputs: None,
+                attempt: 1,
+                answer: Some(Answer::new(Outcome::Passed, value, "Fine.").expect("an answer")),
+                answer_from: None,
+                local_from: None,
+                taken_back: false,
+            }
+        };
+        let phase = "spec 0.10 s, source 0.50 s, ready 0.10 s, fetch phase 3.40 s, command 22.90 s.";
+        let known = job(json!({"start_ms": 0, "report_ms": 33_600, "settle_ms": 0, "taken_over": Booked}));
+        assert_eq!(job_time(&known).as_deref(), Some("33.60 s"));
+        let line = format!("Time: 33.60 s in all: start, boot and report 6.60 s (an earlier attempt began it), {phase}");
+        assert_eq!(job_time_line(&known), Some(line));
+
+        let least = format!("Time: at least 27.00 s in all: start, boot and report at least 0.00 s (an earlier attempt began it), {phase}");
+        for unknown in [
+            json!({"start_ms": 0, "report_ms": 27_000, "settle_ms": 0, "taken_over": Unknown}),
+            // As the mek before stored it.
+            json!({"start_ms": 0, "report_ms": 1_910, "settle_ms": 0}),
+        ] {
+            let unknown = job(unknown);
+            assert_eq!(job_time(&unknown).as_deref(), Some("at least 27.00 s"));
+            assert_eq!(job_time_line(&unknown).as_ref(), Some(&least));
+        }
+        let whole = job(json!({"start_ms": 1_000, "report_ms": 30_000, "settle_ms": 0, "taken_over": null}));
+        assert!(job_time_line(&whole).is_some_and(|line| line.starts_with("Time: 31.00 s in all: start 1.00 s, boot and report 3.00 s, ")));
     }
 
     #[test]
     fn a_job_on_a_slot_says_how_warm_it_was() {
-        let timing = mek_machines::dispatch::Timing { start_ms: 1_000, start_steps: String::new(), report_ms: 2_000, settle_ms: 0 };
+        let timing = dispatch::Timing { start_ms: 1_000, start_steps: String::new(), report_ms: 2_000, ..Default::default() };
         let of = |slot| time_line(&timing, Some(&machine::Phases { slot, ..machine::Phases::default() }));
         let slot = machine::OnSlot {
             n: Some(3),
@@ -3770,7 +3838,7 @@ mod tests {
     /// A build that puts its archive (#407) says how long that took, and the time line still adds up.
     #[test]
     fn a_build_that_puts_a_file_says_how_long_it_took() {
-        let timing = mek_machines::dispatch::Timing { start_ms: 1_000, start_steps: String::new(), report_ms: 10_000, settle_ms: 500 };
+        let timing = dispatch::Timing { start_ms: 1_000, start_steps: String::new(), report_ms: 10_000, settle_ms: 500, taken_over: None };
         let phases = machine::Phases { fetch_ms: 2_000, run_ms: 6_000, publish_ms: 1_500, ..machine::Phases::default() };
         let line = time_line(&timing, Some(&phases));
         assert!(line.contains("command 6.00 s, publish 1.50 s, settle 0.50 s"), "{line}");
@@ -3788,7 +3856,7 @@ mod tests {
             dropped: 0,
             cost: mek_machines::Cents(3),
             over,
-            timing: mek_machines::dispatch::Timing::default(),
+            timing: dispatch::Timing::default(),
         };
         let over = mek_machines::Over {
             month: mek_machines::Month { year: 2026, month: 12 },
@@ -3812,7 +3880,7 @@ mod tests {
             dropped: 0,
             cost: mek_machines::Cents(3),
             over: None,
-            timing: mek_machines::dispatch::Timing::default(),
+            timing: dispatch::Timing::default(),
         };
         let summary = answered(&done).expect("an answer").summary;
         let from = summary.find("`````\n").expect("a fence longer than the log's longest run");
@@ -3856,7 +3924,7 @@ mod tests {
             dropped,
             cost: mek_machines::Cents(3),
             over: None,
-            timing: mek_machines::dispatch::Timing::default(),
+            timing: dispatch::Timing::default(),
         }
     }
 

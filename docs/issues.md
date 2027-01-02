@@ -1,0 +1,290 @@
+# Issues and requests: how mek stores them
+
+The owner's decision (2027-01-01): mek keeps its own issues, in its own store. Syncing with GitHub both ways
+stays planned at very low priority; nothing here waits for it or depends on it. GitHub's
+items and mek's are numbered apart: GitHub's issues and pull requests are `gh-12` in mek, and mek's own issues and
+change requests have normal numbers.
+
+The owner accepted this design on 2027-01-01. What is built is in [Built](#built), and the rest is in the order of
+[Next](#next). A choice marked "mek's addition" is part of the design but wasn't put to the owner by itself.
+
+## Two stores
+
+| | Issues | Requests |
+| --- | --- | --- |
+| Written by | people from `vetted` up, and agents under a grant | anyone, with no role |
+| Read by | those who may read the repository's issues, and their agents | people with `maintain` or `admin`; never an agent |
+| Kept | for as long as the repository | until someone deletes them: a maintainer, or who sent them |
+| Tables | `mek_issue` (GitHub's), `mek_native_issue` (mek's) and those beside them | `mek_stranger_request` |
+
+No key, view or query joins them. An issue that came from a request doesn't name it: only the request's row
+says which issue it became, so nothing an agent can read leads to a stranger's words.
+
+## GitHub's issues beside mek's
+
+A repository can have both at once, so mek's own issues wait for no move: the first one is opened as 1 while
+GitHub's are still imported.
+
+- **mek's own** are written only in mek. No import touches their table.
+- **GitHub's** keep coming in, and mek never changes their GitHub fields, as now. mek's own fields (blockers,
+  route, decisions) can be set on them.
+
+The owner decides for each repository when it stops following GitHub's issues, mek's own first. Nothing stops by
+itself. The repository's owner does it, as an entry in the action log:
+
+1. The import runs to its end, with comments, milestones, sub-issues and blockers.
+2. In one transaction, `follows_github` becomes false and the import's cursor is closed. From then on `gh-12` is
+   edited in mek like any other issue, and is still `gh-12`.
+3. GitHub's issues are left as they are. The owner can turn them off there, so that nobody writes where
+   nobody reads.
+
+Following again is the undo. An imported issue or comment is kept as it was last imported (`imported`) at the first
+change in mek of anything that came from GitHub: text, state, labels, milestone or a link GitHub set. In one
+transaction, following again saves mek's text in `mek_issue_text`, puts each imported row back with its labels, links,
+author's association and change time, empties `outside`, `accepted` and `imported`, and resumes the import where it
+stopped, so GitHub's text and state win. Comments written in mek stay as they are. Nothing in mek is written to GitHub.
+Stopping once more doesn't bring mek's edits back: they are in the history. `mek issue export` gives every issue in
+GitHub's shape.
+
+While a repository follows GitHub, mek refuses to change what came from there, and to undo such a change made earlier,
+and every import empties `outside`.
+
+**Rolling back mek.** A version that doesn't know `follows_github` would import over mek's edits of `gh-12`. So the
+check in the import ships in a deploy of its own, before any version that can stop following.
+
+## Numbers
+
+The owner's decision (2027-01-01): `gh-12` for GitHub's issues and pull requests, and normal numbers for mek's own
+issues, change requests (CRs) and the like. mek's issues and CRs share one sequence, as GitHub's issues and pull
+requests do: `#12` in mek is always one thing, and a list of issues alone, or of CRs alone, has gaps.
+
+| | GitHub's | mek's |
+| --- | --- | --- |
+| Shown as | `gh-12` | `12` |
+| Given to | its issues and its pull requests | its issues, its CRs and the like |
+| Given by | GitHub, as imported | mek: 1, 2, 3 and on |
+
+And with them:
+
+- **Each repository counts for itself.** An item keeps its number for good, and a deleted one's isn't used again.
+- **A bare `#12` means what it meant where it was written**: mek's in text written in mek; GitHub's in the
+  text of every `gh-` item, also once it is edited in mek, and in commits made while the repository's code was on
+  GitHub, also once it has moved.
+- **Where GitHub shows the text, mek's item is named by its full address**, never by a number: GitHub would link
+  `#12` to its own. In Markdown the link's text is the item's title; a commit message, which GitHub shows as it
+  is, has the bare address. mek writes these itself, and reads them to know which change names an issue.
+  A title is escaped. It is left out where people who may not read the item would see it, and while it is
+  outside text that nobody accepted: agents read what GitHub shows.
+- **Addresses tell the two apart as well**: GitHub's are `/app/o/r/issues/gh-12` and `/app/o/r/pulls/gh-12`, and
+  mek's `/app/o/r/issues/12` and `/app/o/r/crs/12`, each of which leads to the other when 12 is the other kind.
+- **Links already in use** have the bare number and mean GitHub's: the app has served `/app/o/r/issues/12` and
+  `/app/o/r/pulls/12` so far. From step 3 below mek writes only the new ones, and an old one leads to `gh-12` for as
+  long as mek has no item 12 of its own. After that `/issues/12` opens mek's, with a link to `gh-12` if there is
+  one. `/pulls/12` and everything under it always lead to `gh-12`: mek's CRs are never under `/pulls/`. A saved
+  `/milestones/3` is treated as `/issues/12` is.
+- **Milestones** have numbers of their own, on GitHub and in mek, so they are never named by number alone: "milestone
+  `gh-3`" is GitHub's and "milestone 3" mek's, at `/app/o/r/milestones/gh-3` and `/milestones/3`.
+
+## Tables
+
+Each row starts with `tenant` and `repository`, and a write holds the repository's advisory lock, as
+`mek_agent_event` does. Text from people is `text`, never `jsonb`, which refuses a NUL.
+
+| Table | One row per | Holds |
+| --- | --- | --- |
+| `mek_issue` (built) | GitHub issue | the issue in GitHub's shape, state, when it changed; new: `revision`, `accepted`, and `outside` and `imported`, both empty until it is edited in mek |
+| `mek_native_issue` | issue of mek's own | the same columns as `mek_issue`, its author's mek account, and `outside` |
+| `mek_issue_home` | repository | the next number, for issues and CRs alike, `follows_github`, when that stopped, when its issues close |
+| `mek_issue_comment` | comment | number, author, body, times, `revision`, `accepted`; `outside`; if imported, GitHub's id, `author_association` and `imported`, and `outside` is empty until it is edited in mek |
+| `mek_issue_text` | replaced title or body | the text before an edit, by revision, with its `outside` and `accepted` |
+| `mek_issue_link` | link | `parent` or `blocked_by`, the other issue, in any repository of the tenant, and whether GitHub or mek set it |
+| `mek_issue_label` | label of an issue | its name, for filtering |
+| `mek_label`, `mek_milestone` | label, milestone | name, color, description; title, description, state, due date |
+| `mek_issue_check` | acceptance check | the job that must pass on main, and the commit and run where it last did |
+
+- **mek's own in a table of their own.** `mek_issue`'s key is the number alone, and the version before writes by
+  that key: with both series in it, its import would put GitHub's issue 12 over mek's 12.
+- **Every table beside them names the series**, `gh` or `mek`, with the number. So do the routes, the
+  `before` that pages a list of both, and the CLI.
+- **The shape stays GitHub's**, for imported and new issues alike. One reader serves both tables, the app's
+  screens show both, and an export is the rows as they are, each series in a file of its own.
+- **`revision`** goes up with each edit. A write names the revision it read and is refused if another came
+  first, as `Store::set_own` already does.
+- **Links in a table**, not in `own`, because "ready" and "what does this block" ask from both ends. For one
+  release both are written, so the version before still reads its own. There `#12` means GitHub's, as it does today;
+  a link to an issue of mek's own is written only to the table, and only after that release. An import adds and removes only the links
+  GitHub set, and doesn't copy them to `own`.
+- **Claims aren't stored again.** `mek_agent_claim` will hold `gh-42` or `42` with its time limit. Today's name,
+  `issue-42`, means GitHub's: the server reads it as `gh-42`, so that two agents can't hold one issue by two names.
+  `pull-42`, in the events of reviews, stays GitHub's too. "Ready" is open, with every blocker closed and no claim in force.
+- **History is the action log.** Each write adds its `mek_action` row in the same transaction: who, for whom,
+  under which grant, and how to undo it. An undo holds 4,096 bytes and a body more, so a text edit's undo names
+  a revision in `mek_issue_text`.
+- **Text is checked as it is written**: cleaned by `mek_core::text`, refused if erk finds a secret, and at most
+  65,536 characters, GitHub's own limit. Imported text is kept as GitHub has it and cleaned when shown.
+
+## Whose words an agent reads
+
+"Outside reports arrive as untrusted until a maintainer accepts them."
+
+- **Text imported from GitHub** is judged at each read, by what GitHub says its author is to the repository
+  (`author_association`): anything but owner, member or collaborator is outside. That value is stored in the same
+  row and the same write as the text, a comment's with the comment, so a read never asks GitHub. While GitHub
+  can't be reached nothing new arrives, and a missing or unknown value counts as outside. Every version stores
+  it, so a rollback can't leave a wrong answer behind.
+- **Text written in mek** is judged at each write, which sets `outside`: true when its writer is below `vetted` then,
+  and also when the text before it was outside and not accepted. So a maintainer's small fix in a stranger's text
+  doesn't make the rest trusted. The column's default is true. On an imported issue or comment that is later edited
+  in mek, `outside` replaces GitHub's word, which describes the old text.
+- **A maintainer accepts exactly what they saw.** Accepting sends a digest of the full title and the full body, each
+  hashed as a field of its own, and is refused when either has changed since or was shown cut. It is kept in
+  `accepted` and compared at each read, so a changed text is outside again. A new label changes nothing.
+- **Editing isn't accepting.** When a maintainer edits outside text that nobody accepted, the result stays outside until
+  it is accepted; the form offers "Save and accept" beside "Save". Each text in `mek_issue_text` is kept with whether
+  it was outside and what was accepted, and an undo brings that back with it.
+- Until then an agent gets the number, state, author and the fact that it is outside, never the title, the body or
+  the labels' text. This holds for every answer an agent can get: lists, links, milestones, search and exports too.
+  Replaced text (`mek_issue_text`) is for people only, accepted or not. People see outside text, marked.
+- Accepted text is still data: it keeps the `_untrusted` field that `mek mcp` puts on every answer.
+
+## Closing
+
+"Closed when the change that names it lands, or closed only when its acceptance checks pass on main", per
+repository and per issue. A landing and a finished run on main are events mek already handles, so closing needs
+no timer. An issue that names checks closes once each has passed on main at or after the landing; if main had no
+run of one, the issue stays open and says which it waits for.
+
+## Requests
+
+`mek_stranger_request` ([requests.md](requests.md)) gets these columns:
+
+| Column | For |
+| --- | --- |
+| `sender_account`, `sender_github` | the mek account (`ON DELETE CASCADE`, behind the ordinary deletion below, for a version that doesn't know the column) or the GitHub id that sent it, once strangers can sign in; both empty means anonymous |
+| `state` | `new`, `declined` or `became_issue` |
+| `decided_by`, `decided_ms` | the maintainer, and when |
+| `issue` | the number of the mek issue it became |
+| `removal_key` | a digest of the key its sender can remove it with |
+| `delete_action`, `delete_due_ms` | while its deletion waits: the action log's entry, and when the wait ends |
+
+**From a request to an issue.** A maintainer writes the issue in their own words, with the request beside the
+form. The form starts empty and mek copies nothing: the author is the maintainer, so agents may read it. That is
+the one way across, and only a person has it; the e2e test that asks every route with every agent token for a
+request's text gets this case too.
+
+**A reply** is a row of its own in a `mek_stranger_reply` table, read only by the sender and maintainers. It needs
+a signed-in sender.
+
+**Kept until deleted.** The owner's decision (2027-01-01): a request is kept "until you delete it". Nothing expires, and mek
+never drops a kept one to make room. The owner also decided that a maintainer's deletion has a short wait that can be skipped, and that a
+sender's own takes effect at once. The rest of this section, such as the limits and the ways to delete, is mek's addition.
+
+**When there is no room.** The limits keep strangers from filling the store:
+
+| Limit | Past it |
+| --- | --- |
+| a title of 200 characters and a body of 4,000 | 400, as now |
+| 1,000 kept requests in a repository, 3,000 in a tenant | 429 `full`: "There is no room for more requests here until some are deleted. Yours wasn't kept." |
+| 20 from one client to one repository in 30 days, 100 from its network; counted in memory, so from zero after a restart | 429 `too_many`: "This repository has had too many requests from your address or network. This one wasn't kept: try again in some weeks." |
+
+- At 4 bytes a character, the most UTF-8 uses, a tenant's 3,000 requests are at most about 50 MB of text.
+- Today the third one answers as if the request was kept. That ends: who sends one learns that it wasn't. The price
+  is that a patient stranger can tell which repositories mek serves, as `full` already does.
+- Decided requests count too, until they are deleted. Maintainers see how many are kept of how many, and a warning
+  from 80% on. It is worked out when they look, never on a timer.
+
+**Deleting.** A maintainer deletes one request, those they picked, all declined ones, all older than a date, all from one
+signed-in sender, or all of a repository's. Anonymous requests have no sender to go by, and mek stores no address, so
+those are picked by hand or by date.
+
+- Every deletion is asked a second time, with the number, and covers exactly the requests counted then: one that
+  arrives in between stays.
+- **Then it waits 7 days**, and until they are over a maintainer can take it back. The question says so. An admin can
+  skip the wait when the text must go now. The length is mek's pick and can be configured; the owner said "short".
+- **While it waits** the request is in no list. Only the maintainers see it, in a view of waiting deletions, because they
+  may take it back. Agents never see a request, waiting or not. It still counts towards the limits, as its text is
+  still stored: room comes when the wait ends or is skipped.
+- **When the wait is over** it can't be taken back and nobody sees it. The row itself goes at the next read or write of any
+  request in mek, which first clears everything that is due, in every tenant. No timer does it, as that would wake the
+  database. So with no such read or write, the text can stay in the database for longer than 7 days, out of reach of every
+  route. A skipped wait removes the rows at once.
+- This is a fourth exception to "as reversible as possible" ([platform.md](platform.md)), approved by the owner. It has
+  the steps the action log already has for those: asked, confirmed, then skipped, taken back or completed. Completing
+  is recorded with the removal, for the person who confirmed.
+- The rows are deleted, replies with them, in one transaction. The action log says who deleted, when and how many. For
+  a sender's own deletion it says only that the sender did it, which needs a new kind of entry: an actor without a
+  name, and no wait. The ids of what was removed are in a table of their own, `mek_request_deleted`. Neither has a word
+  of a request, and neither does mek's own log.
+- Once the rows are gone, no answer of mek has the text. The database's provider can still restore an earlier state for as long as
+  its history goes back, and `docs/hosting.md` is to say how long that is. After such a restore the ids in
+  `mek_request_deleted`, saved before restoring, are deleted again before mek serves, and the
+  counter for new ids is moved past the highest of them, so that none is used twice.
+- An issue that came from it stays: it is the maintainer's own words. Names or details of the sender that the
+  maintainer wrote into it are theirs to remove, and removing them takes them out of `mek_issue_text` as well.
+
+**A sender's own request.** Who sent a request may have it removed, whatever a maintainer decided on it, without
+giving a reason. It goes at once, also when a maintainer's deletion of it is still waiting:
+
+- **Signed in**, they see their requests and delete them, one or all. Everything kept for an
+  account goes when the account is deleted ([accounts.md](accounts.md)), and so do these, in the same transaction and
+  with their ids recorded.
+- **Anonymous**, they get a key with the answer to sending, shown once. Whoever has the key can delete that request
+  and do nothing else. mek stores only the key's digest. Every 202 has a key, also where nothing was kept, and
+  using a key always gets the same answer, so neither tells what mek keeps.
+- **Without the key**, they ask the repository's maintainers, or who runs mek, and say what the request said. That is
+  also the way for a person whom somebody else's request is about.
+
+A repository that is removed takes its requests with it when it is purged, and its export leaves them out.
+
+## Who may do what
+
+| Action | Least level |
+| --- | --- |
+| send a request, delete one's own | stranger |
+| open an issue, comment, edit one's own text | vetted |
+| label, assign, link, close, reopen | collaborator |
+| accept outside text, decide or delete requests, edit another's text | maintainer |
+| skip the wait of a deletion | admin |
+| stop following GitHub's issues, follow them again | the repository's owner |
+
+An agent may do what its grant names, never more than its person, and never the last three rows. Until mek has
+per-repository readers, every route is for admins signed in through Cloudflare Access, as now.
+
+## Built
+
+- The issue store with GitHub's issues and mek's own fields (`crates/mek-issues`, migration `000041_issues`), its
+  import and its two routes.
+- Requests: sending, limits and the maintainers' route ([requests.md](requests.md)).
+- Agents' claims and events (`crates/mek-agents`, migration `000038_agents`).
+
+## Next
+
+One pull request each, in this order. Each works without the ones after it.
+
+1. Requests that never expire, and both refusals. Live before 2027-01-17: the version that runs today deletes a request
+   older than 30 days when the tenant's next one is kept, and the oldest can be from 2026-12-18.
+   - Its migration adds a trigger that skips every deletion whose transaction hasn't set `mek.delete_requests`, which
+     only step 2 does. So a rollback keeps the old requests. The old version doesn't show them, but counts them, so it
+     can answer `full` while it shows few.
+   - The down migration drops the trigger and its function. So does the step that adds `sender_account`, as the
+     version before it no longer deletes anything by age.
+2. The maintainers' route, paged, so that every kept request can be read, and deleting one, those picked, those older
+   than a date, or all, with the wait. Right after step 1: until then a full repository stays full.
+3. `gh-12` for GitHub's issues and pull requests, and its milestones, in the CLI, the routes, the app's addresses,
+   agents' claims and the `/runs/` page. The app's screens have it already for issues and pull requests.
+4. `mek_issue_home`, and an import that leaves alone a repository that stopped following. Deployed before step 9.
+5. Writes to mek's own fields (blockers, route, decisions), with links in their table.
+6. Working out who is outside, and accepting, in the routes, and `mek issue list` and `view` in the CLI and MCP.
+7. Comments, labels, milestones, sub-issues and GitHub's blocked-by in the import and the store. Milestones are then
+   read from the store.
+8. mek's own issues: `mek_native_issue`, opening, editing and closing, with history and undo. mek's own
+   repository goes first.
+9. Stopping following GitHub's issues: the last import, edits of `gh-12`, the export.
+10. The "ready" view, acceptance checks and closing.
+11. Requests in the app, deciding them (and deleting all declined ones), from a request to an issue, and the key an
+    anonymous sender removes one with. Replies, a sender's own list and deleting by sender follow once strangers
+    sign in.
+
+**Very low priority: syncing both ways.** Nothing above rules it out: issues keep GitHub's shape, and imported
+issues and comments keep GitHub's ids. It would still need writes to GitHub, a rule for two edits of one field,
+and a record of which `gh-` number each of mek's issues has there.
