@@ -331,13 +331,6 @@ pub(super) const REPO_ORG: Operation = op(
 );
 pub(super) const REPO_RESTORE: Operation =
     op(("repo", "restore"), person(None), "Restore an archived repository within its 30 days.", &[], &["repository", "restoredAt"]);
-pub(super) const REPO_VIEW: Operation = op(
-    ("repo", "view"),
-    Safety::ReadOnly,
-    "A repository: main's health and who is fixing it, what needs you there, then its files and README.",
-    &[],
-    &["files", "main", "needsYou", "onIt", "readme"],
-);
 pub(super) const REVIEW_APPROVE: Operation = op(
     ("review", "approve"),
     person(None),
@@ -407,7 +400,6 @@ pub(super) fn on_github(command: (&str, &str)) -> Option<&'static str> {
         ("pr", "list") => "gh pr list",
         ("pr", "merge") => "gh pr merge",
         ("pr", "view") => "gh pr view",
-        ("repo", "view") => "gh repo view",
         ("review", "approve") => "gh pr review --approve",
         ("review", "comment") => "gh pr review --comment",
         ("review", "view") => "gh pr view --comments",

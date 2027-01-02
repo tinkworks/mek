@@ -41,7 +41,8 @@ stored by a mek before this is masked each time its summary is shown. A check al
 
 Two other texts are not masked. `mek box` output goes only to the developer who ran the command and to whoever holds
 `MEK_DAEMON_TOKEN`, and never enters a check: masking it would hide the developer's own output from
-them. What mek stores of it for the next mek is masked ([boxes.md](boxes.md#over-a-deploy)). An app session ([sessions.md](sessions.md)) holds no output: its strict format takes only the window's layout and
+them. What mek stores of it for the next mek is masked ([boxes.md](boxes.md#over-a-deploy)). A check's log that a deploy interrupts is stored
+encrypted instead, until the next mek takes it, and masked at the job's end as any ([hosting.md](hosting.md#handover)). An app session ([sessions.md](sessions.md)) holds no output: its strict format takes only the window's layout and
 app paths, and only its own person can read it.
 
 Masking took 5.9 ms for a log of 48 KiB, 126 ms for 1 MiB and 1.5 s for 8 MiB, the longest log mek keeps (2027-01-01,
@@ -153,12 +154,13 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   must have one is waiting for too.
 - **How warm was it:** one line of the job's log, `mek job: slot <n>:`, says what the job found
   (`apps/mek/src/cmd/job/slot.rs`): the slot's last job (its commit, its function and eight digits of its command's digest) and
-  its last one with this same command, each with how many files differ from this job's commit, and `cut off` when its
-  command didn't end; how many files the checkout rewrote; how long git took; what was dropped for room; the free space.
+  its last one with this same command (a filter aside) that ran to its end, each with how many files differ from this
+  job's commit, and `cut off` when the last job's command didn't end; how many files the checkout rewrote; how long git took; what was dropped for room; the free space.
   The numbers are at the end of the check's `Time:` line too (`Slot <n>: ...`). The checkout leaves the modification time
   of every file that is the same in the slot's last commit, whosever that was. One that went to another content and back
   gets a new time, and its crates are built again: with its old time cargo would take the build of the content in between
-  for its own. A lock that a machine stopped in the middle of a checkout left in `/cache/git` is removed first.
+  for its own. A lock that a machine stopped in the middle of a checkout left in `/cache/git` is removed first,
+  and a repository there that git still refuses is made again once.
 - **Incremental:** `mek job` sets `CARGO_INCREMENTAL=1` for a cargo command whose target directory is the slot's
   (a [runner's slot](runners.md) and a [box](boxes.md) too), unless the call says `incremental: false`, which is a
   kind of its own (`apps/mek/src/cmd/job/incremental.rs`). When the command fails on the kept state

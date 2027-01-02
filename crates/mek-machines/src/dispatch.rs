@@ -395,7 +395,7 @@ impl<P: List> Dispatcher<P> {
     /// Waits for the report of job `id` on `machine`, which an earlier attempt started and which works for it as of now:
     /// the seat is taken before anything else is waited for.
     async fn adopt(&self, id: String, machine: MachineId, request: Request, limit: Duration) -> Done {
-        let posted = self.board.post(Spec { id: id.clone(), ..request.spec });
+        let posted = self.board.post_again(Spec { id: id.clone(), ..request.spec });
         // A reused machine that asks again after the restart finds its job.
         self.board.seat(&machine.0, &id);
         let _ = self.bookings.placed(&id, &machine.0).await;
@@ -907,9 +907,10 @@ mod tests {
         while board.spec(&job).is_none() {
             tokio::task::yield_now().await;
         }
-        assert!(board.append(&job, b"tests\n"));
+        assert!(board.append(&job, b"half a line\ntests\n"));
         assert!(board.finish(&job, passed()));
         let done = run.await.expect("joined").expect("adopted");
+        assert_eq!(done.log, b"tests\n", "from the first whole line on, as the log's start is lost");
         assert_eq!((done.id.as_str(), done.report), (job.as_str(), Some(passed())));
         assert_eq!(w.provider.list().await.expect("list").len(), 1, "no second machine");
         assert!(w.bookings.get(&job).await.expect("store").expect("booked").closed);

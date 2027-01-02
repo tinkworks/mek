@@ -12,6 +12,7 @@ use mek_core::retry::Instant;
 
 mod amounts;
 mod crate_cache;
+mod group_reach;
 mod left_open;
 mod mask;
 mod merge_queue;
@@ -22,6 +23,7 @@ mod rune_lint;
 mod shared_level;
 mod shares;
 mod shell_inputs;
+mod side_by_side;
 mod split;
 mod sweep;
 mod together;
@@ -2449,6 +2451,8 @@ async fn a_merge_into_a_commit_off_the_target_is_not_tested() {
     app.work().await;
     assert!(app.worker.retry.sleeper().recorded().len() >= MERGE_POLLS as usize, "it waited for GitHub's merge");
     assert!(!app.named().contains(&"mek success".to_owned()), "{:?}", app.named());
+    let early = app.github.reads().iter().filter(|r| **r == format!("{}@{}", crate::pipeline::FILE, sha(9))).count();
+    assert_eq!(early, 4, "that merge's pipeline is read once an attempt, not on each poll");
 }
 
 /// The pin of a repository without a pipeline: even with GitHub's merge made, the one check on `Cargo.lock`,

@@ -361,7 +361,7 @@ pub static OPERATIONS: &[Operation] = &[
     forge::REPO_EXPORT,
     forge::REPO_ORG,
     forge::REPO_RESTORE,
-    forge::REPO_VIEW,
+    repo::REPO_VIEW,
     forge::REVIEW_APPROVE,
     forge::REVIEW_CLAIM,
     forge::REVIEW_COMMENT,
@@ -719,10 +719,12 @@ pub(crate) fn judge(entries: usize, number: u64, found: Checks) -> ChecksView {
 mod forge;
 mod land;
 mod people;
+mod repo;
 mod session;
 mod settings;
 pub(crate) use land::StackView;
 pub(crate) use people::PeopleView;
+pub(crate) use repo::RepoView;
 pub(crate) use session::SessionView;
 pub(crate) use settings::SettingsView;
 

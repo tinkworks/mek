@@ -153,6 +153,8 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
             None
         }
     };
+    // The logs of its jobs, for the next mek as this one stops, and from the one before as it starts to act.
+    let job_logs = machine_jobs.clone().zip(crate::backend::job_logs(&a.db)?);
     let boxes = boxes_env();
     // One store for the dispatcher that books and the routes that read and set the limits.
     let bookings = crate::backend::bookings_store(&a.db)?;
@@ -425,7 +427,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     let warm_mirrors = mirrors.filter(|_| !served.is_empty()).map(|remote| (remote, served.clone()));
     let place = Arc::new(Place::new(crate::backend::holder(&a.db)?, std::env::var("FLY_MACHINE_ID").ok()));
     let taking = tokio::spawn({
-        let (place, stop, warm_stop) = (place.clone(), stopped(), stopped());
+        let (place, stop, warm_stop, job_logs) = (place.clone(), stopped(), stopped(), job_logs.clone());
         async move {
             if let Some((remote, repositories)) = warm_mirrors {
                 fill_mirrors(remote, repositories, warm_stop).await;
@@ -435,6 +437,9 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
             let before = async {
                 if let Some(provenance) = &provenance {
                     provenance.forget().await;
+                }
+                if let Some((board, logs)) = &job_logs {
+                    take_job_logs(board, logs.as_ref()).await;
                 }
                 if let Some(book) = book {
                     book.await;
@@ -462,12 +467,29 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     };
     let opts = mek_server::ServeOptions { tls, shutdown_timeout: a.shutdown_timeout, ..Default::default() };
     mek_server::serve(listener, app, opts, shutdown).await?;
-    // Nothing reaches the routes any more, so the box runs' logs are whole: the next mek goes on with them.
-    if let Some(boxes) = &boxes
-        && tokio::time::timeout(HAND_OVER_LIMIT, boxes.hand_over()).await.is_err()
-    {
-        tracing::warn!("the box runs' logs aren't all handed over: the next mek goes on without them");
+    // Nothing new reaches the routes, and the board takes nothing more from a connection that is left, so the logs are
+    // whole: the next mek goes on with them. The worker still stores the answers of the jobs that have reported.
+    if let Some((board, _)) = &job_logs {
+        board.close();
     }
+    // Told to stop, so it waits for no one; where it was taking over, the logs it took are on the board after this.
+    let held = taking.await.unwrap_or(false);
+    let box_logs = async {
+        if let Some(boxes) = &boxes
+            && tokio::time::timeout(HAND_OVER_LIMIT, boxes.hand_over()).await.is_err()
+        {
+            tracing::warn!("the box runs' logs aren't all handed over: the next mek goes on without them");
+        }
+    };
+    let logs = async {
+        let Some((board, logs)) = job_logs.as_ref().filter(|_| held) else { return };
+        match tokio::time::timeout(HAND_OVER_LIMIT, mek_machines::handover::hand_over(board, logs.as_ref())).await {
+            Ok(Ok(jobs)) => tracing::info!(jobs, "handover: the logs of the jobs that go on are kept for the next mek"),
+            Ok(Err(error)) => tracing::warn!(%error, "handover: not every job's log is kept: the next mek has only what comes after"),
+            Err(_) => tracing::warn!("handover: keeping the jobs' logs took too long: the next mek has only what comes after"),
+        }
+    };
+    tokio::join!(logs, box_logs);
     let _ = github_stop.send(());
     if let Some(mut w) = github_worker
         && tokio::time::timeout(a.shutdown_timeout, &mut w).await.is_err()
@@ -482,7 +504,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         let _ = w.await;
     }
     // Last, once nothing of this mek acts: the next one starts.
-    if taking.await.unwrap_or(false) {
+    if held {
         place.release().await;
     }
     if let Some(i) = internal {
@@ -491,9 +513,21 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The longest mek takes, as it stops, to keep the box runs' logs for the next one: fly.toml's `kill_timeout` is what
-/// everything shares.
+/// The longest mek takes, as it stops, to keep the logs of its jobs and box runs for the next one: fly.toml's
+/// `kill_timeout` is what everything shares.
 const HAND_OVER_LIMIT: Duration = Duration::from_secs(3);
+
+/// The longest a mek that takes over waits for the logs the one before kept: its jobs' machines wait for it.
+const TAKE_LOGS_LIMIT: Duration = Duration::from_secs(5);
+
+/// Takes over the logs of the jobs that go on, before their runs are resumed. Without them the jobs still go on.
+async fn take_job_logs(board: &mek_server::machine_jobs::Board, logs: &dyn mek_machines::handover::JobLogs) {
+    match tokio::time::timeout(TAKE_LOGS_LIMIT, mek_machines::handover::take_over(board, logs)).await {
+        Ok(Ok(jobs)) => tracing::info!(jobs, "handover: took over the logs of the jobs that go on"),
+        Ok(Err(error)) => tracing::warn!(%error, "handover: the jobs' logs so far can't be read: they are lost"),
+        Err(_) => tracing::warn!("handover: reading the jobs' logs so far took too long: they are lost"),
+    }
+}
 
 /// The longest a boot waits for the mirrors to fill from object storage before it takes over anyway.
 const WARM_LIMIT: Duration = Duration::from_mins(3);

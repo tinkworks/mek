@@ -1210,7 +1210,11 @@ fn on_slot(s: &machine::OnSlot) -> String {
     let free = |bytes: Option<u64>| bytes.map_or_else(|| "unknown".to_owned(), gib);
     let mut parts = vec![s.rewritten.map_or_else(|| "its checkout failed".to_owned(), |n| format!("files rewritten {n}"))];
     if s.rewritten.is_some() {
-        parts.push(s.differ.map_or_else(|| "no build of this command known".to_owned(), |n| format!("changed since this command {n}")));
+        parts.push(match (s.differ, s.known) {
+            (Some(n), _) => format!("changed since this command {n}"),
+            (None, true) => "couldn't compare with this command's last build".to_owned(),
+            (None, false) => "no build of this command known".to_owned(),
+        });
     }
     if s.dropped > 0 {
         parts.push(format!("dropped for room {}", gib(s.dropped)));
@@ -3484,6 +3488,7 @@ mod tests {
         let slot = machine::OnSlot {
             n: Some(3),
             rewritten: Some(12),
+            known: true,
             differ: Some(310),
             dropped: 3 << 30,
             free_before: Some(5 << 30),
@@ -3497,6 +3502,8 @@ mod tests {
             "{}",
             of(Some(slot))
         );
+        let unsure = |known| of(Some(machine::OnSlot { known, differ: None, ..slot }));
+        assert!(unsure(true).contains("couldn't compare") && unsure(false).contains("no build of this command known"));
         assert!(of(Some(machine::OnSlot::default())).ends_with(" Slot: its checkout failed, free unknown before, unknown after."));
         assert!(of(None).ends_with("command 0.00 s."));
     }
@@ -3623,6 +3630,56 @@ mod tests {
                 assert!(summary.contains("Only the end of the log is here."), "{summary:.300}");
                 assert!(token.as_bytes().windows(4).all(|part| !summary.contains(&String::from_utf8_lossy(part)[..])), "{summary:.300}");
             }
+        }
+    }
+
+    /// A log that reached its limit in the middle of a line goes on over a deploy (`mek_machines::handover`): what the machine
+    /// sends the next mek begins in the middle of one too. Of neither half anything is shown.
+    #[tokio::test]
+    async fn a_full_log_handed_over_shows_no_half_line() {
+        use mek_machines::board::Board;
+        use mek_machines::handover::{MemJobLogs, hand_over, take_over};
+        let token = format!("ghs_{}", "a1B2c3D4e5F6g7H8i9J0".repeat(2));
+        let spec = || Spec {
+            id: "job00001".to_owned(),
+            function: "test".to_owned(),
+            source: machine::Source::Tarball { url: "u".to_owned(), token: "t".to_owned(), commit: "c".to_owned() },
+            workspace: String::new(),
+            prepare: vec![],
+            fetch: fetch::Fetch::default(),
+            argv: vec!["true".to_owned()],
+            env: BTreeMap::new(),
+            time_limit_secs: 60,
+            overlay: Vec::new(),
+            git: false,
+            packages: None,
+            network: machine::Network::None,
+            handoff: None,
+            round: 0,
+            parts: Vec::new(),
+        };
+        let board = || Board::new(b"a secret of thirty-two characters".to_vec());
+        // Also when the machine has nothing more to send: the log's own end is the half line then.
+        for (shown, more) in [(20, true), (20, false)] {
+            let (old, new, logs) = (board(), board(), MemJobLogs::default());
+            let _posted = old.post(spec());
+            let line = "a line\n";
+            let end = format!("the last whole line\nvalue {}", &token[..shown]);
+            let mut log = line.repeat((machine::MAX_LOG - end.len()) / line.len());
+            log.insert_str(0, &"x".repeat(machine::MAX_LOG - end.len() - log.len()));
+            log.push_str(&end);
+            let (next, rest) = token[shown..].split_at(2);
+            assert!(old.append("job00001", log.as_bytes()) && old.append("job00001", next.as_bytes()));
+            old.close();
+            hand_over(&old, &logs).await.expect("handed over");
+            take_over(&new, &logs).await.expect("taken over");
+            let _posted = new.post(spec());
+            assert!(!more || new.append("job00001", format!("{rest}\nafter\n").as_bytes()));
+            let (log, dropped) = new.log("job00001").expect("the log");
+            let shown = mask_done(&printed(log, dropped)).unwrap_or_else(|_| panic!("masked")).log;
+            assert!(shown.contains("the last whole line"), "{shown:.300}");
+            assert!(shown.contains("wrote more than mek keeps"), "{shown:.300}");
+            assert!(!shown.contains("value") && !shown.contains(rest) && !shown.contains("after"), "no half line");
         }
     }
 

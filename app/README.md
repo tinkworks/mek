@@ -198,7 +198,8 @@ The page never says "Loading" (owner, 2026-12-19): its first paint is the app.
 - `mek serve` sends a Brotli copy (quality 11) of every wasm, script, manifest and font to a
   browser that takes it, and gzip (level 9) to one that only takes gzip. Before, it gzipped each
   response itself at the default level. An address that carries its hash (`?v=`, or a chunk's
-  name) is cached for good.
+  name) is cached for good; one whose `?v=` isn't this build's file, as a deploy's two machines
+  can meet, is not.
 - A surface whose chunk is still on its way shows its title and the shape of its rows.
 
 Tried and not taken, measured on 2026-12-19 in a 4-vCPU cloud container (shared, so its times are

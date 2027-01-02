@@ -32,6 +32,7 @@ pub mod people;
 pub mod provenance;
 mod pulls_api;
 mod read_api;
+mod repo_api;
 pub mod requests;
 pub mod runners;
 mod runs;

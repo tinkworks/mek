@@ -100,9 +100,11 @@ fn code_routes(app: Router<AppState>) -> Router<AppState> {
         .route("/api/app/repositories/{owner}/{repo}/commits", get(crate::code_api::commits))
 }
 
-/// `git clone` and `git fetch` (`git_http`), only with mirrors and `MEK_API_TOKENS`. `{repo}` is `name.git` or `name`.
+/// `git clone` and `git fetch` (`git_http`), where `{repo}` is `name.git` or `name`, and what `mek repo view` shows
+/// (`repo_api`): only with mirrors and `MEK_API_TOKENS`.
 fn git_routes(app: Router<AppState>) -> Router<AppState> {
-    app.route("/{owner}/{repo}/info/refs", get(crate::git_http::info_refs))
+    app.route("/api/repos/{owner}/{repo}", get(crate::repo_api::view))
+        .route("/{owner}/{repo}/info/refs", get(crate::git_http::info_refs))
         .route("/{owner}/{repo}/git-upload-pack", post(crate::git_http::upload_pack))
 }
 
@@ -291,6 +293,8 @@ fn compression() -> CompressionLayer<impl Predicate> {
 /// - `GET /{owner}/{repo}.git/info/refs` and `POST /{owner}/{repo}.git/git-upload-pack` serve `git clone` and `git
 ///   fetch` of a configured repository to a person with a role in its tenant, only when `MEK_API_TOKENS` is set and
 ///   there are mirrors (`git_http`)
+/// - `GET /api/repos/{owner}/{repo}` says whether a configured repository's mirror is there and current, to the same
+///   person (`repo_api`)
 /// - `GET /repos/{owner}/{repo}` and, under it, `/pulls`, `/commits/{ref}`, `/branches/{branch}`, `/compare/{range}`,
 ///   `/git/trees/{ref}` and `/contents/{path}` answer a configured repository in GitHub's shapes to a person of its
 ///   tenant, with the same and the GitHub App (`github_api`)
@@ -920,7 +924,7 @@ mod tests {
             }
             app.clone().oneshot(req.body(Body::empty()).expect("request"))
         };
-        let resp = get("/app/app_bg.wasm?v=0123456789abcdef", Some("gzip, deflate, br")).await.expect("response");
+        let resp = get("/app/app_bg.wasm?v=63d2ea0c51ff98fd", Some("gzip, deflate, br")).await.expect("response");
         assert_eq!(
             (resp.headers()[header::CONTENT_ENCODING].to_str().ok(), resp.headers()[header::CONTENT_TYPE].to_str().ok()),
             (Some("br"), Some("application/wasm"))
@@ -928,11 +932,19 @@ mod tests {
         assert_eq!(resp.headers()[header::CACHE_CONTROL], "public, max-age=31536000, immutable", "its address names its hash");
         let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.expect("body");
         assert_eq!(&body[..], b"brotli bytes");
+        let resp = get("/app/app_bg.wasm?v=0123456789abcdef", Some("br")).await.expect("response");
+        assert_eq!(
+            (resp.status(), &resp.headers()[header::CACHE_CONTROL]),
+            (StatusCode::OK, &HeaderValue::from_static("no-cache")),
+            "another build's"
+        );
         let resp = get("/app/app_bg.wasm", Some("gzip")).await.expect("response");
         assert!(resp.headers().get(header::CONTENT_ENCODING).is_none());
         assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-cache", "a bare address may change");
         let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.expect("body");
         assert_eq!(&body[..], b"\0asm plain");
+        let resp = get("/app/index.html?v=af98dc541b643a39", None).await.expect("response");
+        assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-cache", "the page is rewritten, so its hash isn't what is served");
         let resp = get("/app/", Some("br")).await.expect("response");
         assert!(resp.headers().get(header::CONTENT_ENCODING).is_none(), "the page is rewritten, never a copy");
         assert_eq!(status(app.clone(), "GET", "/app/app_bg.wasm.br").await, StatusCode::NOT_FOUND);
