@@ -477,11 +477,11 @@ Of the table's functions, `checkUnsafe`, `dependencyPolicy`, `unusedDependencies
 
 | Function | Does | With |
 | --- | --- | --- |
-| `plan(config)` | says which named checks the change needs, and why; with `reach: true`, also the crates the change reaches (`reach.crates`: the changed ones, those whose `reads` in `[package.metadata.one-unit]` name a changed file or a directory that holds one, and those that use them, or every crate when it can't tell, a `reads` it can't read or place in the repository included, never one that the root manifest's `exclude` leaves out of the workspace, which `-p` can't select; a `Cargo.lock` that lists none of the manifests' packages is no list of the workspace, so the answer is every crate), and the workspace's crates that can behave differently on macOS than on Linux (`reach.platforms.macos.crates`, each with `why`, and `reach.platforms.macos.tests`: for each, the tests that can differ as a nextest filterset term, for `test`'s `filter`) | ci-verdict and one-unit, no machine |
+| `plan(config)` | says which named checks the change needs, and why; with `reach: true`, also the crates the change reaches (`reach.crates`: the changed ones, those whose `reads` in `[package.metadata.one-unit]` name a changed file or a directory that holds one, and those that use them, or every crate when it can't tell, a `reads` it can't read or place in the repository included, never one that the root manifest's `exclude` leaves out of the workspace, which `-p` can't select; a `Cargo.lock` that lists none of the manifests' packages is no list of the workspace, so the answer is every crate), and the workspace's crates that can behave differently on macOS than on Linux (`reach.platforms.macos.crates`, each with `why`, and `reach.platforms.macos.tests`: for each, the tests that can differ as a nextest filterset term, for `test`'s `filter`; scanned in a process of its own; every crate for a fork's change, one that isn't pushed and a merge group of several, and when the scan needs over 128 MiB of memory or 10 s of processor time) | ci-verdict and one-unit, no machine |
 | `lockRules({ warn, allowDuplicate, second, stale })` | judges the change to `Cargo.lock`, and to each lockfile `second` names (one path or a list); when a lockfile changed, checks that each one `stale` names is in step with `Cargo.lock` | lock-rules, no machine |
 | `a11yLint({ root })` | accessibility mistakes in the [Rune](https://github.com/anomalyco/rune) views under `root`, from their source, read from the git mirror in memory: a finding fails; neutral where the tool can't answer (no view, a file it can't parse), over 1.5 MiB of Rust, over 512 MiB of memory or 45 s of processor time to check it, without a mirror, and for a fork's pull request, whose files the rules (which have no budget) aren't given | rune-a11y-lint, no machine |
 | `release({ changelog })` | decides what merging would release: whether the merge raises the root `Cargo.toml`'s version to one with no `v{version}` tag, and then, with a `changelog`, whether that file has an entry for it. Reads the manifest at the target and the merge, the changelog at the merge and the tag | release-plan, no machine |
-| `repoRules()` | checks `repo-rules.toml` | repo-rules |
+| `repoRules()` | checks `repo-rules.toml`, in a process of its own; fails, saying which limit, over 256 MiB of memory or 20 s of processor time | repo-rules |
 | `nagz({ allowWarnings })` | lints the merge's Rust files as clippy would, at the levels of their `Cargo.toml`s, attributes and `clippy.toml`, for the lints nagz has ported, from the git mirror in memory: a `deny` finding fails, a `warn` finding fails unless `allowWarnings`, and so does anything nagz didn't check (its exit 4) and a merge that takes over 512 MiB of memory or 45 s of processor time to check, while a `mod` that only some targets lack is a warning shown; neutral with no Rust file, and without a mirror (it never reads a tree file by file through GitHub's API). Named `nagz`, not `lint`, which is clippy on a machine | nagz, no machine |
 | `actions({ workflow, inputs })` | a job of the repository's own GitHub Actions, for what mek's machines can't run yet (Windows, `/dev/kvm`): starts `workflow` from the default branch with `inputs` and `ref` (the merge), waits for the run (read every 15 s, at most 90 minutes) and takes its conclusion. Never for a fork's pull request. Needs the App's Actions write | GitHub's runners |
 | `provenance()` | which changed lines a proven tool call wrote, and which are unaccounted; neutral always ([verification/provenance.md](verification/provenance.md)) | mek's provenance log, no machine |
@@ -787,6 +787,11 @@ crates that use those, read from mek's mirror (never file by file through GitHub
 every crate). On simee's 1,613 Rust files (34.5 MB) that is about 0.3 s of reading and 0.13 s of scanning (a 4-core
 Linux VM, 2026-12-19, `git cat-file --batch` and one-unit's `platforms` in a release build). mek also uses one-unit
 after main goes red, to find the merge that broke a test.
+
+mek reads a repository's TOML up to 512 KiB a file, 64 keys and brackets inside each other, and a number of keys and values over ten
+times what the largest manifest of ours has (`repo_toml.rs`). Over that `repoRules()`, `nagz()` and `release()` fail and say so, and `reach` answers
+every crate, as it does past 300 manifests, 2 MiB of them or 10 s, or with a `Cargo.lock` over 2 MiB or 65,536 lines. When a manifest isn't read
+and `Cargo.lock` doesn't name every crate, `plan` has no answer and fails.
 
 There is no function that runs the repository's own code besides its tests and `shellTest`'s scripts, which could download a tool:
 that is one reason why [jobs have no network](#what-a-job-can-touch). A function refuses an option it doesn't
@@ -1220,6 +1225,7 @@ downloaded.
 | Log | 64 KiB |
 | Whole run, with its waits | 1 hour |
 | Jobs | 40, counted by mek |
+| Files in the merge | 100,000, or 12 MiB of their names: a function that needs the list fails and says so |
 
 A test runs the example under these. One gap: psychoscript can't interrupt a regular expression that
 backtracks, so each program gets a thread of its own.

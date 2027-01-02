@@ -48,6 +48,9 @@ enum Command {
     Loadgen(cmd::loadgen::Args),
     /// Write a self-signed development certificate and key.
     Cert(cmd::cert::Args),
+    /// For mek's operator, where the server runs: strangers' deleted requests, and removing the text of one.
+    #[command(subcommand)]
+    Requests(cmd::requests::Command),
     /// Schema migrations (golang-migrate compatible; `--fake` needs no database).
     Migrate(cmd::migrate::Args),
     /// For mek's operator: GitHub's ids of the owners recorded before the trust ladder kept them.
@@ -126,6 +129,7 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
             Command::Migrate(a) => cmd::migrate::run(a).await?,
             Command::Grotz(cmd::grotz::Command::Assign(a)) => cmd::grotz::assign(a).await?,
             Command::TrustIds(c) => cmd::trust_ids::run(c).await?,
+            Command::Requests(c) => cmd::requests::run(c).await?,
             Command::Jobs(c) => cmd::jobs::run(c).await?,
             Command::Box(c) => return cmd::boxes::run(c).await,
             Command::Check(a) => return cmd::check::run(a).await,

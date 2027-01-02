@@ -153,7 +153,35 @@ pub enum Error {
     /// `git cat-file --batch` stopped, or answered what it never answers.
     #[error("reading a file: {0}")]
     Read(String),
+    /// A listing was stopped: it is longer than this reads.
+    #[error("the tree has more than {files} files, or their names more than {} MiB", .bytes >> 20)]
+    TooMany {
+        /// The most files.
+        files: usize,
+        /// The most bytes of git's output.
+        bytes: usize,
+    },
+    /// A batch of reads was stopped: the blobs are longer together than its caller takes.
+    #[error("the files are over {} MiB together", .bytes >> 20)]
+    TooMuch {
+        /// The most bytes.
+        bytes: usize,
+    },
 }
+
+/// The most that one listing may have.
+#[derive(Clone, Copy)]
+struct Most {
+    files: usize,
+    bytes: usize,
+}
+
+/// As many files as GitHub's API lists at most. The largest repository mek reads has 47,195, in 5.4 MiB of output
+/// (`git ls-tree -r -z | wc -c`, 2027-01-01). A listing at this limit takes some 20 MB here.
+const MOST: Most = Most { files: 100_000, bytes: 12 << 20 };
+
+/// How long git may take for one listing.
+const LISTING: Duration = Duration::from_mins(1);
 
 /// A ref and the object it names.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -336,28 +364,36 @@ impl Store {
     /// Every file of `commit`'s tree, as `git ls-tree -r` lists them: no directories. One `git ls-tree`.
     ///
     /// # Errors
-    /// [`Error`] if git couldn't run or failed, or printed an entry it can't read.
+    /// [`Error`] if git couldn't run or failed, or printed an entry it can't read; [`Error::TooMany`] for a tree that is
+    /// longer than mek reads, where git is stopped.
     pub fn tree(&self, name: &Name, commit: &str) -> Result<Vec<Entry>, Error> {
+        self.tree_within(name, commit, MOST)
+    }
+
+    fn tree_within(&self, name: &Name, commit: &str, most: Most) -> Result<Vec<Entry>, Error> {
         let rev = format!("{}^{{tree}}", hex(commit)?);
-        let output = run("ls-tree", git(&self.path(name)).args(["ls-tree", "-r", "-z", "--full-tree", &rev]))?;
-        output.stdout.split(|b| *b == 0).filter(|line| !line.is_empty()).map(Entry::parse).collect()
+        let mut command = git(&self.path(name));
+        command.args(["ls-tree", "-r", "-z", "--full-tree", &rev]);
+        listed("ls-tree", command, most, Entry::parse)
     }
 
     /// The paths that `head` changed since it and `base` met (`base...head`), a rename under both names, as
     /// GitHub's compare lists them. One `git diff`.
     ///
+    /// A caller that hasn't listed `head`'s tree does that first ([`Store::tree`]).
+    ///
     /// # Errors
-    /// [`Error`] if git couldn't run or failed.
+    /// [`Error`] if git couldn't run or failed; [`Error::TooMany`] for more paths than mek reads, where git is stopped.
     pub fn changed(&self, name: &Name, base: &str, head: &str) -> Result<Vec<String>, Error> {
+        self.changed_within(name, base, head, MOST)
+    }
+
+    fn changed_within(&self, name: &Name, base: &str, head: &str, most: Most) -> Result<Vec<String>, Error> {
         let range = format!("{}...{}", hex(base)?, hex(head)?);
+        let mut command = git(&self.path(name));
         // Without rename detection a rename is a deletion and an addition: both names, as GitHub lists them.
-        let output = run("diff", git(&self.path(name)).args(["diff", "--name-only", "--no-renames", "-z", &range, "--"]))?;
-        Ok(output
-            .stdout
-            .split(|b| *b == 0)
-            .filter(|path| !path.is_empty())
-            .map(|path| String::from_utf8_lossy(path).into_owned())
-            .collect())
+        command.args(["diff", "--name-only", "--no-renames", "-z", &range, "--"]);
+        listed("diff", command, most, |path| Ok(String::from_utf8_lossy(path).into_owned()))
     }
 
     /// A reader of `name`'s files: one `git cat-file --batch` for as many reads as the caller makes.
@@ -470,9 +506,12 @@ impl Reader {
     /// the answers are read, so git never waits for a round trip: on simee's 1,550 crate sources (32 MB), 0.17 s
     /// against 0.37 s for as many [`Reader::read`]s (4-core Linux, 2026-12-19, a bare clone at bfaa080).
     ///
+    /// git is stopped once the blobs are more than `total` bytes together, and this reader answers nothing more.
+    ///
     /// # Errors
-    /// [`Error::Id`] for an id that isn't hex; [`Error::Read`] if git stopped or answered what it never answers.
-    pub fn read_many(&mut self, ids: &[&str], max: usize) -> Result<Vec<Blob>, Error> {
+    /// [`Error::Id`] for an id that isn't hex; [`Error::TooMuch`] for blobs over `total`; [`Error::Read`] if git stopped or
+    /// answered what it never answers.
+    pub fn read_many(&mut self, ids: &[&str], max: usize, total: usize) -> Result<Vec<Blob>, Error> {
         use std::io::Write as _;
         for id in ids {
             hex(id)?;
@@ -487,13 +526,25 @@ impl Reader {
                 out.flush()
             });
             let mut blobs = Vec::with_capacity(ids.len());
-            let mut read = Ok(());
+            let (mut read, mut left) = (Ok(()), total);
             for _ in ids {
-                match answer(stdout, max) {
-                    Ok(blob) => blobs.push(blob),
+                // A blob longer than what is left is passed over unread, like one over `max`.
+                let blob = match answer(stdout, max.min(left)) {
+                    Ok(Blob::TooLarge(size)) if usize::try_from(size).is_ok_and(|size| size <= max) => Err(Error::TooMuch { bytes: total }),
+                    blob => blob,
+                };
+                match blob {
+                    Ok(blob) => {
+                        if let Blob::Bytes(bytes) = &blob {
+                            left = left.saturating_sub(bytes.len());
+                        }
+                        blobs.push(blob);
+                    }
                     Err(error) => {
                         // A writer blocked on a full pipe ends only when git does.
                         let _ = lock(child).kill();
+                        // What is left is no later call's answer.
+                        let _ = std::io::copy(stdout, &mut std::io::sink());
                         read = Err(error);
                         break;
                     }
@@ -621,6 +672,41 @@ fn run(what: &'static str, command: &mut Command) -> Result<Output, Error> {
     Err(Error::Git { what, status: output.status.to_string(), stderr: tail })
 }
 
+/// What `one` makes of each entry that `command` prints, each ended by a NUL. Entries are counted and made as git prints
+/// them, and git is stopped once there are more than `most`.
+fn listed<T>(what: &'static str, command: Command, most: Most, mut one: impl FnMut(&[u8]) -> Result<T, Error>) -> Result<Vec<T>, Error> {
+    use browse::{Deadline, Failure};
+    let too_many = || Failure::Git(Error::TooMany { files: most.files, bytes: most.bytes });
+    let clock = mek_core::clock::System;
+    let now = clock.now();
+    let deadline = Deadline { clock: &clock, at: now.checked_add(LISTING).unwrap_or(now) };
+    let (mut out, mut rest, mut bytes) = (Vec::new(), Vec::new(), 0usize);
+    let ended = browse::streamed(what, command, Vec::new(), deadline, &mut |chunk: &[u8]| {
+        bytes = bytes.saturating_add(chunk.len());
+        if bytes > most.bytes {
+            return Err(too_many());
+        }
+        for part in chunk.split_inclusive(|b| *b == 0) {
+            let Some((0, end)) = part.split_last() else {
+                rest.extend_from_slice(part);
+                continue;
+            };
+            rest.extend_from_slice(end);
+            if out.len() >= most.files {
+                return Err(too_many());
+            }
+            out.push(one(&rest)?);
+            rest.clear();
+        }
+        Ok(true)
+    });
+    match ended {
+        Ok(()) => Ok(out),
+        Err(Failure::Git(error)) => Err(error),
+        Err(other) => Err(Error::Read(other.to_string())),
+    }
+}
+
 fn refs_at(path: &Path) -> Result<Vec<Ref>, Error> {
     let output = run("for-each-ref", git(path).args(["for-each-ref", "--format=%(objectname) %(refname)", "refs/heads", "refs/tags"]))?;
     let text = String::from_utf8_lossy(&output.stdout);
@@ -651,7 +737,7 @@ pub(crate) mod tests {
         let (stdin, stdout) = (child.stdin.take().expect("a pipe"), child.stdout.take().expect("a pipe"));
         let mut reader = Reader { child: Arc::new(Mutex::new(child)), stdin, stdout: std::io::BufReader::new(stdout) };
         let stopper = reader.stopper();
-        let read = std::thread::spawn(move || reader.read_many(&["abcd"], 1));
+        let read = std::thread::spawn(move || reader.read_many(&["abcd"], 1, 1));
         stopper.stop();
         assert!(matches!(read.join().expect("no panic"), Err(Error::Read(_))));
     }
@@ -778,6 +864,47 @@ pub(crate) mod tests {
         assert!(store.exists(&name));
     }
 
+    /// Folders of ten entries each, one in the other, so that the test makes few objects.
+    #[test]
+    fn a_listing_longer_than_the_limit_is_stopped() {
+        let scratch = Scratch::new("git-mirror-many");
+        let store = Store::new(scratch.join("mirror"));
+        let name = Name::parse("o/r").expect("a name");
+        let path = store.path(&name);
+        std::fs::create_dir_all(&path).expect("dir");
+        let ask = |args: &[&str], input: &str| {
+            let mut command = git(&path);
+            command.args(args).env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@example.com");
+            command.env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@example.com");
+            let output = run_with_input("test", &mut command, input.as_bytes()).expect("git");
+            String::from_utf8(output.stdout).expect("UTF-8").trim().to_owned()
+        };
+        ask(&["init", "--quiet", "--bare"], "");
+        let level = |entry: &str| {
+            let entries: String = (0..10).map(|n| format!("{entry}\t{n}\n")).collect();
+            ask(&["mktree"], &entries)
+        };
+        let base = ask(&["commit-tree", &ask(&["mktree"], ""), "-m", "nothing"], "");
+        let mut trees = vec![level(&format!("100644 blob {}", ask(&["hash-object", "-w", "--stdin"], "x")))];
+        while trees.len() < 9 {
+            trees.push(level(&format!("040000 tree {}", trees.last().expect("a tree"))));
+        }
+        let commit = |tree: &str| ask(&["commit-tree", tree, "-p", &base, "-m", "many"], "");
+        let (hundred, many) = (commit(&trees[1]), commit(&trees[8]));
+
+        let most = |files: usize, bytes: usize| Most { files, bytes };
+        assert_eq!(store.tree_within(&name, &hundred, most(100, 1 << 20)).expect("at the limit").len(), 100);
+        assert_eq!(store.changed_within(&name, &base, &hundred, most(100, 1 << 20)).expect("at the limit").len(), 100);
+        let few = most(99, 1 << 20);
+        assert!(matches!(store.tree_within(&name, &hundred, few), Err(Error::TooMany { files: 99, .. })));
+        assert!(matches!(store.changed_within(&name, &base, &hundred, few), Err(Error::TooMany { files: 99, .. })));
+        let short = most(1_000, 300);
+        assert!(matches!(store.tree_within(&name, &hundred, short), Err(Error::TooMany { bytes: 300, .. })));
+        assert!(matches!(store.changed_within(&name, &base, &hundred, short), Err(Error::TooMany { bytes: 300, .. })));
+        let why = store.tree(&name, &many).expect_err("over the limit").to_string();
+        assert_eq!(why, "the tree has more than 100000 files, or their names more than 12 MiB");
+    }
+
     #[test]
     fn a_commit_no_branch_has_is_fetched_and_read_without_moving_a_ref() {
         let scratch = Scratch::new("git-mirror-read");
@@ -837,14 +964,19 @@ pub(crate) mod tests {
         let mut asked: Vec<&str> = ids.iter().map(String::as_str).collect();
         asked.push(&merge);
         asked.push("0000000000000000000000000000000000000000");
-        let blobs = reader.read_many(&asked, 50).expect("read many");
+        let id = ids.first().expect("an id").as_str();
+        let mut stopped = store.reader(&name).expect("reader");
+        assert_eq!(stopped.read_many(&[id, id], 10, 8).expect("as much as it takes").len(), 2, "4 bytes each");
+        assert!(matches!(stopped.read_many(&[id, id, id, id], 10, 11), Err(Error::TooMuch { bytes: 11 })));
+        assert!(matches!(stopped.read_many(&[id], 10, 8), Err(Error::Read(_))), "its git is stopped");
+        let blobs = reader.read_many(&asked, 50, usize::MAX).expect("read many");
         assert_eq!(
             blobs,
             [Blob::Bytes(b"two\n".to_vec()), Blob::TooLarge(100), Blob::Bytes(b"fn main() {}\n".to_vec()), Blob::Missing, Blob::Missing],
             "blobs in order; a commit and an unknown id are missing"
         );
         assert_eq!(reader.read(&merge, "a.txt", 10).expect("read after"), Blob::Bytes(b"two\n".to_vec()), "the reader goes on");
-        assert_eq!(reader.read_many(&[], 10).expect("none"), Vec::<Blob>::new());
-        assert!(matches!(reader.read_many(&["HEAD"], 10), Err(Error::Id(_))));
+        assert_eq!(reader.read_many(&[], 10, 10).expect("none"), Vec::<Blob>::new());
+        assert!(matches!(reader.read_many(&["HEAD"], 10, 10), Err(Error::Id(_))));
     }
 }

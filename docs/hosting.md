@@ -30,7 +30,7 @@ mek runs as one container on [Fly](https://fly.io), with its database on [Neon](
 | `https://mek.fly.dev/api/owners/*`, `/api/repos/*` | the settings stored for a tenant or a repository, and their audit log ([settings.md](settings.md)); a 404 before `MEK_API_TOKENS` is set | whoever has a token for that tenant; changing needs `maintain`, `admin` or an agent's `settings:write`. Others get a 401 or a 403. The trust ladder and vouches ([platform.md](platform.md), [vouching.md](vouching.md)) are on these paths too, with the lower of the token's role and the person's level: a level changes with `maintain` or `admin`, a statement with `triage` or more |
 | `https://mek.fly.dev/api/owners/*/limits` | a tenant's [monthly limits](#monthly-limits) and spending; a 404 before `MEK_API_TOKENS` is set | a person whose token has `maintain` or `admin` in that tenant; changing needs `admin`. Never an agent. Others get a 401 or 403 that names no amount |
 | `https://mek.fly.dev/api/repos/*/agents/*` | claims, verdicts, reviews and events of agents ([mek-agents](../crates/mek-agents/README.md)) for a repository of `MEK_GITHUB_REPOSITORIES`; a 404 before `MEK_API_TOKENS` is set | whoever has a token for that tenant: a person, or an agent with `agents:read`; posting needs `write` or `agents:write`. Others get a 401 or a 403 |
-| `https://mek.fly.dev/api/repos/*/requests` | `POST` keeps a stranger's request to a repository of `MEK_GITHUB_REPOSITORIES` whose tenant `MEK_API_TOKENS` names, for good, rate-limited and capped per client and per network (the next-to-last `X-Forwarded-For` entry: Fly's proxy appends the client's address, then the app's IP; a call over Fly's private network has neither and counts by its connection's address. Check it with a forged header after a deploy; the counts reset on every deploy) and for all, and capped per repository and tenant ([requests.md](requests.md)); `GET` lists them | `POST`: anyone, and it answers `received` or why it was refused. `GET`: a person with `maintain` or `admin`; an agent's token gets a 403 |
+| `https://mek.fly.dev/api/repos/*/requests` | `POST` keeps a stranger's request to a repository of `MEK_GITHUB_REPOSITORIES` whose tenant `MEK_API_TOKENS` names, for good, rate-limited and capped per client and per network (the next-to-last `X-Forwarded-For` entry: Fly's proxy appends the client's address, then the app's IP; a call over Fly's private network has neither and counts by its connection's address. Check it with a forged header after a deploy; the counts reset on every deploy) and for all, and capped per repository and tenant ([requests.md](requests.md)); `GET` lists them; the paths under it [delete and restore them](requests.md#deleting-them) | `POST`: anyone, and it answers `received` or why it was refused. The rest: a person with `maintain` or `admin`; an agent's token gets a 403 |
 | `https://mek.fly.dev/*/*.git/*` | [`git clone` and `git fetch`](#clone-and-fetch) of a repository of `MEK_GITHUB_REPOSITORIES`, never a push; a 404 before `MEK_API_TOKENS` and `MEK_GIT_DIR` are set | a person with a role in the repository's tenant. Others get a 401, the same for every repository, public and unknown ones too; another tenant's token gets the 404 of an unknown one, an agent's a 403 |
 | port 9091: `/metrics`, `/readyz`, `/mirrors` | request counts and latency, push-to-verdict timing; database probe; the git mirrors' state | Fly's private network: its Prometheus, and the owner through `fly proxy 9091 --app mek` |
 | port 9091: `POST /jobs/ping` | adds a `ping` job, deduped per message per minute; only with `MEK_JOBS` | the same |
@@ -70,6 +70,8 @@ secrets. None has a default that has to be kept secret. The GitHub App's are [be
 | `MEK_LOCAL_SIGNERS` | `name=key` entries separated by commas: the Ed25519 public keys (64 hex digits) of the owner and of each of their agents, whose reseetz check receipts count; a bare key is named `owner`, and the name (`a-z`, `0-9`, `-`) is shown in the job's row of the `mek` check as a job's answer from the owner's machine ([design.md](design.md#answers-from-the-owners-machine)); not a secret. Needs `MEK_DAEMON_TOKEN` and `DATABASE_URL` | `/daemon/local/*` is off; a malformed list, or one without the other two, is named in the boot log |
 | `MEK_PROVENANCE_NOTARIES` | comma-separated hex public keys of the notaries whose provider proofs count | none: every record is logged as unproven |
 | `MEK_API_TOKENS` | the bearer tokens of the settings, [monthly limits](#monthly-limits), trust ladder and vouches, requests, sessions and check routes: entries separated by commas or newlines, each `PRINCIPAL TENANT GRANT TOKEN` ([settings.md](settings.md#who-may-change-them)); a secret, no default | those routes are off, and the boot log names `MEK_API_TOKENS`; a malformed entry is named by its place, never its text |
+| `MEK_REQUEST_UNDO_DAYS` | for how many whole days, 1 to 365, a maintainer can take back [deleting a stranger's request](requests.md#deleting-them) | 7 days |
+| `MEK_REQUEST_REMOVAL_WAIT_HOURS` | how many whole hours, 1 to 720, a confirmed [removal of a request's text](requests.md#removing-a-requests-text) waits | 24 hours |
 | `MEK_ACCOUNTS` | `on` serves sign-up and sign-in to admins signed in through Cloudflare Access, and to nobody without `MEK_ACCESS_*`; `open` serves them to anyone ([accounts.md](accounts.md#who-can-reach-them)); not a secret. Leave it unset until the `MEK_MAIL_*` variables below are set | the `/account` pages and `/api/account*` routes are off, and the boot log names `MEK_ACCOUNTS` |
 | `MEK_APP_DIR` | the app's web build, served under `/app/`; ci/Dockerfile builds it into the image and sets `/app` | `/app/` is a 404 |
 | `MEK_ACCESS_TEAM`, `MEK_ACCESS_AUD`, `MEK_ADMIN_EMAILS` | Cloudflare Access in front of the pages ([access.md](access.md)) | the pages are public, `/admin/` is off, and the boot log says so |
@@ -622,6 +624,15 @@ kept too, with everything a stranger wrote in them, unmasked.
 requests above do, with the same token as the issues; nothing of them is stored. Without the permission they are a 503
 `issues_refused`.
 
+## Removed requests and a restored database
+
+A [removed request](requests.md#removing-a-requests-text) is still in the database provider's history for as long as that
+goes back. Before restoring to an earlier time, save the ids: `SELECT id, removed_ms, removal FROM mek_request_deleted`.
+After it, and before mek serves: in one transaction, `SELECT set_config('mek.delete_requests', 'on', true)`, delete those
+ids from `mek_stranger_request` and insert the saved rows into `mek_request_deleted`
+with `ON CONFLICT (id) DO NOTHING`, as the restored table may hold some of them; then move the counter of
+`mek_stranger_request.id` past the highest of them.
+
 ## Logs
 
 The part of a machine job's log that its check shows, and the output of a box run, are in the fetch cache's bucket
@@ -724,8 +735,11 @@ without the volume, or behind, fills its mirrors from there instead of fetching 
 
 - In the bucket, `git/<owner>/<name>/<sha256>.pack`: git packs, each named by its content, cut at about 32 MiB
   (a single object that is larger makes a larger pack). They hold the repositories' files and history.
+  Beside them, `git/<owner>/<name>/<sha256>.idx`: the packs' indexes, which git builds from a pack, so that a fill
+  needn't.
 - In Postgres, `mek_git_manifest`: one row per repository with its generation, every branch and tag, and the
-  packs' SHA-256 and length. The row is changed only by compare-and-swap on the generation.
+  packs' SHA-256 and length. The row is changed only by compare-and-swap on the generation. Its indexes' SHA-256 and
+  length are in the row too; they can be added without a new generation, as they change nothing of what it holds.
 
 **Publishing**, after each fetch: the row is read before the fetch; what its packs don't have is packed and
 uploaded; then the row is swapped. A pack is stored before a row names it. During a deploy two machines may
@@ -735,19 +749,25 @@ happens at the next start.
 
 **mek never deletes an object**, since a machine that read an older row may still be downloading its packs.
 So each full repack leaves the packs before it behind, and storage grows by about the repository's size every
-32 pushes. Don't expire objects with a lifecycle rule: age doesn't say whether a row still names one.
+32 pushes. Don't expire objects with a lifecycle rule: age doesn't say whether a row still names one. Old `.idx` objects
+are left the same way: those of packs a repack replaced, and any that a fill found no use and that was stored anew.
 
-**Filling** a mirror: the machine downloads the row's packs it lacks, checks each one's length and SHA-256,
-indexes it, checks that everything the refs reach is there, then moves the refs. A mirror that wasn't there is
+**Filling** a mirror: the machine downloads the row's packs it lacks and their indexes, and checks each one's length
+and SHA-256. An index is used if it names its pack's checksum; git builds it instead, one at a time, when the row has
+none, when it is missing or wrong or takes over 10 s to get, or when the mirror with it lacks something the refs reach.
+An index that was no use is taken out of the row there and then, so that a later publish stores one. A pack whose row has no
+index gets one stored at the next publish of a mirror that built it, also when nothing changed. The machine checks
+that everything the refs reach is there, then moves the refs. A mirror that wasn't there is
 built beside its place and renamed into it, so a half-filled one is never read. A machine does this at start,
-before it takes over ([Handover](#handover)), while the one before still serves; after 75 s it takes over
+before it takes over ([Handover](#handover)), while the one before still serves, 4 repositories at once and the
+largest first; after 75 s it takes over
 anyway and the rest goes on. A pack that is missing or wrong is logged as a warning, the repository is
 fetched from GitHub, and all its packs are published anew.
 
 **Backups.** GitHub has every branch and tag, so the bucket is a copy. Keeping packs from being deleted or
 overwritten, with an R2 bucket lock rule, is the owner's option; mek works with one.
 
-**Measuring.** `filled the mirror from object storage` logs `cold`, `packs`, `bytes`, `download_ms`,
+**Measuring.** `filled the mirror from object storage` logs `cold`, `packs`, `bytes`, `indexes_reused`, `download_ms`,
 `index_ms`, `check_ms` and `total_ms`; `published the mirror to object storage` logs `bytes`, `packs`,
 `pack_ms`, `upload_ms`, `swap_ms` and `total_ms`.
 
@@ -1008,7 +1028,7 @@ names in it, each query of the run stores, with the wait for a pooled connection
 (`github.token`, with `kept` if GitHub wasn't asked), the run's commits brought into the mirror (`git.run_mirror`) and waits. They have numbers as attributes, never a token, a name or a
 text. What is about no run (main's Actions runs, the mirrors, the sweep, re-runs, the start) has traces of its own: in the
 metrics, and as a tree in the debug log. `mek_jobs_claim_wait_seconds{kind=...}` is how long a background job was due before
-a runner claimed it. `mek_parses_total{outcome=...}` counts the parses of `nagz()` and `a11yLint()`, and
+a runner claimed it. `mek_parses_total{outcome=...}` counts the parses of `nagz()` and `a11yLint()` and the processes of `repoRules()` and of `plan()`'s scan of the sources, and
 `mek_parse_cpu_seconds{outcome=...}` has their processor time: `judged`, `refused`, past a limit (`size`, `work`, `wait`),
 `stopped` or `busy` (its turn didn't come). A trace has at most 1,500 calls; the root's `calls_left_out` says how many more there were.
 `mek_span_seconds{name=...}` has each span, and the table `mek_run_trace` the trace of each
@@ -1063,6 +1083,7 @@ Neon suspends a database that nobody queries, and bills the hours it is awake.
   global rate limits and the client's share of the repository, gets that far ([requests.md](requests.md));
   a malformed body, a limited client or another repository never does. At most 2 a second, so a
   stranger can keep Neon awake by sending one every few minutes, at the cost of the compute hours.
+- **A maintainer who reads, deletes or restores requests** asks it each time; nobody else's call to those routes does.
 - **An admin's read of issues** asks three times or so, and a few more while it imports. Nothing imports on a timer.
 
 - **An agent** (`/api/repos/*/agents/*`, with a token) asks once per write, per read of the claims and per read of
