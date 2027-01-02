@@ -235,6 +235,28 @@ pub(crate) struct Command {
     pub limit_secs: u64,
 }
 
+/// The command that compiles what `function` with `options` would and runs none of it, for the functions whose compiled
+/// dependencies are kept (`built_deps`). Options that change nothing of what is compiled are not in it, so calls that differ
+/// in them share a set. `coverage` alone for now: of the jobs measured it is the longest whose set is small.
+pub(crate) fn compiles(function: &str, options: Option<&Map<String, Value>>) -> Option<Command> {
+    if function != "coverage" {
+        return None;
+    }
+    let mut fields = options?.clone();
+    // A build script can read the file that a path in `env` names, which no one compares.
+    let paths = |env: &Value| env.as_object().is_some_and(|env| env.values().any(|v| v.as_str().is_some_and(|v| v.contains(['/', '\\']))));
+    if fields.get("env").is_some_and(paths) {
+        return None;
+    }
+    let runs_nothing = |fields: &mut Map<String, Value>| fields.retain(|key, _| !["filter", "ignored", "threads"].contains(&key.as_str()));
+    runs_nothing(&mut fields);
+    fields.get_mut("runs").and_then(Value::as_array_mut).into_iter().flatten().filter_map(Value::as_object_mut).for_each(runs_nothing);
+    let mut command = command(function, Some(&fields)).ok()?;
+    let floor = command.argv.iter().position(|arg| arg == "--floor")?;
+    command.argv.splice(floor..floor.saturating_add(2), ["--build-only".to_owned()]);
+    Some(command)
+}
+
 /// The functions that build, so a warm slot saves them time: cargo's `target/`, and for `bazel` its output base in
 /// the slot's `~/.cache` (also more room than a machine's 8 GB root file system, which an Android build outgrows).
 /// Only these take one. The rest (`format`, the shell and Python checks) run as fast on a clean machine, and would
@@ -1494,6 +1516,20 @@ mod tests {
         assert!(run("coverage", json!({"floor": 72, "packages": ["a"], "runs": [{}]})).is_err());
         assert!(run("coverage", json!({"floor": 101})).is_err());
         assert!(run("coverage", json!({"floor": 50, "runs": [{"env": {}}]})).is_err());
+    }
+
+    #[test]
+    fn a_coverage_that_only_compiles_has_every_option_that_changes_the_build() {
+        let of = |options: Value| compiles("coverage", options.as_object()).map(|c| c.argv.join(" "));
+        let whole = json!({"floor": 72, "features": ["a/b"], "profile": "ci", "filter": "test(x)", "ignored": "only", "threads": 2});
+        let argv = r#"mek tool coverage --build-only --run ["--workspace","--features","a/b","--cargo-profile","ci"]"#;
+        assert_eq!(of(whole).as_deref(), Some(argv));
+        let runs = json!({"floor": 1, "runs": [{"features": ["a/b"], "profile": "ci", "filter": "test(x)"}]});
+        assert_eq!(of(runs).as_deref(), Some(argv));
+        assert_ne!(of(json!({"floor": 72, "features": ["a/b"]})).as_deref(), Some(argv));
+        assert!(compiles("test", json!({}).as_object()).is_none());
+        assert!(of(json!({ "floor": 5, "env": { "SCHEMA": "on" } })).is_some());
+        assert!(of(json!({ "floor": 5, "env": { "SCHEMA": "/work/src/schema.json" } })).is_none(), "a file that no one compares");
     }
 
     #[test]

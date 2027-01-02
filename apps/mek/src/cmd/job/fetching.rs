@@ -41,7 +41,7 @@ pub(super) const STALLED: [&str; 8] = ["--connect-timeout", "30", "--speed-limit
 /// curl's limits for crates, in place of [`STALLED`]: the fetch they stand in for takes some seconds, so a copy that doesn't
 /// come at once is no use. The manifest, the crates ([`crates_get`] adds their time), and main's upload of them, which
 /// nothing waits for but its own job.
-const CRATES_MANIFEST: &str = "connect-timeout = 2\nmax-time = 2\nretry = 0\n";
+pub(super) const CRATES_MANIFEST: &str = "connect-timeout = 2\nmax-time = 2\nretry = 0\n";
 const CRATES_GET: &str = "connect-timeout = 2\nspeed-limit = 1000000\nspeed-time = 2\nretry = 0\n";
 const CRATES_PUT: &str = "connect-timeout = 5\nspeed-limit = 1000000\nspeed-time = 10\nmax-time = 60\nretry = 0\n";
 
@@ -245,7 +245,7 @@ pub(super) fn heard(said: std::thread::JoinHandle<String>) -> String {
 
 /// A level's manifest, or [`Missed::Missing`] when the level has none.
 #[expect(clippy::disallowed_methods, reason = "once per cache level: curl reads its manifest")]
-fn read_manifest(url: &str, scratch: &Path, limits: &str) -> Result<String, Missed> {
+pub(super) fn read_manifest(url: &str, scratch: &Path, limits: &str) -> Result<String, Missed> {
     let config = config_with(scratch, "manifest", url, limits).map_err(Missed::Broken)?;
     let out = Command::new(super::own("curl"))
         .args(["-fsS", "--retry", "2", "--max-filesize", "4096"])
@@ -269,7 +269,7 @@ pub(super) fn has(level: &Object, t: &Tools<'_>) -> bool {
 
 /// Why a level wasn't restored.
 #[derive(Debug)]
-enum Missed {
+pub(super) enum Missed {
     /// With the store's status: a 404 is a level nobody saved, a 403 can be a URL it doesn't take.
     Missing(u16),
     Broken(anyhow::Error),
@@ -542,7 +542,7 @@ fn pack_and_put(
 
 /// `PUT`s `file` to `url` with `curl -T`, through a config so the URL is in no process's arguments.
 #[expect(clippy::disallowed_methods, reason = "once per cache part: curl puts it")]
-fn put(url: &str, file: &Path, scratch: &Path, limits: &str) -> anyhow::Result<()> {
+pub(super) fn put(url: &str, file: &Path, scratch: &Path, limits: &str) -> anyhow::Result<()> {
     let config = config_with(scratch, "save", url, limits)?;
     let mut curl = Command::new(super::own("curl"));
     let out = curl.args(["-fsS", "--retry", "2"]).args(STATUS).arg("-K").arg(&config).arg("-T").arg(file).stdin(Stdio::null()).output();
@@ -613,7 +613,7 @@ pub(super) fn sha256(path: &Path) -> anyhow::Result<(String, u64)> {
     Ok((ctx.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect(), bytes))
 }
 
-fn mb(bytes: u64) -> String {
+pub(super) fn mb(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / 1e6)
 }
 

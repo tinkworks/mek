@@ -939,7 +939,7 @@ only as the rule above says, and writes nothing to main's level.
   still reaches no other, and main's run doesn't take one. It starts a machine only when no run of main has passed with
   these inputs. And `releaseCheck()`, at each push, whose sizes a pull request's are compared with. Once a week also a `test()` with `partition` and `archive: true`, to record how long each test takes, by which
   pull requests' shares are split ([machines.md](machines.md#split-by-recorded-time)). For a repository whose [crates are kept](machines.md#crates-and-git-dependencies), also the first call that fetches each workspace's
-  crates, when `Cargo.lock` isn't the one they were kept for. The other quick checks stay out: they have every file as an input, so no pull request could take the answer. The action results `bazel()` would upload to grotz (#269) and a copy of
+  crates, when `Cargo.lock` isn't the one they were kept for. For one whose [compiled dependencies are tried](machines.md#compiled-dependencies), also a job that only compiles them. The other quick checks stay out: they have every file as an input, so no pull request could take the answer. The action results `bazel()` would upload to grotz (#269) and a copy of
   main's target directory for a slot (#405) are not built; `writes_for_pulls` in `crates/mek-github/src/pipeline.rs`
   is where each is added, and `bazel()`'s remote cache is where #269 turns on uploads for a run of main.
 - **What every other call returns there.** The answer of a call whose `when` is false: `{ skipped: true, conclusion:

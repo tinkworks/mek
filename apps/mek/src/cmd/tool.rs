@@ -77,8 +77,11 @@ pub(crate) enum Command {
     /// `cargo llvm-cov nextest --no-report` for each `--run` (a JSON list of nextest's arguments), then one
     /// report that fails under `--floor` percent of lines.
     Coverage {
-        #[arg(long)]
+        #[arg(long, required_unless_present = "build_only", default_value_t = 0)]
         floor: u8,
+        /// Compile what each `--run` needs, and run and report nothing.
+        #[arg(long)]
+        build_only: bool,
         #[arg(long = "run", required = true)]
         runs: Vec<String>,
     },
@@ -187,7 +190,7 @@ pub(crate) fn run(command: Command) -> anyhow::Result<()> {
         Command::Loom => verify::loom()?,
         Command::GoFormat => go::Module { root: Path::new("."), env: &[] }.format()?,
         Command::GoTest => go::Module { root: Path::new("."), env: &[] }.test()?,
-        Command::Coverage { floor, runs } => coverage(floor, &runs)?,
+        Command::Coverage { floor, build_only, runs } => coverage(floor, build_only, &runs)?,
         Command::Features { runs } => features(&runs)?,
         Command::Clippy { sets, packages, stamp } => {
             let dir = stamp.and_then(std::env::var_os).filter(|v| !v.is_empty()).map(|v| PathBuf::from(v).join(".mek-clippy"));
@@ -553,7 +556,7 @@ fn python_test(dirs: &[String]) -> anyhow::Result<i32> {
     }
 }
 
-fn coverage(floor: u8, runs: &[String]) -> anyhow::Result<i32> {
+fn coverage(floor: u8, build_only: bool, runs: &[String]) -> anyhow::Result<i32> {
     if floor > 100 {
         bail!("--floor is a percentage");
     }
@@ -562,10 +565,16 @@ fn coverage(floor: u8, runs: &[String]) -> anyhow::Result<i32> {
         let mut argv =
             vec!["cargo", "llvm-cov", "nextest", "--locked", "--offline", "--no-report", "--hide-progress-bar", "--no-fail-fast"];
         argv.extend(args.iter().map(String::as_str));
+        if build_only {
+            argv.extend(["-E", "none()", "--no-tests", "pass"]);
+        }
         println!("== {}", argv.join(" "));
         if !status(Path::new("."), &argv)? {
             return Ok(1);
         }
+    }
+    if build_only {
+        return Ok(0);
     }
     let floor = floor.to_string();
     let argv = ["cargo", "llvm-cov", "report", "--summary-only", "--fail-under-lines", floor.as_str()];

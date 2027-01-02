@@ -12,6 +12,7 @@ use mek_core::retry::Instant;
 use mek_core::wait::{Budget, until_blocking};
 
 mod amounts;
+mod built_deps;
 mod crate_cache;
 mod group_reach;
 mod left_open;
@@ -34,6 +35,7 @@ mod sweep;
 mod together;
 mod toml_limits;
 mod traces;
+mod tree;
 mod unpushed;
 
 #[test]
@@ -886,6 +888,7 @@ impl crate::Machines for Machined {
             phases: mek_machines::job::Phases::default(),
             parts: None,
             output_base: None,
+            compared: true,
         });
         let done = mek_machines::dispatch::Done {
             id: "job00001".to_owned(),
@@ -961,6 +964,7 @@ impl crate::Machines for Scripted {
             phases: mek_machines::job::Phases::default(),
             parts: None,
             output_base: None,
+            compared: true,
         });
         let done = mek_machines::dispatch::Done {
             id: "job00001".to_owned(),

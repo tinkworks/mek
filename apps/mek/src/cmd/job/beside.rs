@@ -13,6 +13,7 @@ use anyhow::Context as _;
 use mek_core::clock::lock;
 use mek_core::retry::Sleeper;
 use mek_machines::job::{HANDOFF_FAILED, MAX_HANDOFF, Spec};
+use mek_machines::plain_tar::{Plain, Seen};
 
 use super::fetching::{STALLED, STATUS, UNPACK, bytes_came, config, curl_ended, heard, listen, say};
 use super::{CRAWLING, CRAWLING_SECS, Tools, remove_any};
@@ -109,8 +110,7 @@ impl Archive {
         super::make_private(t.scratch)?;
         let config = config(t.scratch, "handoff-get", &self.url).map_err(failed)?;
         let as_job = t.host.switches_user();
-        let mut tar = t.host.switch();
-        tar.extend(t.host.tools(&["tar", "-xf", "-", "--no-same-owner", "-C"]));
+        let tar = t.host.unpacker();
         let unpacking = async {
             let got = tries(&config, &self.root, &tar, as_job, stop, sleeper).await.map(|bytes| (bytes, began.elapsed()));
             let _ = std::fs::remove_file(&config);
@@ -181,7 +181,7 @@ fn unpack_once(config: &Path, root: &Path, tar: &[String], as_job: bool, limits:
     if as_job {
         super::chown_one(&dir)?;
     }
-    let done = unpack_into(config, &dir, tar, limits, stop).and_then(|bytes| place(&dir, root).map(|()| bytes));
+    let done = unpack_into(config, &dir, tar, limits, None, stop).and_then(|bytes| place(&dir, root).map(|()| bytes));
     let _ = remove_any(&dir);
     done
 }
@@ -205,7 +205,7 @@ fn place(dir: &Path, root: &Path) -> anyhow::Result<()> {
 
 /// Refuses a link of either kind, a FIFO, a socket or a device anywhere in `dir`, as nextest does in an archive it unpacks
 /// itself: the archive is a pull request's, and what is in it is next given to the job's user by root.
-fn only_files(dir: &Path) -> anyhow::Result<()> {
+pub(super) fn only_files(dir: &Path) -> anyhow::Result<()> {
     let mut todo = vec![dir.to_path_buf()];
     while let Some(dir) = todo.pop() {
         for entry in std::fs::read_dir(&dir).with_context(|| format!("listing {}", dir.display()))? {
@@ -223,13 +223,21 @@ fn only_files(dir: &Path) -> anyhow::Result<()> {
 
 /// Whether a file has another name too: a hard link.
 #[cfg(unix)]
-fn is_linked(meta: &std::fs::Metadata) -> bool {
+pub(super) fn is_linked(meta: &std::fs::Metadata) -> bool {
     std::os::unix::fs::MetadataExt::nlink(meta) > 1
 }
 
 #[cfg(not(unix))]
-fn is_linked(_: &std::fs::Metadata) -> bool {
+pub(super) fn is_linked(_: &std::fs::Metadata) -> bool {
     false
+}
+
+/// What an archive has to be once it is unpacked from zstd.
+pub(super) struct Whole<'a> {
+    pub(super) bytes: u64,
+    pub(super) sha256: &'a str,
+    /// What was in the set's other parts.
+    pub(super) seen: &'a Seen,
 }
 
 /// Copies `from` to `to`, and answers how much it was and its SHA-256.
@@ -250,6 +258,21 @@ pub(super) fn hashed(from: &mut impl std::io::Read, to: &mut impl std::io::Write
     }
 }
 
+/// Copies `from` to `to` if it is `whole`, and says what else it is. No more than its length goes to `to`, and nothing that
+/// isn't a plain file or directory of a set ([`Plain`]).
+fn copied_whole(mut from: impl std::io::Read, to: impl std::io::Write, whole: &Whole<'_>) -> Result<(), String> {
+    let mut to = Plain::new(to, whole.seen.clone());
+    // What was refused, before how much more there was: the rest of a refused one is still to be read.
+    let (bytes, sha256) = hashed(&mut std::io::Read::take(&mut from, whole.bytes), &mut to).map_err(|e| format!("unpacking it: {e}"))?;
+    if matches!(from.read(&mut [0u8; 1]), Ok(n) if n > 0) {
+        return Err("it unpacks to more than it may".to_owned());
+    }
+    if bytes != whole.bytes || sha256 != whole.sha256 {
+        return Err(format!("its {bytes} unpacked bytes aren't the ones that were packed"));
+    }
+    to.ended()
+}
+
 /// The pipes that `child` writes to.
 fn pipes(child: &Mutex<Child>) -> (Option<ChildStdout>, Option<ChildStderr>) {
     let mut child = lock(child);
@@ -257,9 +280,16 @@ fn pipes(child: &Mutex<Child>) -> (Option<ChildStdout>, Option<ChildStderr>) {
 }
 
 /// Streams what curl gets through zstd into `tar` in `dir`; the bytes that came, once all three ended well. `tar` runs as
-/// the job's user, whose build wrote the archive.
-#[expect(clippy::disallowed_methods, reason = "once per share: curl, zstd and tar unpack the archive as it arrives")]
-fn unpack_into(config: &Path, dir: &Path, tar: &[String], limits: &[String], stop: &Stop) -> anyhow::Result<u64> {
+/// the job's user, whose build wrote the archive. An archive that isn't `whole` is refused.
+#[expect(clippy::disallowed_methods, reason = "once per archive: curl, zstd and tar unpack it as it arrives")]
+pub(super) fn unpack_into(
+    config: &Path,
+    dir: &Path,
+    tar: &[String],
+    limits: &[String],
+    whole: Option<Whole<'_>>,
+    stop: &Stop,
+) -> anyhow::Result<u64> {
     let (program, args) = tar.split_first().context("no tar")?;
     let mut curl = Command::new(super::own("curl"));
     curl.args(["-fsS", "--max-filesize", &MAX_HANDOFF.to_string()]).args(STALLED).args(limits).args(STATUS).arg("-K").arg(config);
@@ -278,11 +308,20 @@ fn unpack_into(config: &Path, dir: &Path, tar: &[String], limits: &[String], sto
         let (out, said) = pipes(&zstd);
         Ok((zstd, out.context("zstd's stdout")?, listen(said)))
     });
+    let mut other = None;
     let unpacked = zstd.and_then(|(zstd, out, zstd_said)| {
+        let (given, through) = match whole {
+            None => (Stdio::from(out), None),
+            Some(whole) => (Stdio::piped(), Some((out, whole))),
+        };
         let mut tar = Command::new(program);
         tar.args(args).arg(dir).env_clear().envs(std::env::var_os("PATH").map(|path| ("PATH", path)));
-        let tar = stop.start(tar.stdin(out).stdout(Stdio::null()).stderr(Stdio::piped()));
+        let tar = stop.start(tar.stdin(given).stdout(Stdio::null()).stderr(Stdio::piped()));
         let tar = tar.context("starting tar").map(|tar| (listen(pipes(&tar).1), tar));
+        if let (Some((out, whole)), Ok((_, tar))) = (through, &tar) {
+            let to = lock(tar).stdin.take().context("tar's stdin")?;
+            other = copied_whole(out, to, &whole).err();
+        }
         let zstd = (heard(zstd_said), lock(&zstd).wait()?);
         let (said, tar) = tar?;
         Ok([("zstd", zstd), ("tar", (heard(said), lock(&tar).wait()?))])
@@ -290,7 +329,8 @@ fn unpack_into(config: &Path, dir: &Path, tar: &[String], limits: &[String], sto
     let curl_said = curl_said.join().unwrap_or_default();
     let fetched = curl_ended(lock(&curl).wait()?, &curl_said);
     // All that failed: a download cut off fails the two after it, and a full disk the two before.
-    let mut why: Vec<String> = fetched.err().map(|e| e.to_string()).into_iter().collect();
+    let mut why: Vec<String> = other.into_iter().collect();
+    why.extend(fetched.err().map(|e| e.to_string()));
     why.extend(unpacked?.into_iter().filter(|(_, (_, ended))| !ended.success()).map(|(name, (said, _))| format!("{name} failed: {said}")));
     anyhow::ensure!(why.is_empty(), "{}", why.join("; "));
     Ok(bytes_came(&curl_said))
@@ -457,7 +497,7 @@ mod tests {
         let config = config(scratch.path(), "vars", &format!("http://{}/archive", store.address)).expect("a config");
         let tar = ["/bin/sh", "-c", "cat >/dev/null; env > \"$0/vars\""].map(str::to_owned);
         let to = dir.clone();
-        let done = tokio::task::spawn_blocking(move || unpack_into(&config, &to, &tar, &[], &Stop::default())).await;
+        let done = tokio::task::spawn_blocking(move || unpack_into(&config, &to, &tar, &[], None, &Stop::default())).await;
         done.expect("join").expect("unpacked");
         let vars = std::fs::read_to_string(dir.join("vars")).expect("its variables");
         // The shell that says it sets the others.

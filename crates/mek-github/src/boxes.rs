@@ -244,6 +244,7 @@ fn spec(request: &Request, token: String) -> Spec {
         time_limit_secs: request.limit_secs,
         overlay: request.overlay.clone(),
         git: false,
+        tree: None,
         packages: None,
         network: Network::of(request.tier),
         handoff: None,

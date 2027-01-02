@@ -76,7 +76,7 @@ fn pinned(name: &'static str) -> Result<Need, String> {
 /// Names what this mek's tools come from: two meks with the same one give a job the same inputs.
 #[must_use]
 pub fn tools() -> String {
-    format!("{}/{}", super::MEK_VERSION, super::machine_tools())
+    format!("{}/{}/{}", super::MEK_VERSION, super::SOURCE_RULES, super::machine_tools())
 }
 
 /// What the pipeline of the commit `merge` calls for, `merge` being the change's merge into `base`. Both are in the
