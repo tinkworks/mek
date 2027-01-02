@@ -564,14 +564,19 @@ report's `restore_ms`, `download_ms` and `save_ms` carry them.
 Off unless `MEK_CRATE_CACHE` names the repository ([hosting.md](hosting.md)). On tinkworks/erk it took 3.1 to 4.6 s off the fetch phase of
 each of the eight jobs that fetch crates, and 4.1 s off the longest (11.72 to 7.65 s): the `Time:` lines of one check without it
 (erk#225, 2027-01-02 00:06 UTC) and one with it (erk#227, 00:54 UTC).
-Before naming a repository, check that its copy fits the 6 s limit (spectra's `desktop`, 268 MB,
-needs about 45 MB/s) and that it uses no registry with a git index, as `tidy` checks only `git/db`. With it a job on a clean machine restores what cargo downloaded
+Before naming a repository, check that its copy fits the time limit below (spectra's `desktop`, 179 MB, has 11 s: 16 MB/s), that
+no build script of its git dependencies reads their history (below), and that it uses no registry with a git index, as `tidy` checks only `git/db`. With it a job on a clean machine restores what cargo downloaded
 for main before its `cargo fetch`, and downloads the difference only (`crates/mek-github/src/crate_cache.rs`,
 `apps/mek/src/cmd/job/crates.rs`). A warm slot has a cargo home of its own and restores nothing. Nor do a Windows
 target's jobs, whose cache is cargo-xwin's SDK, and the checks of a `together`.
 
 - **What is kept:** `registry/index`, `registry/cache` (the crates as they came) and `git/db` (the bare clones) of the job's
   `CARGO_HOME`. Not `registry/src` and `git/checkouts`, which cargo unpacks again, and not its configuration or credentials.
+- **Git dependencies without their history.** main's job runs `mek tool shallow-fetch` first ([above](#several-checks-on-one-machine)), so a
+  kept clone has one commit. Stable cargo takes it, offline too, and a pull request that names another commit of the dependency downloads what is
+  missing (10 s for rune, 12 s on a whole clone; busy Mac, cargo 1.100.1, 2027-01-02). The price: a build script that counts a git dependency's history (`git describe`,
+  `git rev-list --count`) sees one commit on such a machine. None does in what erk, reseetz, spectra and tot build (their git dependencies' `build.rs`
+  searched for `git`, 2027-01-02: only rune-cli's has it, and none of them builds rune-cli).
 - **One copy** for each workspace, main's newest, as `fetch/<owner>/<repo>/main/crates-<hash of the workspace>`. Its manifest
   names the SHA-256 of the `Cargo.lock` it is of, and the digest's first digit is in the part's name, so that two saves of main for other lockfiles
   write one part only when that digit agrees (1 in 16); the checks below then apply. A pull request that changes `Cargo.lock` restores the same copy. A job that reads while
@@ -582,7 +587,7 @@ target's jobs, whose cache is cargo-xwin's SDK, and the checks of a `together`.
   `Cargo.lock` or after its next start, not at every push. Jobs of pull requests and merge groups have no URL that writes.
 - **Who reads it:** jobs of the same repository. A machine has no credentials for git or a registry, so a private dependency is
   in no copy unless its repository's own job could download it.
-- **A copy that is slow or bad** costs seconds, never the job. A restore ends after 6 s, or 2 s under 1 MB/s (2 s for the manifest), an upload after 60 s, or 10 s
+- **A copy that is slow or bad** costs seconds, never the job. A restore ends after 6 s, or what it takes at 15 MB/s when that is longer, up to 20 s (so a copy over 300 MB has to come faster than 15 MB/s), or 2 s under 1 MB/s (2 s for the manifest), an upload after 60 s, or 10 s
   under 1 MB/s. When cargo refuses what was restored, its home is emptied and `prepare` runs once more without it.
 - **What is checked.** Cargo checks a crate's SHA-256 when it downloads it, and never again: a changed `.crate` in
   `registry/cache` is unpacked and compiled without a word. So `mek job` compares each restored crate with the job's `Cargo.lock` and removes
@@ -601,6 +606,20 @@ runs each. The download from the bucket isn't in it.
 | reseetz | 38 MB | 5.8 to 9.2 s | 3.3 to 3.6 s |
 | spectra | 56 MB | 8.2 to 11.5 s | 3.5 to 4.8 s |
 | spectra's `desktop` | 268 MB | 22.5 to 26.5 s | 6.4 to 9.3 s |
+
+Packed with the history and without it (`tar | zstd`, `cargo fetch --locked` into an empty home, 2027-01-02):
+
+| | With | Without |
+| --- | --- | --- |
+| tot | 31 MB | 26 MB |
+| reseetz | 38 MB | 33 MB |
+| spectra | 56 MB | 48 MB |
+| spectra's `desktop` | 267 MB | 179 MB |
+
+On mek's machines, in the checks of pull requests from 2026-12-28 to 2027-01-02, before any of this: the whole fetch phase of spectra's longest
+job took 25.4 s (median of 14 pushes), and `cargo fetch` in simee's `desktop`, which has rune too, 46.8 s (median of 19 jobs); the Mac's 22.5 to
+26.5 s above are for the fetch alone. mek's other caches came at 31 MB/s (144 MB in 4.6 s) or faster, at which 179 MB take 5.8 s. What a
+restore saves is measured on a machine for erk only.
 
 With the copy of an older `Cargo.lock` of reseetz (1,909 lines differ) the fetch took 1.8 and 2.0 s, against 5.6 and 5.7 s.
 
@@ -656,7 +675,8 @@ know: what cargo prints is the repository's to shape. The log says so in capital
 job: a held version with its name, when it may pass and what to do; "no matching version" with the remark that one may be held.
 
 **With the crate cache** a repository that is on has a copy of its own in the cache, as cargo names its directories by the index. Main's next run writes it.
-After crates.io stood in, nothing is saved. A version that was let through and is found bad later still comes out of the copy.
+After crates.io stood in, nothing is saved. Its git dependencies have their history:
+`mek tool shallow-fetch` comes after this fetch and finds them there. A version that was let through and is found bad later still comes out of the copy.
 
 **Compiled dependencies** depend on that directory too: cargo builds them again when the source changes. Measured on a busy Mac,
 2027-01-01, cargo 1.101.0 with 8 jobs, `cargo check --locked --offline --workspace --all-targets` of erk at 0fa0117 in one target directory,

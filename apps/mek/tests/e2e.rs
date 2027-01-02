@@ -5996,6 +5996,40 @@ async fn stranger_requests_on_test_backend() {
     }
 }
 
+/// A rollback (mek before migration 50): that version's deletion of old requests is skipped, without an error, and it
+/// still keeps new ones. Only a transaction that asks for it deletes, and the next one doesn't by itself.
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_version_before_deletes_no_request_on_test_backend() {
+    use mek_server::requests::{NewRequest, PgRequests, Requests as _};
+    let Some(db) = test_database().await else { return };
+    test_migrator(Some(&db)).up_all().await.expect("migrations");
+    let pool = mek_db::pg::pool(db.url(), 2).expect("pool");
+    let store = PgRequests::new(pool.clone());
+    let scope = mek_settings::store::Scope::repository("rolled-back", "r").expect("scope");
+    for (title, at_ms) in [("old", 5), ("new", 9)] {
+        store.add(&NewRequest::new(scope.clone(), title, "", at_ms).expect("a request")).await.expect("add");
+    }
+    let mut c = pool.get().await.expect("a connection");
+    // The statement of that version's `add`, in a transaction as there.
+    let old = "DELETE FROM mek_stranger_request WHERE tenant = $1 AND at_ms < $2";
+    let tx = c.transaction().await.expect("begin");
+    assert_eq!(tx.execute(old, &[&"rolled-back", &9i64]).await.expect("no error"), 0);
+    tx.execute("INSERT INTO mek_stranger_request (at_ms, tenant, repository, title, body) VALUES (10, 'rolled-back', 'r', 'its', '')", &[])
+        .await
+        .expect("it keeps the next one");
+    tx.commit().await.expect("commit");
+    let titles = async || store.list(&scope, 10).await.expect("list").into_iter().map(|r| r.title).collect::<Vec<_>>();
+    assert_eq!(titles().await, ["its", "new", "old"]);
+
+    let tx = c.transaction().await.expect("begin");
+    tx.query_one("SELECT set_config('mek.delete_requests', 'on', true)", &[]).await.expect("set");
+    assert_eq!(tx.execute(old, &[&"rolled-back", &9i64]).await.expect("delete"), 1);
+    tx.commit().await.expect("commit");
+    assert_eq!(titles().await, ["its", "new"]);
+    assert_eq!(c.execute(old, &[&"rolled-back", &99i64]).await.expect("no error"), 0, "the setting ended with its transaction");
+}
+
 /// Box runs kept for the next mek (mek#387): in memory and on Postgres.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn box_runs_on_test_backend() {
