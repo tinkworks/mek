@@ -62,9 +62,11 @@ platform around mek (waaagh, grotz, erk, reseetz, tot), provenance, secrets, tru
   protocol. Other toolchains and backends come as built-in functions, one at a time.
 - Code moves to mek (owner, 2026-12-18): mek becomes where a repository's code is stored, and GitHub a mirror
   of it, one repository at a time ([#183](https://github.com/tinkworks/mek/issues/183)). Until a repository
-  moves, GitHub stays primary for it and mek mirrors it (#51). Issues (GitHub's shape, synced both ways, with
-  mek's own fields) and changes as stacked CRs, one per commit, stay as decided on 2026-12-13; the owner
-  decides when mek becomes primary for those, asked again as features land.
+  moves, GitHub stays primary for it and mek mirrors it (#51). Changes as stacked CRs, one per commit,
+  stay as decided on 2026-12-13; the owner decides when mek becomes primary for those, asked again as features land.
+- mek keeps its own issues (owner, 2027-01-01), in GitHub's shape with mek's own fields ([issues.md](issues.md)).
+  mek's issues and CRs have normal numbers from one sequence; GitHub's issues and pull requests are `gh-12` in mek.
+  Syncing them with GitHub both ways, decided on 2026-12-13, stays planned at very low priority, and nothing waits for it.
 - Git data starts as bare repositories on a Fly volume, served by `git` itself (owner, 2026-12-18,
   [#184](https://github.com/tinkworks/mek/issues/184)); packs move to object storage with refs in Postgres once
   more than one machine serves git or the volume is the bottleneck. GitHub's mirror is the backup meanwhile.
@@ -1264,14 +1266,14 @@ logic of the first four is already separate and pure. Read at each `main` on 202
 | | `judge(&Plan, &BTreeMap<String, Job>)` | `(bool, String)`: green, and the summary | making a `Job` from code |
 | lock-rules | `compare(old: &Lock, new: &Lock, allow_duplicate: &[String], warn: &[Kind])` | `Report`: `changes`, `warnings`, `problems` | |
 | | `stale(lock: &Lock, with: &Lock, with_name: &str)` | crates compared, and the problems | |
-| repo-rules | `Rules::parse(&str)`, `Rules::check(&self, only, paths, read, base)`; `read` gives a file's text | `Checked`: `problems`, `notes` | reading a `Problem`'s place, rule and message |
+| repo-rules | `Rules::parse(&str)`, `Rules::check(&self, only, paths, tree, read, base)`; `tree` is what git lists, `read` gives a file's text | `Checked`: `problems`, `notes` | reading a `Problem`'s place, rule and message |
 | release-plan | `decide(&Version, &Event, Option<&Changelog>)`, `manifest::version(&str)` | `Decision`: `mode`, `why`, `version` | reading a `Decision`'s fields |
 | one-unit | `test(dir, &Unit, name, extra)`, `affected(dir, base, options)`, `walk(dir, &Unit, name, &Range)` | `Verdict`, and the output | a directory as input (it uses the current one), and output that is returned |
 | ci-setup | `ready(&Code, &[Want], &dyn Cache)` | for each part `hit`, `partial`, `miss` or a `Failure` | a cache that isn't GitHub's, which only Actions can reach, and no GitHub outputs |
 
 ## What psychoscript costs
 
-mek uses version 0.9.0 without its locale tables. It brings 43 crates, 15 of them its JavaScript
+mek uses version 0.10.3 without its locale tables. It brings 43 crates, 15 of them its JavaScript
 parser. Today it is only a test's dependency, so the server doesn't carry it yet.
 
 | In the server | Without | With |
@@ -1280,7 +1282,7 @@ parser. Today it is only a test's dependency, so the server doesn't carry it yet
 | Release build from nothing | 157 CPU seconds | 300 |
 | `cargo check` from nothing | 46 CPU seconds | 66 |
 
-Medians of 3 runs on an Apple M3 Max, busy with other builds, 2026-12-13, in a copy of mek whose
+Medians of 3 runs with version 0.9.0 on an Apple M3 Max, busy with other builds, 2026-12-13, in a copy of mek whose
 `main` runs a program: `cargo build --release -p mek --features postgres`, `cargo check` likewise.
 
 Against this repository's rules:

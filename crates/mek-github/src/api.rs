@@ -1644,7 +1644,16 @@ impl InstallationApi<'_> {
     /// repository too, which has it as the pull request's. `path` is mek's own, or one a parsed rules file
     /// or a pipeline named and mek validated, never raw text from a stranger: it is percent-encoded here.
     pub(crate) async fn file(&self, what: &'static str, at: &Sha, path: &str, max: usize) -> Result<File, Error> {
-        let path = format!("/repos/{}/contents/{}?ref={at}", self.repository, encoded(path));
+        self.raw(what, format!("/repos/{}/contents/{}?ref={at}", self.repository, encoded(path)), max).await
+    }
+
+    /// The blob with this id, if it has at most `max` bytes. A symbolic link's is the path it points to; asked for by
+    /// path ([`InstallationApi::file`]), GitHub answers with the file there instead.
+    pub(crate) async fn blob(&self, what: &'static str, id: &str, max: usize) -> Result<File, Error> {
+        self.raw(what, format!("/repos/{}/git/blobs/{}", self.repository, encoded(id)), max).await
+    }
+
+    async fn raw(&self, what: &'static str, path: String, max: usize) -> Result<File, Error> {
         let token = self.fresh(Tokens::MARGIN_MS).await?;
         match self.counted().call_up_to(what, Method::GET, &path, &token, true, None, max.saturating_add(1).min(MAX_TREE)).await {
             Ok(answer) if answer.status == StatusCode::NOT_FOUND => Ok(File::Missing),
