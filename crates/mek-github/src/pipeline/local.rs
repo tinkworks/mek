@@ -12,6 +12,7 @@ use super::{
     workspace_manifests,
 };
 use crate::mirrored::Mirror;
+use crate::repo_toml;
 use mek_core::packages::Package;
 use mek_runs::JobId;
 use psychoscript::HostValue;
@@ -226,6 +227,7 @@ impl Calls<'_> {
             let mut all = Vec::new();
             for manifest in workspace_manifests(&self.entries).into_iter().take(MAX_MANIFESTS) {
                 let text = self.files.text(&manifest.path, MAX_TEXT).await?.unwrap_or_default();
+                repo_toml::check(&text).map_err(|why| format!("{} can't be read: {why}", manifest.path))?;
                 all.extend(package_name(&text));
             }
             all.sort();
@@ -341,7 +343,7 @@ impl Calls<'_> {
 /// The exact version a toolchain file names. `None` for a channel that moves, and for a toolchain by its `path`, whose
 /// programs can be the repository's own.
 fn pinned_rust(text: &str) -> Option<String> {
-    let channel = match text.parse::<toml::Table>() {
+    let channel = match repo_toml::parse::<toml::Table>(text) {
         Ok(table) => {
             let toolchain = table.get("toolchain")?;
             if toolchain.get("path").is_some() {
@@ -349,8 +351,9 @@ fn pinned_rust(text: &str) -> Option<String> {
             }
             toolchain.get("channel")?.as_str()?.to_owned()
         }
+        Err(repo_toml::Unread::Limit) => return None,
         // The old form: the channel alone.
-        Err(_) => text.trim().to_owned(),
+        Err(repo_toml::Unread::Toml) => text.trim().to_owned(),
     };
     let parts: Vec<&str> = channel.split('.').collect();
     let exact = parts.len() == 3 && parts.iter().all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
@@ -372,6 +375,8 @@ mod tests {
         assert_eq!(pinned_rust(&toml("channel = \"1.101.0\"\npath = \"tools/rust\"")), None);
         assert_eq!(pinned_rust("stable\n"), None);
         assert_eq!(pinned_rust(""), None);
+        let over = format!("x = {}{}", "[".repeat(repo_toml::MAX_LEVELS), "]".repeat(repo_toml::MAX_LEVELS));
+        assert_eq!(pinned_rust(&format!("{over}\n{}", toml("channel = \"1.101.0\""))), None, "over a limit");
     }
 
     /// Each tool of a neutral function is one that `ci/tools.txt` pins.

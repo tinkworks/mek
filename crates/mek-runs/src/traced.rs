@@ -4,8 +4,8 @@
 //! A span has no argument of the call, no answer and no error's text: those can have what a stranger wrote.
 
 use crate::{
-    Answer, Boot, Call, Commit, Coverage, Dated, Ending, Error, Found, Held, Job, JobId, Listed, LocalAnswer, LocalId, Log, MainRun,
-    MainRuns, NewRun, Opened, Place, Posted, Run, RunId, RunOf, Scope, Seen, Store, Timing, Trace, posted::Turn,
+    Answer, Boot, Call, Commit, Contradicted, Coverage, Dated, Disagreements, Ending, Error, Found, Held, Job, JobId, Listed, LocalAnswer,
+    LocalId, Log, MainRun, MainRuns, NewRun, Opened, Place, Posted, Run, RunId, RunOf, Scope, Seen, Store, Timing, Trace, posted::Turn,
 };
 use mek_core::cache::BoxFut;
 use mek_core::span;
@@ -87,6 +87,14 @@ impl Store for Traced<dyn Store> {
 
     fn take_back(&self, job: JobId) -> BoxFut<'_, Result<Vec<RunId>, Error>> {
         query("runs.take_back", self.0.take_back(job), Vec::len)
+    }
+
+    fn contradict(&self, job: JobId) -> BoxFut<'_, Result<Contradicted, Error>> {
+        query("runs.contradict", self.0.contradict(job), |found| found.runs.len())
+    }
+
+    fn disagreements(&self) -> BoxFut<'_, Result<Vec<Disagreements>, Error>> {
+        query("runs.disagreements", self.0.disagreements(), Vec::len)
     }
 
     fn revoke_signers<'a>(&'a self, keep: &'a [[u8; 32]]) -> BoxFut<'a, Result<Vec<RunId>, Error>> {

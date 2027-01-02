@@ -7,6 +7,7 @@
 
 use crate::api::{Error, File, Sha};
 use crate::pipeline::{Context, digest};
+use crate::repo_toml;
 use crate::summary::fenced;
 use mek_core::clock::lock;
 use mek_runs::{Answer, Inputs, Job, Kind, Outcome};
@@ -21,8 +22,8 @@ const RELEASE_PLAN: &str = "release-plan 0.5.1";
 
 const MANIFEST: &str = "Cargo.toml";
 
-/// The longest manifest or changelog mek reads: release-plan's own limit on a manifest, and its caller's to set on a
-/// changelog.
+/// The longest changelog mek reads, which release-plan leaves to its caller. A manifest is read within the limits of
+/// `repo_toml.rs`.
 const MAX_TEXT: usize = 1 << 20;
 
 const MAX_PATH: usize = 200;
@@ -120,6 +121,7 @@ impl Context<'_> {
             File::Missing => Ok(None),
             File::TooLarge => Err(format!("`{path}` is over {} KiB, the most mek reads of it", MAX_TEXT >> 10)),
             File::Bytes(bytes) => match String::from_utf8(bytes.into()) {
+                Ok(text) if path == MANIFEST && repo_toml::check(&text).is_err() => Err(format!("`{path}` is over what mek reads of it")),
                 Ok(text) => Ok(Some((text, (format!("{slot}:{path}"), entry.kind, entry.sha.clone())))),
                 Err(_) => Err(format!("`{path}` isn't UTF-8 text")),
             },

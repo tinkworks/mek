@@ -25,7 +25,7 @@ heads, and new heads ran everything again.
 
 ## `mek pr stack` and `mek pr land` (built)
 
-- `mek pr stack N` finds N's stack through GitHub. Going down, it follows the branch each pull request is on to
+- `mek pr stack gh-N` finds N's stack through GitHub. Going down, it follows the branch each pull request is on to
   the one open pull request with that branch, until it reaches the default branch. Going up, it follows the one
   open pull request on the top layer's branch. A fork's branch is never a layer, and neither is a branch that
   two pull requests share. Each layer's checks count with the checks the default branch requires, where it
@@ -34,7 +34,7 @@ heads, and new heads ran everything again.
   needn't be up to date (main's own run shows it). A draft, a conflict or a rule of the branch it is on holds
   the layer too. A layer is also checked to have the layer below's
   head in it (GitHub's compare): if it doesn't, its checks never saw what will land under it.
-- `mek pr land N` lands every layer up to N, bottom first, or nothing. First a pure function (`plan` in
+- `mek pr land gh-N` lands every layer up to N, bottom first, or nothing. First a pure function (`plan` in
   `crates/mek-cli/src/table/land.rs`) decides from the stack and each layer's verdict alone, so the same facts
   always give the same answer. A property test checks that the answer is all or nothing, and the same each
   time. Then each layer is squash-merged with `sha` set to the head that was judged, so a push in between makes

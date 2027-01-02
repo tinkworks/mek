@@ -91,7 +91,7 @@ async fn begin<T: DeserializeOwned>(
     let unserved = || missing("mek doesn't serve this repository");
     let reads = state.0.github.as_ref().map(mek_github::Receiver::pulls).ok_or_else(unserved)?;
     let repository = reads.served(&format!("{owner}/{repo}")).ok_or_else(unserved)?;
-    let number = number(pull).ok_or_else(|| missing("no such pull request"))?;
+    let number = wire::github_number(pull).ok_or_else(|| missing("no such pull request"))?;
     let signed =
         api.signed(headers, email).ok_or_else(|| forget(refuse(StatusCode::UNAUTHORIZED, wire::GITHUB_SIGNED_OUT, "sign in to GitHub")))?;
     let deadline = arrived.deadline(state.0.request_timeout);

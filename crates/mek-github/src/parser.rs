@@ -1,7 +1,8 @@
 //! The size and time limits of a parse. A syntax tree is many times larger than its text, by a factor that depends on the text,
 //! so a limit on bytes doesn't bound what a parse takes. `nagz()` and `a11yLint()` therefore parse in a process of their
 //! own, this same binary started as `mek __parse`, which ends itself once it is past one of its [`Limits`]. What was being
-//! judged then has no answer, and its job says so and doesn't pass. The server ends it too when the run is dropped.
+//! judged then has no answer, and its job says so and doesn't pass. `repoRules()` has such a process too, with limits and
+//! messages of its own (`rules.rs`), and so has `plan()`'s scan of the sources (`sources.rs`). The server ends it too when the run is dropped.
 //!
 //! The server sends the files and the process sends back the answer, with one question in between when nagz asks for a
 //! file that mek holds back. Each message is a frame: eight bytes of length, then the bytes. The process gets none of the
@@ -13,9 +14,10 @@ use mek_core::clock::lock;
 use mek_runs::{Answer, Outcome};
 use mek_telemetry::metrics::{Metrics, Parsed};
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -214,7 +216,7 @@ pub(crate) async fn in_turn(
 }
 
 /// Why a parse gave no answer.
-enum Stopped {
+pub(crate) enum Stopped {
     /// It said why itself.
     Said(String),
     /// It is gone, or what it sent makes no sense.
@@ -227,20 +229,20 @@ impl From<io::Error> for Stopped {
     }
 }
 
-fn wrong(what: &str) -> io::Error {
+pub(crate) fn wrong(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what.to_owned())
 }
 
-fn send(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn send(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     out.write_all(&u64::try_from(bytes.len()).map_err(io::Error::other)?.to_le_bytes())?;
     out.write_all(bytes)
 }
 
-fn receive(from: &mut impl Read) -> io::Result<Vec<u8>> {
+pub(crate) fn receive(from: &mut impl Read) -> io::Result<Vec<u8>> {
     receive_within(from, MAX_FRAME)
 }
 
-fn receive_within(from: &mut impl Read, most: u64) -> io::Result<Vec<u8>> {
+pub(crate) fn receive_within(from: &mut impl Read, most: u64) -> io::Result<Vec<u8>> {
     let mut length = [0; 8];
     from.read_exact(&mut length)?;
     let length = u64::from_le_bytes(length);
@@ -252,11 +254,11 @@ fn receive_within(from: &mut impl Read, most: u64) -> io::Result<Vec<u8>> {
     if u64::try_from(bytes.len()).ok() == Some(length) { Ok(bytes) } else { Err(io::ErrorKind::UnexpectedEof.into()) }
 }
 
-fn send_json(out: &mut impl Write, value: &Value) -> io::Result<()> {
+pub(crate) fn send_json(out: &mut impl Write, value: &Value) -> io::Result<()> {
     send(out, value.to_string().as_bytes())
 }
 
-fn receive_json(from: &mut impl Read) -> io::Result<Value> {
+pub(crate) fn receive_json(from: &mut impl Read) -> io::Result<Value> {
     Ok(serde_json::from_slice(&receive(from)?)?)
 }
 
@@ -268,6 +270,12 @@ fn list<T: serde::de::DeserializeOwned>(value: &Value, name: &str) -> io::Result
 /// The process's side: reads one question, answers it, and is done.
 fn serve(from: &mut impl Read, out: &mut impl Write) -> io::Result<()> {
     let question = receive_json(from)?;
+    if question["repoRules"].is_string() {
+        return crate::rules::serve(&question, from, out);
+    }
+    if question["platforms"].is_array() {
+        return crate::sources::serve(&question, from, out);
+    }
     let paths: Vec<String> = list(&question, "files")?;
     let mut files = Vec::with_capacity(paths.len());
     for path in paths {
@@ -285,15 +293,28 @@ fn serve(from: &mut impl Read, out: &mut impl Write) -> io::Result<()> {
         let mut load = |paths: &[String]| ask_for(paths, from, out).map_err(|error| format!("mek's parse lost the server: {error}"));
         nagz_here(merge, &mut load, question["allowWarnings"] == true, &mut cache)
     };
-    let said = match &judged {
-        Ok(answer) => json!({"outcome": answer.outcome.as_str(), "value": answer.value, "summary": answer.summary}),
-        Err(why) => json!({"refused": why}),
-    };
-    send_json(out, &said)?;
+    send_json(out, &said(&judged))?;
     if question["keep"] == true && judged.is_ok() {
         send(out, &cache)?;
     }
     out.flush()
+}
+
+/// What was judged, as the process says it; [`heard`] is the server's side.
+pub(crate) fn said(judged: &Result<Answer, String>) -> Value {
+    match judged {
+        Ok(answer) => json!({"outcome": answer.outcome.as_str(), "value": answer.value, "summary": answer.summary}),
+        Err(why) => json!({"refused": why}),
+    }
+}
+
+pub(crate) fn heard(said: &Value) -> Result<Answer, Stopped> {
+    if let Some(why) = said["refused"].as_str() {
+        return Err(Stopped::Said(why.to_owned()));
+    }
+    let outcome = Outcome::ALL.iter().find(|outcome| said["outcome"] == outcome.as_str());
+    let (Some(outcome), Some(summary)) = (outcome, said["summary"].as_str()) else { return Err(wrong("no answer").into()) };
+    Answer::new(*outcome, said["value"].clone(), summary).map_err(|error| Stopped::Said(error.to_string()))
 }
 
 /// Asks the server for the bytes of the held files at `paths`.
@@ -332,12 +353,7 @@ fn ask(
             out.flush()?;
             continue;
         }
-        if let Some(why) = said["refused"].as_str() {
-            return Err(Stopped::Said(why.to_owned()));
-        }
-        let outcome = Outcome::ALL.iter().find(|outcome| said["outcome"] == outcome.as_str());
-        let (Some(outcome), Some(summary)) = (outcome, said["summary"].as_str()) else { return Err(wrong("no answer").into()) };
-        let answer = Answer::new(*outcome, said["value"].clone(), summary).map_err(|error| Stopped::Said(error.to_string()))?;
+        let answer = heard(&said)?;
         if let Some(cache) = cache.filter(|_| question["keep"] == true) {
             // The answer stands without it: the next call has the cache this one had.
             match receive_within(from, crate::nagz_cache::MAX_CACHE as u64) {
@@ -403,7 +419,7 @@ impl Running {
 }
 
 /// What a started process reads from and writes to, and what ends it.
-type Started<'a> = (std::process::ChildStdin, std::process::ChildStdout, Ends<'a>);
+type Started<'a> = (ChildStdin, ChildStdout, Ends<'a>);
 
 /// A started process, ended and waited for when it is dropped.
 struct Ends<'a>(&'a Running);
@@ -484,6 +500,11 @@ fn unjudged(code: Option<i32>, limits: Limits) -> Unjudged {
     }
 }
 
+/// The program that parses, when the server has one.
+pub(crate) fn program() -> Option<&'static Path> {
+    PROGRAM.get().map(PathBuf::as_path)
+}
+
 /// [`ask`]s a process of `program`, which has `limits`.
 fn ask_process(
     (program, limits, running): (&Path, Limits, &Running),
@@ -492,6 +513,19 @@ fn ask_process(
     load: &mut Load<'_>,
     cache: Option<&mut Vec<u8>>,
 ) -> Result<Answer, Unjudged> {
+    with_process((program, limits, running), |from, out, bytes| {
+        let sent = |file: &Vec<u8>| bytes.set(bytes.get().saturating_add(file.len()));
+        let mut load = |paths: &[String]| load(paths).inspect(|files| files.iter().for_each(sent));
+        ask(from, out, question, files.inspect(sent), &mut load, cache)
+    })
+}
+
+/// What `talk` gets from a process of `program`, which has `limits`. `talk` reads from it, writes to it, and counts the
+/// files' bytes it sent, for the log.
+pub(crate) fn with_process<T>(
+    (program, limits, running): (&Path, Limits, &Running),
+    talk: impl FnOnce(&mut BufReader<ChildStdout>, &mut BufWriter<ChildStdin>, &Cell<usize>) -> Result<T, Stopped>,
+) -> Result<T, Unjudged> {
     #[expect(clippy::disallowed_methods, reason = "only a process can be bounded and ended, whatever it parses")]
     let mut command = Command::new(program);
     command.arg(ARGUMENT).args(arguments(limits)).env_clear().stdin(Stdio::piped()).stdout(Stdio::piped());
@@ -501,10 +535,8 @@ fn ask_process(
         count(Parsed::Stopped, None);
         Unjudged::Stopped("nothing was judged: mek couldn't start the process that parses".to_owned())
     })?;
-    let bytes = std::cell::Cell::new(0usize);
-    let sent = |file: &Vec<u8>| bytes.set(bytes.get().saturating_add(file.len()));
-    let mut load = |paths: &[String]| load(paths).inspect(|files| files.iter().for_each(sent));
-    let asked = ask(&mut BufReader::new(output), &mut BufWriter::new(input), question, files.inspect(sent), &mut load, cache);
+    let bytes = Cell::new(0usize);
+    let asked = talk(&mut BufReader::new(output), &mut BufWriter::new(input), &bytes);
     let (status, worked) = process.end();
     match asked {
         Ok(answer) => {

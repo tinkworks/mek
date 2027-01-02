@@ -124,32 +124,32 @@ pub fn pulls(repository: &str, state: Option<&str>, after: Option<&str>) -> Stri
 
 /// `GET`: one pull request.
 pub fn pull(repository: &str, number: u64) -> String {
-    format!("{REPOSITORIES}/{repository}/pulls/{number}")
+    format!("{REPOSITORIES}/{repository}/pulls/gh-{number}")
 }
 
 /// `GET`: the checks on a pull request's head.
 pub fn pull_checks(repository: &str, number: u64) -> String {
-    format!("{REPOSITORIES}/{repository}/pulls/{number}/checks")
+    format!("{REPOSITORIES}/{repository}/pulls/gh-{number}/checks")
 }
 
 /// `GET`: the files a pull request changes, a page of them; `?after=<next>`.
 pub fn pull_files(repository: &str, number: u64, after: Option<&str>) -> String {
-    code(repository, &format!("pulls/{number}/files"), &[("after", after)])
+    code(repository, &format!("pulls/gh-{number}/files"), &[("after", after)])
 }
 
 /// `GET`: one changed file's hunks; `?path=` and `?page=`, the [`PullFiles::page`] that listed it.
 pub fn pull_patch(repository: &str, number: u64, path: &str, page: u32) -> String {
-    code(repository, &format!("pulls/{number}/patch"), &[("path", Some(path)), ("page", Some(&page.to_string()))])
+    code(repository, &format!("pulls/gh-{number}/patch"), &[("path", Some(path)), ("page", Some(&page.to_string()))])
 }
 
 /// `GET`: a pull request's comments, reviews and review threads.
 pub fn pull_conversation(repository: &str, number: u64) -> String {
-    format!("{REPOSITORIES}/{repository}/pulls/{number}/conversation")
+    format!("{REPOSITORIES}/{repository}/pulls/gh-{number}/conversation")
 }
 
 /// `GET`: the stack a pull request is in, each layer judged for the branch it lands on; [`PullStack`].
 pub fn pull_stack(repository: &str, number: u64) -> String {
-    format!("{REPOSITORIES}/{repository}/pulls/{number}/stack")
+    format!("{REPOSITORIES}/{repository}/pulls/gh-{number}/stack")
 }
 
 /// `GET`: the issues mek keeps of a repository, the highest number first; `?state=open` (the default), `closed` or
@@ -160,7 +160,14 @@ pub fn issues(repository: &str, state: Option<&str>, before: Option<u64>) -> Str
 
 /// `GET`: one issue, with its text and mek's own fields.
 pub fn issue(repository: &str, number: u64) -> String {
-    format!("{REPOSITORIES}/{repository}/issues/{number}")
+    format!("{REPOSITORIES}/{repository}/issues/gh-{number}")
+}
+
+/// A number of GitHub's issue, pull request or milestone, as a route, an address or a command names it: `gh-12`,
+/// or the bare `12` of before, which still means GitHub's (docs/issues.md, "Numbers"). From 1, in digits alone.
+pub fn github_number(text: &str) -> Option<u64> {
+    let digits = text.strip_prefix("gh-").unwrap_or(text);
+    Some(digits).filter(|d| d.bytes().all(|b| b.is_ascii_digit()))?.parse().ok().filter(|n| *n > 0)
 }
 
 /// `GET`: a repository's milestones from GitHub, the least done first; `?state=open` (the default) or `closed`, and
@@ -172,7 +179,7 @@ pub fn milestones(repository: &str, state: Option<&str>, after: Option<&str>) ->
 /// `GET`: one milestone and a page of its issues from GitHub; `?state=open` (the default) or `closed`, of the issues,
 /// and `?after=<next>`.
 pub fn milestone(repository: &str, number: u64, state: Option<&str>, after: Option<&str>) -> String {
-    code(repository, &format!("milestones/{number}"), &[("state", state), ("after", after)])
+    code(repository, &format!("milestones/gh-{number}"), &[("state", state), ("after", after)])
 }
 
 /// [`IssueSync::problem`], and the milestones' error code, while the GitHub App may not read the repository's issues.
@@ -233,37 +240,37 @@ pub const OUTCOME_UNKNOWN: &str = "outcome_unknown";
 
 /// `POST` [`NewComment`]: a comment under the description; [`Written`].
 pub fn pull_comments(repository: &str, number: u64) -> String {
-    format!("{REPOSITORIES}/{repository}/pulls/{number}/comments")
+    format!("{REPOSITORIES}/{repository}/pulls/gh-{number}/comments")
 }
 
 /// `POST` [`NewReview`]: a review of the head; [`Written`].
 pub fn pull_reviews(repository: &str, number: u64) -> String {
-    format!("{REPOSITORIES}/{repository}/pulls/{number}/reviews")
+    format!("{REPOSITORIES}/{repository}/pulls/gh-{number}/reviews")
 }
 
 /// `POST` [`NewReply`]: a reply in the thread whose first comment is `comment`; [`Written`].
 pub fn thread_replies(repository: &str, number: u64, comment: u64) -> String {
-    format!("{REPOSITORIES}/{repository}/pulls/{number}/threads/{comment}/replies")
+    format!("{REPOSITORIES}/{repository}/pulls/gh-{number}/threads/{comment}/replies")
 }
 
 /// `POST` [`NewLineComment`]: a new thread on a line of the diff; [`Written`].
 pub fn pull_line_comments(repository: &str, number: u64) -> String {
-    format!("{REPOSITORIES}/{repository}/pulls/{number}/line-comments")
+    format!("{REPOSITORIES}/{repository}/pulls/gh-{number}/line-comments")
 }
 
 /// `POST` [`MergePull`]; [`Merged`].
 pub fn pull_merge(repository: &str, number: u64) -> String {
-    format!("{REPOSITORIES}/{repository}/pulls/{number}/merge")
+    format!("{REPOSITORIES}/{repository}/pulls/gh-{number}/merge")
 }
 
 /// `POST` [`LandStack`]: lands the stack up to this pull request, bottom first; [`Landed`].
 pub fn pull_land(repository: &str, number: u64) -> String {
-    format!("{REPOSITORIES}/{repository}/pulls/{number}/land")
+    format!("{REPOSITORIES}/{repository}/pulls/gh-{number}/land")
 }
 
 /// `POST` [`SetPullState`]: closes or reopens; [`PullState`].
 pub fn pull_state(repository: &str, number: u64) -> String {
-    format!("{REPOSITORIES}/{repository}/pulls/{number}/state")
+    format!("{REPOSITORIES}/{repository}/pulls/gh-{number}/state")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -960,21 +967,25 @@ mod tests {
         assert_eq!(log(7, 9), "/api/app/runs/7/jobs/9/log");
         assert_eq!(runs(None, None), RUNS);
         assert_eq!(runs(Some("o/r"), Some(5)), "/api/app/runs?repo=o/r&before=5");
+        assert_eq!((github_number("gh-12"), github_number("12")), (Some(12), Some(12)));
+        for bad in ["", "gh-", "gh-0", "0", "+1", "gh-+1", "GH-1", "gh-gh-1", "mek-1", "99999999999999999999"] {
+            assert_eq!(github_number(bad), None, "{bad}");
+        }
         assert_eq!(pulls("o/r", None, None), "/api/app/repositories/o/r/pulls");
         assert_eq!(pulls("o/r", Some("closed"), Some("2")), "/api/app/repositories/o/r/pulls?state=closed&after=2");
-        assert_eq!(pull("o/r", 7), "/api/app/repositories/o/r/pulls/7");
-        assert_eq!(pull_checks("o/r", 7), "/api/app/repositories/o/r/pulls/7/checks");
-        assert_eq!(pull_files("o/r", 7, Some("2")), "/api/app/repositories/o/r/pulls/7/files?after=2");
-        assert_eq!(pull_patch("o/r", 7, "a b&c", 1), "/api/app/repositories/o/r/pulls/7/patch?path=a%20b%26c&page=1");
-        assert_eq!(pull_conversation("o/r", 7), "/api/app/repositories/o/r/pulls/7/conversation");
-        assert_eq!(pull_comments("o/r", 7), "/api/app/repositories/o/r/pulls/7/comments");
-        assert_eq!(pull_reviews("o/r", 7), "/api/app/repositories/o/r/pulls/7/reviews");
-        assert_eq!(thread_replies("o/r", 7, 3), "/api/app/repositories/o/r/pulls/7/threads/3/replies");
-        assert_eq!(pull_line_comments("o/r", 7), "/api/app/repositories/o/r/pulls/7/line-comments");
-        assert_eq!(pull_merge("o/r", 7), "/api/app/repositories/o/r/pulls/7/merge");
-        assert_eq!(pull_state("o/r", 7), "/api/app/repositories/o/r/pulls/7/state");
+        assert_eq!(pull("o/r", 7), "/api/app/repositories/o/r/pulls/gh-7");
+        assert_eq!(pull_checks("o/r", 7), "/api/app/repositories/o/r/pulls/gh-7/checks");
+        assert_eq!(pull_files("o/r", 7, Some("2")), "/api/app/repositories/o/r/pulls/gh-7/files?after=2");
+        assert_eq!(pull_patch("o/r", 7, "a b&c", 1), "/api/app/repositories/o/r/pulls/gh-7/patch?path=a%20b%26c&page=1");
+        assert_eq!(pull_conversation("o/r", 7), "/api/app/repositories/o/r/pulls/gh-7/conversation");
+        assert_eq!(pull_comments("o/r", 7), "/api/app/repositories/o/r/pulls/gh-7/comments");
+        assert_eq!(pull_reviews("o/r", 7), "/api/app/repositories/o/r/pulls/gh-7/reviews");
+        assert_eq!(thread_replies("o/r", 7, 3), "/api/app/repositories/o/r/pulls/gh-7/threads/3/replies");
+        assert_eq!(pull_line_comments("o/r", 7), "/api/app/repositories/o/r/pulls/gh-7/line-comments");
+        assert_eq!(pull_merge("o/r", 7), "/api/app/repositories/o/r/pulls/gh-7/merge");
+        assert_eq!(pull_state("o/r", 7), "/api/app/repositories/o/r/pulls/gh-7/state");
         assert_eq!(milestones("o/r", Some("closed"), Some("2")), "/api/app/repositories/o/r/milestones?state=closed&after=2");
-        assert_eq!(milestone("o/r", 7, None, None), "/api/app/repositories/o/r/milestones/7");
+        assert_eq!(milestone("o/r", 7, None, None), "/api/app/repositories/o/r/milestones/gh-7");
         assert_eq!(refs("o/r", None), "/api/app/repositories/o/r/refs");
         assert_eq!(tree("o/r", None, "", None), "/api/app/repositories/o/r/tree");
         assert_eq!(file("o/r", Some("a&b"), "d/x y+%.é"), "/api/app/repositories/o/r/file?ref=a%26b&path=d/x%20y%2B%25.%C3%A9");

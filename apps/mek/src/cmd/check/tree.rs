@@ -137,7 +137,7 @@ pub(super) fn pushed(worktree: &Path) -> anyhow::Result<Pushed> {
     // The user's own configuration counts here, as for their `git push`.
     let ask = |args: &[&str]| run_git(git_in(worktree, args)).ok().filter(|said| !said.is_empty());
     let config = |name: &str| ask(&["config", "--get", name]);
-    let unknown = |why: &str| anyhow::anyhow!("{why}, so mek can't tell its pull request: name it with --pr N");
+    let unknown = |why: &str| anyhow::anyhow!("{why}, so mek can't tell its pull request: name it with --pr gh-N");
     let own = ask(&["symbolic-ref", "--quiet", "--short", "HEAD"]).ok_or_else(|| unknown("HEAD is on no branch"))?;
     let of = |key: &str| config(&format!("branch.{own}.{key}")).filter(|remote| remote != ".");
     if of("merge").is_some_and(|follows| !follows.starts_with("refs/heads/")) {
