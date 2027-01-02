@@ -296,6 +296,8 @@ now almost all before the command: the push reaching mek, the machine's start an
   its own, downloaded in the fetch phase (92 MB unpacked for simee's, on a Mac, 2026-12-28, `du -sh .venv`).
 - A `job` user (uid 1001). `mek job` starts as root, hands the source to `job`, and runs every command
   as `job`; the command also gets a network namespace with only loopback (`unshare --net`, then `ip link set lo up`: a new namespace's loopback is down, and Bazel's client reaches its server over it).
+  What `mek job` runs itself, the steps before a command included, comes by its absolute path from `mek job`'s own `PATH` and
+  gets none of the job's variables: `env` sets those, for the command alone.
 
 Its layout on the machine: the source in `/work/src`, `HOME` and `CARGO_HOME` in `/work/home`, and what
 only `mek job` reads (the fetch phase's signed URLs, a packed cache) in `/var/tmp/mek-job`, root's alone.

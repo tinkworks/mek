@@ -247,7 +247,7 @@ pub(super) fn heard(said: std::thread::JoinHandle<String>) -> String {
 #[expect(clippy::disallowed_methods, reason = "once per cache level: curl reads its manifest")]
 fn read_manifest(url: &str, scratch: &Path, limits: &str) -> Result<String, Missed> {
     let config = config_with(scratch, "manifest", url, limits).map_err(Missed::Broken)?;
-    let out = Command::new("curl")
+    let out = Command::new(super::own("curl"))
         .args(["-fsS", "--retry", "2", "--max-filesize", "4096"])
         .args(STALLED)
         .args(STATUS)
@@ -288,7 +288,7 @@ impl std::fmt::Display for Missed {
 /// manifest has one, with its `sha256`. What was unpacked of another part is no level: [`restore`] removes it.
 #[expect(clippy::disallowed_methods, reason = "once per cache level: curl and tar stream the cache, which no library here does")]
 fn unpack_from(configs: &[PathBuf], lengths: &[u64], sha256: Option<&str>, dir: &Path) -> Result<u64, Missed> {
-    let mut tar = Command::new("tar");
+    let mut tar = Command::new(super::own("tar"));
     tar.args(["-xf", "-", "--no-same-owner", "-C"]).arg(dir);
     unpack_with(tar, |to| {
         let mut total = 0u64;
@@ -306,7 +306,7 @@ fn unpack_from(configs: &[PathBuf], lengths: &[u64], sha256: Option<&str>, dir: 
 #[expect(clippy::disallowed_methods, reason = "once per cache level: zstd and tar unpack the cache as it arrives")]
 fn unpack_with(mut tar: Command, feed: impl FnOnce(&mut std::process::ChildStdin) -> anyhow::Result<u64>) -> Result<u64, Missed> {
     let broken = |e: anyhow::Error| Missed::Broken(e);
-    let mut zstd = Command::new("zstd")
+    let mut zstd = Command::new(super::own("zstd"))
         .args(UNPACK)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -340,7 +340,7 @@ fn unpack_with(mut tar: Command, feed: impl FnOnce(&mut std::process::ChildStdin
 /// Copies one part from `curl -K config` into `to`, counts it and, with `hash`, gives its SHA-256.
 #[expect(clippy::disallowed_methods, reason = "once per cache part: curl streams it")]
 fn copy_part(config: &Path, hash: bool, to: &mut impl std::io::Write) -> anyhow::Result<(u64, Option<String>)> {
-    let mut curl = Command::new("curl")
+    let mut curl = Command::new(super::own("curl"))
         .args(["-fsS", "--retry", "2"])
         .args(STALLED)
         .args(STATUS)
@@ -469,7 +469,7 @@ fn pack_and_put(
     // Whatever is there, a plain file too: a path that isn't a directory would stop every later save.
     super::remove_any(dir)?;
     super::make_private(dir)?;
-    let mut tar = Command::new("tar")
+    let mut tar = Command::new(super::own("tar"))
         .args(["-cf", "-", "-C"])
         .arg(t.home)
         .args(paths)
@@ -479,12 +479,17 @@ fn pack_and_put(
         .spawn()
         .context("starting tar")?;
     let archive = tar.stdout.take().context("tar's stdout")?;
-    let mut zstd =
-        Command::new("zstd").args(PACK).stdin(archive).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("starting zstd")?;
+    let mut zstd = Command::new(super::own("zstd"))
+        .args(PACK)
+        .stdin(archive)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("starting zstd")?;
     let packed = zstd.stdout.take().context("zstd's stdout")?;
     let (tar_said, zstd_said) = (listen(tar.stderr.take()), listen(zstd.stderr.take()));
     // Suffixes 0 to 9: more than MAX_PARTS, so one too many is seen and refused.
-    let split = Command::new("split")
+    let split = Command::new(super::own("split"))
         .args(["-b", &part_bytes.to_string(), "-d", "-a", "1", "-", "part."])
         .current_dir(dir)
         .stdin(packed)
@@ -539,7 +544,7 @@ fn pack_and_put(
 #[expect(clippy::disallowed_methods, reason = "once per cache part: curl puts it")]
 fn put(url: &str, file: &Path, scratch: &Path, limits: &str) -> anyhow::Result<()> {
     let config = config_with(scratch, "save", url, limits)?;
-    let mut curl = Command::new("curl");
+    let mut curl = Command::new(super::own("curl"));
     let out = curl.args(["-fsS", "--retry", "2"]).args(STATUS).arg("-K").arg(&config).arg("-T").arg(file).stdin(Stdio::null()).output();
     let _ = std::fs::remove_file(&config);
     let out = out.context("starting curl")?;
@@ -572,14 +577,21 @@ fn config_with(scratch: &Path, name: &str, url: &str, options_too: &str) -> anyh
 #[expect(clippy::disallowed_methods, reason = "once per download: curl fetches a pinned file to disk")]
 fn get(url: &str, to: &Path) -> anyhow::Result<()> {
     anyhow::ensure!(url.starts_with("https://") || url.starts_with("http://"), "`{url}` isn't http");
-    let mut curl = Command::new("curl");
+    let mut curl = Command::new(super::own("curl"));
     let out = curl.args(["-fsSL", "--retry", "2"]).args(STATUS).arg("-o").arg(to).arg("--").arg(url).stdin(Stdio::null()).output()?;
     Ok(curl_ended(out.status, &out.stderr)?)
 }
 
 #[expect(clippy::disallowed_methods, reason = "once per zip download: unzip unpacks an SDK package")]
 fn unzip(zip: &Path, into: &Path) -> anyhow::Result<()> {
-    let out = Command::new("unzip").args(["-q"]).arg(zip).arg("-d").arg(into).stdin(Stdio::null()).output().context("starting unzip")?;
+    let out = Command::new(super::own("unzip"))
+        .args(["-q"])
+        .arg(zip)
+        .arg("-d")
+        .arg(into)
+        .stdin(Stdio::null())
+        .output()
+        .context("starting unzip")?;
     anyhow::ensure!(out.status.success(), "unzip failed: {}", String::from_utf8_lossy(&out.stderr).trim());
     Ok(())
 }
