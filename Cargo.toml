@@ -5,7 +5,7 @@ members = ["crates/*", "apps/mek"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.101"
 license = "FSL-1.1-ALv2"
 repository = "https://github.com/tinkworks/mek"
 keywords = ["http", "tls", "server", "cli"]
