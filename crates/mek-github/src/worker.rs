@@ -998,6 +998,12 @@ impl<S: Sleeper> Worker<S> {
         Some(times.ended_ms?.saturating_sub(times.started_ms?))
     }
 
+    /// The cache of crates of a job's repository, where it has one.
+    fn crates_of(&self, job: &Job) -> Option<crate::crate_cache::Crates> {
+        let has = self.crate_cache.contains(&job.repository.to_string().to_ascii_lowercase());
+        has.then(|| crate::crate_cache::Crates::new(self.crates_tried.clone()))
+    }
+
     /// Whether a job of `subject` may take a local answer: the repository's `trust` says so, and it is a pull request's own run
     /// of a change from the repository itself.
     async fn trusts_local(&self, job: &Job, subject: &Subject<'_>) -> bool {
@@ -1085,6 +1091,7 @@ impl<S: Sleeper> Worker<S> {
             change: subject.change.clone(),
             trees: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             rules_file: std::sync::Mutex::new(None),
+            tree: std::sync::OnceLock::new(),
             released: crate::release::Gathered::default(),
             changed: std::sync::Mutex::new(subject.part.map(|part| part.changed.clone())),
             push_time,
@@ -1096,10 +1103,7 @@ impl<S: Sleeper> Worker<S> {
             machines: self.machines.clone(),
             places: self.places.clone(),
             fetch_cache: self.fetch_cache.clone(),
-            crates: self
-                .crate_cache
-                .contains(&job.repository.to_string().to_ascii_lowercase())
-                .then(|| crate::crate_cache::Crates::new(self.crates_tried.clone())),
+            crates: self.crates_of(job),
             grotz: self.grotz.clone(),
             nagz: self.nagz.clone(),
             presence: self.presence.clone().unwrap_or_else(|| Arc::new(crate::archive::HttpPresence(self.github.http.clone()))),

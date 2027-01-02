@@ -313,6 +313,7 @@ mod tests {
             time_limit_secs: 600,
             overlay: Vec::new(),
             git: false,
+            tree: None,
             packages: None,
             network: mek_machines::job::Network::None,
             handoff: None,
@@ -383,7 +384,8 @@ mod tests {
                 summary: "ok".to_owned(),
                 phases: Phases::default(),
                 parts: None,
-                output_base: None
+                output_base: None,
+                compared: true,
             }
         ));
         let done = running.await.expect("joined").expect("dispatched");
@@ -515,6 +517,7 @@ mod tests {
             phases: Phases::default(),
             parts: None,
             output_base: None,
+            compared: true,
         };
         assert!(board.finish(&id, report.clone()));
         assert_eq!(going.await.expect("joined").expect("an answer").report, Some(report));

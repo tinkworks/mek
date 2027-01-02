@@ -123,8 +123,7 @@ impl<S: Sleeper> Worker<S> {
         let Some((overlay, commit, merge)) = made else { return Ok(Looked::Conflict) };
         let overlay: Arc<Overlay> = Arc::new(overlay);
         let _hidden = read_only.hide([&commit, &merge]);
-        let id = |sha: &str| Commit::new(sha).ok_or(Error::Answer { what: "a commit of unpushed files" });
-        let files = id(&merge)?;
+        let files = Commit::new(&merge).ok_or(Error::Answer { what: "a commit of unpushed files" })?;
         let merge = Sha::of(&files);
 
         let mirror = Mirror::new(Arc::new(overlay.store().clone()), name);
@@ -172,6 +171,7 @@ impl<S: Sleeper> Worker<S> {
             proof: None,
             trees: Mutex::default(),
             rules_file: Mutex::default(),
+            tree: std::sync::OnceLock::new(),
             released: crate::release::Gathered::default(),
             changed: Mutex::default(),
             push_time: None,

@@ -33,7 +33,7 @@ use mek_machines::job::{Ending, MAX_LOG, MAX_PIECE, Phases, Report, Source, Spec
 
 mod bazel;
 mod beside;
-mod checkout;
+pub(super) mod checkout;
 mod crates;
 mod egress;
 mod fetching;
@@ -46,6 +46,7 @@ mod parts;
 mod proxy;
 mod room;
 mod slot;
+pub(super) mod tree;
 
 #[derive(clap::Args)]
 pub(crate) struct Args {
@@ -146,7 +147,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     let src = match fetched {
         Ok(src) => src,
         Err(e) => {
-            return mek.report(&broken(format!("{e:#}"), phases, &spec, &host)).await;
+            return mek.report(&unsourced(&e, phases, &spec, &host)).await;
         }
     };
 
@@ -188,7 +189,8 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     left(&spec, &kind, moved.is_some(), ending, &mut phases);
     let tools = Tools { host: &host, mek: &mek, home: &home, scratch: &a.scratch };
     let (ending, summary) = handoff::after(&spec, &src.join(&spec.workspace), &tools, ending, summary, &mut phases).await;
-    mek.report(&Report { ending, exit, summary, phases, parts, output_base: output_base(&spec, &host) }).await
+    let compared = compared(&spec);
+    mek.report(&Report { ending, exit, summary, phases, parts, output_base: output_base(&spec, &host), compared }).await
 }
 
 /// The source, where it is, with a box run's overlay; beside it, a share's archive of tests unpacked in `root`
@@ -205,7 +207,7 @@ async fn with_source(
     let began = Instant::now();
     let (archive, stop) = (beside::archive(spec, root), beside::Stop::default());
     let sourcing = async {
-        let sourced = source(spec, src, t.host, kind, moved, &stop).await;
+        let sourced = source(spec, src, t.host, kind, moved, &mut phases.compare_ms, &stop).await;
         let sourced = with_overlay(sourced, spec, t.mek, t.host, phases).await;
         phases.source_ms = ms(began.elapsed());
         sourced.context("the source didn't fetch")
@@ -265,7 +267,22 @@ fn hand_to_job(
 
 /// The report of a job that couldn't run its command, and why.
 fn broken(summary: String, phases: Phases, spec: &Spec, host: &Host) -> Report {
-    Report { ending: Ending::Broken, exit: None, summary, phases, parts: None, output_base: output_base(spec, host) }
+    Report { ending: Ending::Broken, exit: None, summary, phases, parts: None, output_base: output_base(spec, host), compared: false }
+}
+
+/// The report of a job that failed before its command: [`broken`], or a failed one where the files aren't the commit's. Mek
+/// tries a broken job again, and that would end the same.
+fn unsourced(e: &anyhow::Error, phases: Phases, spec: &Spec, host: &Host) -> Report {
+    match e.downcast_ref::<tree::NotTheCommits>() {
+        Some(why) => Report { ending: Ending::Failed, compared: true, ..broken(why.to_string(), phases, spec, host) },
+        None => broken(format!("{e:#}"), phases, spec, host),
+    }
+}
+
+/// Whether the files of a job that ran are the commit's, as [`source`] saw to: what comes by git always is, and a tarball
+/// where mek named the commit's tree.
+fn compared(spec: &Spec) -> bool {
+    spec.git || spec.tree.is_some()
 }
 
 /// Whether the warm slot's volume holds Bazel's output base as the job ends; `None` with no volume. What the job's commands
@@ -682,7 +699,9 @@ impl Mek {
 /// The source, and where it is: on a warm slot, the slot's checkout moved to the commit ([`checkout`]), handed to
 /// `job`; else, for a job that reads git (`Spec::git`), the commit fetched into `dir` with a `.git` of its own
 /// ([`checkout::git_source`]); else the tarball unpacked into `dir`. A slot's checkout that fails falls back to
-/// the next of these. A failure to fetch with git is an error, not a tarball without the `.git` the job needs: the
+/// the next of these. The files of each are compared with the commit's tree ([`tree`]) before the repository's first
+/// command: a tarball that differs is dropped for a fetch with git, and files that differ then too are
+/// [`tree::NotTheCommits`]. What the last comparison took is in `compare_ms`. A failure to fetch with git is an error, not a tarball without the `.git` the job needs: the
 /// report is `Broken`, which says nothing about the repository's tests. `moved` gets what a slot's checkout did, for a job of
 /// `kind` ([`slot::kind`]). `stop` can end the tarball's download.
 async fn source(
@@ -691,33 +710,59 @@ async fn source(
     host: &Host,
     kind: &str,
     moved: &mut Option<slot::Moved>,
+    compare_ms: &mut u64,
     stop: &beside::Stop,
 ) -> anyhow::Result<PathBuf> {
     let Source::Tarball { url, token, commit } = &spec.source;
-    let repo = checkout::github_repo(url);
+    let (repo, tree) = (checkout::github_repo(url), spec.tree.clone());
+    // The files are compared once: nothing else may be at work on them.
+    host.no_job_process()?;
     if let (Some(cache), Some((owner, name))) = (slot_for(spec).filter(|_| host.switches_user()), repo) {
         let done = {
             let kind = kind.to_owned();
-            let (cache, owner, name, token, commit) = (cache.clone(), owner.to_owned(), name.to_owned(), token.clone(), commit.clone());
-            tokio::task::spawn_blocking(move || checkout::checkout(&cache, &owner, &name, &token, &commit, &kind)).await?
+            let (owner, name, token, commit, tree) = (owner.to_owned(), name.to_owned(), token.clone(), commit.clone(), tree.clone());
+            let cache = cache.clone();
+            tokio::task::spawn_blocking(move || {
+                let want = checkout::Want { commit: &commit, tree: tree.as_deref() };
+                checkout::checkout(&cache, &owner, &name, &token, want, &kind)
+            })
+            .await?
         };
         match done.and_then(|(src, did)| host.give(&src).map(|()| (src, did))) {
             Ok((src, did)) => {
+                checkout::handed(&cache, &did);
+                *compare_ms = ms(did.compared);
                 *moved = Some(did);
                 return Ok(src);
             }
             Err(e) => tracing::warn!(error = %format!("{e:#}"), "the slot's checkout failed: another source instead"),
         }
     }
-    if spec.git {
-        let (owner, name) = repo.context("this job reads git, and the source isn't a GitHub repository mek can fetch with git")?;
-        let (dir, owner, name, token, commit) = (dir.to_path_buf(), owner.to_owned(), name.to_owned(), token.clone(), commit.clone());
-        // Left for the hand-over to `job` with the rest of the source (`Host::hand_over`).
-        return tokio::task::spawn_blocking(move || checkout::git_source(&dir, &owner, &name, &token, &commit))
-            .await?
-            .context("preparing git for the job failed (mek's own step, not the repository's tests)");
+    if !spec.git {
+        fetch(&spec.source, dir, stop).await?;
+        let Some(tree) = tree.clone() else { return Ok(dir.to_path_buf()) };
+        let began = Instant::now();
+        let same = {
+            let dir = dir.to_path_buf();
+            tokio::task::spawn_blocking(move || tree::is(&dir, &tree)).await??
+        };
+        *compare_ms = ms(began.elapsed());
+        if same {
+            return Ok(dir.to_path_buf());
+        }
+        tracing::warn!(commit, "the files aren't the commit's: fetching them with git");
+        remove_any(dir)?;
     }
-    fetch(&spec.source, dir, stop).await?;
+    let (owner, name) = repo.context("this job's files come by git, and the source isn't a GitHub repository mek can fetch with git")?;
+    let (to, owner, name, token, commit) = (dir.to_path_buf(), owner.to_owned(), name.to_owned(), token.clone(), commit.clone());
+    // Left for the hand-over to `job` with the rest of the source (`Host::hand_over`).
+    let took = tokio::task::spawn_blocking(move || {
+        let want = checkout::Want { commit: &commit, tree: tree.as_deref() };
+        checkout::git_source(&to, &owner, &name, &token, want)
+    })
+    .await?
+    .context("preparing git for the job failed (mek's own step, not the repository's tests)")?;
+    *compare_ms = ms(took);
     Ok(dir.to_path_buf())
 }
 
@@ -809,11 +854,9 @@ fn stream_unpack(url: &str, dir: &Path, commit: &str, crawling_secs: u32, stop: 
         .context("curl's stdin")
         .and_then(|mut stdin| stdin.write_all(format!("url = \"{url}\"\n").as_bytes()).context("giving curl the link"));
     let body = body.context("curl's stdout");
-    let tar = config.and(body).and_then(|body| {
-        let mut tar = Command::new("tar");
-        tar.args(["-xzf", "-", "--strip-components=1", "--no-same-owner", "-C"]).arg(dir);
-        stop.start(tar.stdin(body).stdout(Stdio::null()).stderr(Stdio::piped())).context("starting tar")
-    });
+    let tar = config
+        .and(body)
+        .and_then(|body| stop.start(untar(dir).stdin(body).stdout(Stdio::null()).stderr(Stdio::piped())).context("starting tar"));
     let tar = match tar {
         Ok(tar) => tar,
         Err(e) => {
@@ -833,19 +876,23 @@ fn stream_unpack(url: &str, dir: &Path, commit: &str, crawling_secs: u32, stop: 
     Ok(())
 }
 
-/// Unpacks a gzipped tarball into `dir`, dropping its first directory, with the system's `tar`.
+/// The system's `tar`, to unpack a gzipped tarball into `dir` from its standard input, dropping its first directory. A Mac's
+/// takes a file whose name starts with `._` for another's metadata, and wouldn't write it, unless told not to.
 #[expect(clippy::disallowed_methods, reason = "once per job: tar unpacks the source, which no library here reads")]
+fn untar(dir: &Path) -> Command {
+    let mut tar = Command::new("tar");
+    if cfg!(target_os = "macos") {
+        tar.args(["--options", "tar:!mac-ext"]);
+    }
+    tar.args(["-xzf", "-", "--strip-components=1", "--no-same-owner", "-C"]).arg(dir);
+    tar
+}
+
+/// Unpacks a gzipped tarball into `dir`, dropping its first directory, with the system's `tar`.
 fn unpack(tarball: &[u8], dir: &Path, commit: &str) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("making {}", dir.display()))?;
     anyhow::ensure!(std::fs::read_dir(dir)?.next().is_none(), "{} isn't empty", dir.display());
-    let mut tar = Command::new("tar")
-        .args(["-xzf", "-", "--strip-components=1", "--no-same-owner", "-C"])
-        .arg(dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("starting tar")?;
+    let mut tar = untar(dir).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().context("starting tar")?;
     let said = fetching::listen(tar.stderr.take());
     let written = tar.stdin.take().context("tar's stdin")?.write_all(tarball).context("writing to tar");
     let ended = tar.wait()?;
@@ -1277,6 +1324,25 @@ impl Host {
         }
     }
 
+    /// Ends every process of the `job` user and sees that none is left: an error if one stays.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "once per job, where there is another user to run it as: pkill says whether any was left"
+    )]
+    fn no_job_process(&self) -> anyhow::Result<()> {
+        if !self.switches_user() {
+            return Ok(());
+        }
+        for _ in 0..PKILLS {
+            let ended = Command::new("pkill").args(["-KILL", "-u", "job"]).status().context("starting pkill")?;
+            // 1: it matched none.
+            if ended.code() == Some(1) {
+                return Ok(());
+            }
+        }
+        anyhow::bail!("processes of an earlier job are still there")
+    }
+
     /// On a warm slot, the job's `~/.cache` is the slot's [`HOME_CACHE`]: what tools keep there outlives the job,
     /// Bazel's output base above all, which also needs more room than a machine's 8 GB root file system has.
     /// Only the link and the directory itself change hands: what is in it is `job`'s already.
@@ -1354,6 +1420,9 @@ impl Host {
         Ok(())
     }
 }
+
+/// How often [`Host::no_job_process`] looks: a killed process is gone within a few.
+const PKILLS: u32 = 500;
 
 /// The directory on a slot's volume that is the job's `RUSTUP_HOME`.
 const TOOLCHAINS: &str = "rustup";
@@ -2143,6 +2212,24 @@ mod tests {
         assert!(env.contains(&("CARGO_HOME".to_owned(), "/work/home/.cargo".to_owned())));
     }
 
+    /// mek tries a broken job again, and not one whose files can't be made its commit's.
+    #[test]
+    fn files_that_arent_the_commits_fail_the_job() {
+        let scratch = mek_testkit::Scratch::new("job-unsourced");
+        let listing = b"100644 blob e69de29bb2d1d6434b8b29ae775ad8c2e48c5391\ta\0";
+        let why = tree::check(scratch.path(), listing, "496d6428b9cf92981dc9495211e6e1120fb6f2ba").expect_err("`a` is missing");
+        let spec: Spec = serde_json::from_value(serde_json::json!({
+            "id": "", "function": "test", "workspace": "", "env": {}, "argv": [], "time_limit_secs": 1,
+            "source": { "kind": "tarball", "url": "", "token": "", "commit": "" },
+        }))
+        .expect("a spec");
+        let of = |e: &anyhow::Error| unsourced(e, Phases::default(), &spec, &Host::here());
+        let report = of(&why.context("the source didn't fetch"));
+        assert_eq!((report.ending, report.exit), (Ending::Failed, None));
+        assert_eq!(report.summary, "couldn't check: the files aren't the commit's: a");
+        assert_eq!(of(&anyhow::anyhow!("no network")).ending, Ending::Broken);
+    }
+
     #[test]
     #[expect(clippy::disallowed_methods, reason = "tar makes the tarball the test unpacks")]
     fn a_tarball_unpacks_without_its_top_directory_into_an_empty_dir() {
@@ -2150,10 +2237,17 @@ mod tests {
         let src = scratch.path().join("src");
         std::fs::create_dir_all(src.join("repo-abc/crates")).expect("dirs");
         std::fs::write(src.join("repo-abc/crates/a.rs"), "fn main() {}").expect("file");
-        let out = Command::new("tar").args(["-czf", "-", "-C"]).arg(&src).arg("repo-abc").output().expect("tar");
+        // A Mac's tar takes such a name for the metadata of `crates/a.rs`, where a commit has a file like any other.
+        std::fs::write(src.join("repo-abc/crates/._a.rs"), "a file").expect("file");
+        let mut tar = Command::new("tar");
+        if cfg!(target_os = "macos") {
+            tar.env("COPYFILE_DISABLE", "1");
+        }
+        let out = tar.args(["-czf", "-", "-C"]).arg(&src).arg("repo-abc").output().expect("tar");
         assert!(out.status.success());
         let dir = scratch.path().join("work");
         unpack(&out.stdout, &dir, "abc").expect("unpack");
+        assert_eq!(std::fs::read_to_string(dir.join("crates/._a.rs")).expect("read"), "a file");
         assert_eq!(std::fs::read_to_string(dir.join("crates/a.rs")).expect("read"), "fn main() {}");
         assert!(unpack(&out.stdout, &dir, "abc").is_err(), "a second unpack into a full dir is refused");
     }
