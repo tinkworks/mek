@@ -144,6 +144,15 @@ const REACH_LIMIT: Duration = Duration::from_secs(10);
 /// One `reach` at a time may use the CPU, also one that nobody waits for any more.
 static REACHING: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(1)));
 
+/// The longest source that is read for `reach.platforms`; the crate of a longer one counts. Our longest has 990 KB (2027-01-01).
+const MAX_SOURCE_TEXT: usize = 2 << 20;
+/// How many of them are read and sent at once, and how long a plan waits for its turn to scan them.
+const SOURCES_AT_ONCE: usize = 16;
+const SOURCES_PATIENCE: Duration = Duration::from_secs(30);
+
+/// How long one plan looks for the files that no pattern covers, and how long for those that reach no crate.
+const MATCHING: Duration = Duration::from_secs(10);
+
 /// The longest file `repoRules()` reads, and the most it reads in one call. A generated source file can be
 /// several MiB (simee's method table is 680 KiB), and a large workspace's Rust is tens of MiB: read from the
 /// mirror, that is well under a second (#217, #218).
@@ -864,11 +873,27 @@ enum Strict {
     Uncovered(Vec<String>),
     /// The merge's files couldn't all be listed, so nothing says which are still there.
     Unlisted,
+    /// Looking at every file took longer than [`MATCHING`].
+    TooLong,
+}
+
+/// The `paths` that no pattern covers, as [`uncovered`]; `None` once it is past `until`.
+fn all_uncovered(config: &ci_verdict::Config, paths: impl IntoIterator<Item = String>, until: Instant) -> Option<BTreeSet<String>> {
+    let mut found = BTreeSet::new();
+    for path in paths {
+        if Instant::now() >= until {
+            return None;
+        }
+        if uncovered(config, &path) {
+            found.insert(path);
+        }
+    }
+    Some(found)
 }
 
 /// The changed paths that can reach a crate: those `plan`'s `nothing` doesn't cover, matched as ci-verdict
-/// matches them. A config with no `nothing` keeps every path.
-fn reaching_paths(arguments: &Value, changed: &[String]) -> Result<Vec<String>, String> {
+/// matches them. A config with no `nothing` keeps every path, and so does a look that is past `until`.
+fn reaching_paths(arguments: &Value, changed: &[String], until: Instant) -> Result<Vec<String>, String> {
     let nothing = options_of(arguments).map(|fields| strings("plan", fields, "nothing")).transpose()?.unwrap_or_default();
     if nothing.is_empty() {
         return Ok(changed.to_vec());
@@ -879,11 +904,16 @@ fn reaching_paths(arguments: &Value, changed: &[String]) -> Result<Vec<String>, 
     let settings = json!({"nothing": nothing, "check": {"reach": {"paths": [".mek/reach/none"]}}});
     let settings: ci_verdict::Settings = serde_json::from_value(settings).map_err(|e| format!("plan: {e:.200}"))?;
     let config = ci_verdict::Config::new(settings).map_err(|e| format!("plan: {e:.200}"))?;
-    Ok(changed
-        .iter()
-        .filter(|path| config.plan(std::slice::from_ref(*path)).checks.get("reach").is_none_or(|check| check.run))
-        .cloned()
-        .collect())
+    let mut kept = Vec::new();
+    for path in changed {
+        if Instant::now() >= until {
+            return Ok(changed.to_vec());
+        }
+        if config.plan(std::slice::from_ref(path)).checks.get("reach").is_none_or(|check| check.run) {
+            kept.push(path.clone());
+        }
+    }
+    Ok(kept)
 }
 
 /// The workspace manifests to read for `reach`: every `Cargo.toml` that isn't in a directory with a
@@ -1029,6 +1059,12 @@ impl Excluded {
 #[doc(hidden)]
 pub fn excluded_from_workspace(root: &str, dir: &str) -> bool {
     Excluded::of(root).contains(dir)
+}
+
+/// The time that is `after` from now.
+fn past(after: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(after).unwrap_or(now)
 }
 
 /// A manifest's `[package] name`, or `None` for a virtual manifest or one that isn't TOML.
@@ -2421,11 +2457,11 @@ impl Context<'_> {
             "plan" => {
                 let mut facts: Vec<(String, String)> = vec![("mek".to_owned(), MEK_VERSION.to_owned())];
                 let changed = self.changed_files().await?;
-                if let Ok(config) = plan_config(arguments) {
+                if let Ok(config) = plan_config(arguments).map(Arc::new) {
                     // Which changed files are still there isn't in their names: a strict answer also has these.
-                    match self.strict_plan(&config, &changed).await? {
+                    match self.strict_plan(&config, &changed, past(MATCHING)).await? {
                         Strict::Uncovered(paths) => facts.extend(paths.into_iter().map(|path| ("uncovered".to_owned(), path))),
-                        Strict::Unlisted => return Ok(None),
+                        Strict::Unlisted | Strict::TooLong => return Ok(None),
                     }
                 }
                 for name in changed {
@@ -2902,68 +2938,64 @@ impl Context<'_> {
     }
 
     /// one-unit's `platforms` for macOS on Apple silicon against Linux on x86-64, on the merge: every Rust, C and C++
-    /// file of the workspace's crates, read from mek's mirror, never one by one through GitHub's API. For a
-    /// fork's change, one that isn't pushed and a merge group of several, without a mirror, past [`MAX_REPO_FILES`] files
-    /// or [`MAX_REPO_TEXT`], or when the mirror fails, every crate. On a
-    /// workspace of 1,550 sources (32 MB, simee) that is 0.17 s of pipelined reading and 0.05 s of scanning on 4 cores,
-    /// once: a scan is kept by blob id ([`crate::sources`]), so a later plan reads only the files that changed (#232).
-    async fn platforms(
-        &self,
-        entries: &[TreeEntry],
-        lock: String,
-        packages: Vec<(String, String, String)>,
-    ) -> (one_unit::platforms::Platforms, BTreeMap<String, String>) {
-        use one_unit::platforms::{Platforms, Source};
+    /// file of the workspace's crates, read from mek's mirror, never one by one through GitHub's API, and scanned in a
+    /// process of its own ([`crate::sources`]). For a fork's change, one that isn't pushed and a merge group of several,
+    /// without a mirror, past [`MAX_REPO_FILES`] files, [`MAX_REPO_TEXT`] or a limit of the process, or when the mirror
+    /// fails, every crate.
+    async fn platforms(&self, entries: &[TreeEntry], lock: String, packages: Vec<(String, String, String)>) -> crate::sources::Differing {
+        use crate::sources::{LIMITS, Workspace};
+        let everything = |why: String| (one_unit::platforms::Platforms::Everything(why), BTreeMap::new());
         if !self.scans_sources() {
-            let why = "mek scans the sources only for a change of the repository's own".to_owned();
-            return (Platforms::Everything(why), BTreeMap::new());
+            return everything("mek scans the sources only for a change of the repository's own".to_owned());
         }
         let Some(mirror) = self.mirror.clone() else {
-            return (
-                Platforms::Everything("mek has no mirror of the repository, and doesn't read it file by file".to_owned()),
-                BTreeMap::new(),
-            );
+            return everything("mek has no mirror of the repository, and doesn't read it file by file".to_owned());
         };
-        let listed: Vec<(String, String)> = entries
-            .iter()
-            .filter(|entry| entry.kind != Kind::Submodule && entry.kind != Kind::Link)
-            .map(|entry| (entry.path.clone(), entry.sha.clone()))
-            .collect();
-        let work = tokio::task::spawn_blocking(move || {
-            let crates: Vec<one_unit::platforms::Crate<'_>> =
-                packages.iter().map(|(name, dir, manifest)| one_unit::platforms::Crate { name, dir, manifest }).collect();
+        let files = entries.iter().filter(|entry| entry.kind != Kind::Submodule && entry.kind != Kind::Link);
+        let listed: Vec<(String, String)> = files.map(|entry| (entry.path.clone(), entry.sha.clone())).collect();
+        let work = move |running: &crate::parser::Running| {
             let pairs: Vec<(&str, &str)> = listed.iter().map(|(path, id)| (path.as_str(), id.as_str())).collect();
             let dirs: Vec<&str> = packages.iter().map(|(_, dir, _)| dir.as_str()).collect();
             let wanted = crate::sources::wanted(&pairs, &dirs);
             if wanted.len() > MAX_REPO_FILES {
-                let why = format!("the workspace has over {MAX_REPO_FILES} source files, more than mek reads");
-                return (Platforms::Everything(why), BTreeMap::new());
+                return Err(format!("the workspace has over {MAX_REPO_FILES} source files, more than mek reads").into());
             }
-            let read = |ids: &[&str]| -> Result<Vec<crate::sources::Read>, String> {
-                let blobs = mirror.blobs(ids, MAX_TEXT).map_err(|error| format!("the mirror couldn't read the sources: {error}"))?;
-                Ok(blobs
-                    .into_iter()
-                    .map(|blob| match blob {
-                        mek_git::Blob::Bytes(bytes) => crate::sources::Read::Bytes(bytes),
-                        mek_git::Blob::Missing | mek_git::Blob::TooLarge(_) => crate::sources::Read::Unread,
-                    })
-                    .collect())
+            let listing = pairs.iter().flat_map(|(path, _)| [*path, "\0"]).collect();
+            let workspace = Workspace { lock, packages, listing };
+            let mut reading = mirror.reading().map_err(|error| format!("the mirror couldn't read the sources: {error}"))?;
+            let (mut left, mut batches) = (MAX_REPO_TEXT, wanted.chunks(SOURCES_AT_ONCE));
+            let mut next = || {
+                // An empty list is the end, so some of the files have to be there.
+                for some in batches.by_ref() {
+                    let ids: Vec<&str> = some.iter().map(|(_, id)| *id).collect();
+                    let blobs = reading.blobs(&ids, MAX_SOURCE_TEXT, left).map_err(|error| match error {
+                        mek_git::Error::TooMuch { .. } => {
+                            format!("the workspace's sources are over {} MiB, the most mek reads", MAX_REPO_TEXT >> 20)
+                        }
+                        error => format!("the mirror couldn't read the sources: {error}"),
+                    })?;
+                    let read: Vec<(String, Vec<u8>)> = some
+                        .iter()
+                        .zip(blobs)
+                        .filter_map(|((path, _), blob)| match blob {
+                            mek_git::Blob::Bytes(bytes) => Some(((*path).to_owned(), bytes)),
+                            mek_git::Blob::Missing | mek_git::Blob::TooLarge(_) => None,
+                        })
+                        .collect();
+                    left = read.iter().fold(left, |left, (_, bytes)| left.saturating_sub(bytes.len()));
+                    if !read.is_empty() {
+                        return Ok(read);
+                    }
+                }
+                Ok(Vec::new())
             };
-            let scans = match crate::sources::scan(&wanted, read, MAX_REPO_TEXT) {
-                Ok(scans) => scans,
-                Err(why) => return (Platforms::Everything(why), BTreeMap::new()),
-            };
-            tracing::debug!(files = wanted.len(), scanned = scans.scanned, "platforms read the sources");
-            let paths: Vec<&str> = pairs.iter().map(|(path, _)| *path).collect();
-            // A file it can't read puts its crate in: every file it asks for was read above.
-            let mut source = |path: &str| -> Option<Source> { scans.get(path) };
-            let (on, against) = (&one_unit::cfg::AARCH64_MACOS, &one_unit::cfg::X86_64_LINUX);
-            let platforms = one_unit::platforms::platforms(&lock, &crates, &paths, &mut source, on, against);
-            // The same scans again, kept by blob id: only the walk over them is repeated.
-            let tests = one_unit::platforms::tests(&lock, &crates, &paths, &mut source, on, against).unwrap_or_default();
-            (platforms, tests)
-        });
-        work.await.unwrap_or_else(|_| (Platforms::Everything("mek's scan of the sources stopped".to_owned()), BTreeMap::new()))
+            crate::sources::platforms(crate::parser::program(), LIMITS, running, &workspace, &mut next)
+        };
+        match crate::rules::in_turn(LIMITS, self.github.repository_name(), self.goes_first(), SOURCES_PATIENCE, work).await {
+            Ok(Ok(found)) => found,
+            Ok(Err(unjudged)) => everything(unjudged.why()),
+            Err(why) => everything(why.to_owned()),
+        }
     }
 
     /// The files `config`'s `strict` refuses, as ci-verdict's command finds them: the `changed` files the merge
@@ -2971,13 +3003,23 @@ impl Context<'_> {
     /// take the rule of a file that didn't), or when the changed files may not all be listed. The tree is listed
     /// only when a changed file has no rule or every file is checked. Main's own run has no change, so nothing
     /// is refused there.
-    async fn strict_plan(&self, config: &ci_verdict::Config, changed: &[String]) -> Result<Strict, Error> {
+    /// Off the async threads, until `until`.
+    async fn strict_plan(&self, config: &Arc<ci_verdict::Config>, changed: &[String], until: Instant) -> Result<Strict, Error> {
         if !config.strict() || self.push {
             return Ok(Strict::Uncovered(Vec::new()));
         }
         let every_file = changed.len() >= COMPARE_FILES || changed.iter().any(|path| is_own_config(path));
-        if !every_file && !changed.iter().any(|path| uncovered(config, path)) {
-            return Ok(Strict::Uncovered(Vec::new()));
+        let look = |paths: Vec<String>| {
+            let config = Arc::clone(config);
+            async move { tokio::task::spawn_blocking(move || all_uncovered(&config, paths, until)).await.ok().flatten() }
+        };
+        let mut open = BTreeSet::new();
+        if !every_file {
+            open = match look(changed.to_vec()).await {
+                Some(open) if open.is_empty() => return Ok(Strict::Uncovered(Vec::new())),
+                Some(open) => open,
+                None => return Ok(Strict::TooLong),
+            };
         }
         let entries = match self.tree_entries(self.merge).await {
             Ok(entries) => entries,
@@ -2986,19 +3028,29 @@ impl Context<'_> {
             }
             Err(error) => return Err(error),
         };
+        if every_file {
+            let Some(open) = look(entries.into_iter().map(|entry| entry.path).collect()).await else { return Ok(Strict::TooLong) };
+            return Ok(Strict::Uncovered(open.into_iter().collect()));
+        }
         let there: BTreeSet<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
-        let checked: BTreeSet<&str> =
-            if every_file { there } else { changed.iter().map(String::as_str).filter(|path| there.contains(path)).collect() };
-        Ok(Strict::Uncovered(checked.into_iter().filter(|path| uncovered(config, path)).map(str::to_owned).collect()))
+        Ok(Strict::Uncovered(open.into_iter().filter(|path| there.contains(path.as_str())).collect()))
     }
 
     /// Which named checks the change needs, and why: the changed files are what a compare of the
     /// target's newest commit with GitHub's merge lists (see [`InstallationApi::changed_files`]).
     async fn plan(&self, job: &Job) -> Result<Answer, Error> {
         let refused = |e: String| Error::Runs(mek_runs::Error::Refused(e));
-        let config = plan_config(&job.arguments).map_err(refused)?;
+        let config = Arc::new(plan_config(&job.arguments).map_err(refused)?);
         let changed = self.changed_files().await?;
-        let plan = config.plan(&changed);
+        let until = past(MATCHING);
+        // Off the async threads.
+        let (of, paths, arguments) = (Arc::clone(&config), changed.clone(), job.arguments.clone());
+        let work = tokio::task::spawn_blocking(move || {
+            let plan = of.plan(&paths);
+            let reaching = plan_reach(&arguments).then(|| reaching_paths(&arguments, &paths, until)).transpose();
+            reaching.map(|reaching| (plan, reaching))
+        });
+        let (plan, reaching) = work.await.unwrap_or_else(|_| Err("plan: mek's look at the change stopped".to_owned())).map_err(refused)?;
         let mut value = Map::new();
         let mut why = Map::new();
         let mut lines = Vec::new();
@@ -3009,8 +3061,7 @@ impl Context<'_> {
         }
         value.insert("why".to_owned(), Value::Object(why));
         let mut unreached = None;
-        if plan_reach(&job.arguments) {
-            let reaching = reaching_paths(&job.arguments, &changed).map_err(refused)?;
+        if let Some(reaching) = reaching {
             match self.reach(&reaching).await? {
                 Ok((reach, line)) => {
                     value.insert("reach".to_owned(), reach);
@@ -3022,7 +3073,8 @@ impl Context<'_> {
         // A refused plan still says which checks the change needs: a file without a rule runs them all, so the
         // jobs that wait on them run, and only `plan` and the verdict are red.
         let (mut outcome, mut refusal) = (Outcome::Passed, String::new());
-        let strict = self.strict_plan(&config, &changed).await?;
+        // With time of its own: `reach` may have waited for its turn.
+        let strict = self.strict_plan(&config, &changed, past(MATCHING)).await?;
         let listed = !matches!(strict, Strict::Unlisted);
         let (title, why) = match strict {
             Strict::Uncovered(paths) if paths.is_empty() => (None, Vec::new()),
@@ -3037,6 +3089,10 @@ impl Context<'_> {
             Strict::Unlisted => (
                 Some("The files can't be listed".to_owned()),
                 vec!["mek couldn't list every file of the merge, so it can't check the files without a rule.".to_owned()],
+            ),
+            Strict::TooLong => (
+                Some("Couldn't check the files".to_owned()),
+                vec![format!("mek couldn't check which files have no rule: it took more than {} s.", MATCHING.as_secs())],
             ),
         };
         if let Some(title) = title {
@@ -3053,7 +3109,10 @@ impl Context<'_> {
             value.entry("title").or_insert_with(|| json!("The crates can't be listed"));
         }
         let summary = refusal + &findings(&[("Plan", &lines)]);
-        Answer::new(outcome, Value::Object(value), &summary).map_err(Error::Runs)
+        Answer::new(outcome, Value::Object(value), &summary).or_else(|error| {
+            let value = json!({"ok": false, "conclusion": "failure", "title": "The plan is too long"});
+            Answer::new(Outcome::Failed, value, &findings(&[("Why", &[error.to_string()])])).map_err(Error::Runs)
+        })
     }
 
     /// `actions()`: the repository's workflow, started at the merge and waited for (`crate::actions`).
@@ -3118,7 +3177,11 @@ impl Context<'_> {
             let mut total = 0usize;
             let mut read = |wanted: &[(String, String)]| -> Result<Vec<Vec<u8>>, String> {
                 let ids: Vec<&str> = wanted.iter().map(|(_, id)| id.as_str()).collect();
-                let blobs = reading.blobs(&ids, MAX_TEXT).map_err(|error| {
+                let over = || format!("the files are over {} MiB, the most mek reads for one call", MAX_REPO_TEXT >> 20);
+                let blobs = reading.blobs(&ids, MAX_TEXT, MAX_REPO_TEXT.saturating_sub(total)).map_err(|error| {
+                    if matches!(error, mek_git::Error::TooMuch { .. }) {
+                        return over();
+                    }
                     broke.store(true, std::sync::atomic::Ordering::Relaxed);
                     format!("the mirror couldn't read the files: {error}")
                 })?;
@@ -3127,9 +3190,6 @@ impl Context<'_> {
                     match blob {
                         mek_git::Blob::Bytes(bytes) => {
                             total = total.saturating_add(bytes.len());
-                            if total > MAX_REPO_TEXT {
-                                return Err(format!("the files are over {} MiB, the most mek reads for one call", MAX_REPO_TEXT >> 20));
-                            }
                             out.push(bytes);
                         }
                         mek_git::Blob::TooLarge(_) => {
@@ -4009,10 +4069,22 @@ mod tests {
     #[test]
     fn reach_keeps_the_paths_nothing_doesnt_cover() {
         let changed = ["docs/a.md".to_owned(), "crates/x/src/lib.rs".to_owned(), "README.md".to_owned()];
-        let kept = reaching_paths(&json!([{"nothing": ["docs/**", "*.md"], "check": {"r": {"always": true}}}]), &changed).expect("kept");
+        let kept = reaching_paths(&json!([{"nothing": ["docs/**", "*.md"], "check": {"r": {"always": true}}}]), &changed, past(MATCHING))
+            .expect("kept");
         assert_eq!(kept, ["crates/x/src/lib.rs"]);
-        let all = reaching_paths(&json!([{"check": {"r": {"always": true}}}]), &changed).expect("all");
+        let all = reaching_paths(&json!([{"check": {"r": {"always": true}}}]), &changed, past(MATCHING)).expect("all");
         assert_eq!(all, changed, "no `nothing`: every path can reach a crate");
+    }
+
+    /// A plan that is out of time leaves no file out.
+    #[test]
+    fn a_look_that_is_out_of_time_keeps_every_path() {
+        let arguments = json!([{"nothing": ["docs/**"], "strict": true, "check": {"r": {"paths": ["src/**"]}}}]);
+        let changed = ["docs/a.md".to_owned(), "x".to_owned()];
+        assert_eq!(reaching_paths(&arguments, &changed, Instant::now()).expect("kept"), changed);
+        let config = plan_config(&arguments).expect("a config");
+        assert_eq!(all_uncovered(&config, changed.clone(), Instant::now()), None);
+        assert_eq!(all_uncovered(&config, changed, past(MATCHING)), Some(BTreeSet::from(["x".to_owned()])));
     }
 
     #[test]
