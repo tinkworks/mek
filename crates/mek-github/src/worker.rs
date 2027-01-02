@@ -1091,7 +1091,7 @@ impl<S: Sleeper> Worker<S> {
             repository_id: subject.repository_id,
         };
         stages.planned(&*self.clock);
-        let ran = context.run(&files.source).await;
+        let ran = Box::pin(context.run(&files.source)).await;
         let fell_back = mirror::note_fallback(mirror.clone(), stages);
         stages.answered(&*self.clock);
         self.run_ended(held.run());

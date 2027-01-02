@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use mek_machines::built::{Counts, Files, Machine, Made, Manifest, NO_SET, PARTS, PartOf, blob_id, compiled, counts, cpu, sha256};
-use mek_machines::job::Spec;
+use mek_machines::job::{Ending, Spec};
 
 use super::beside::{Stop, Whole, hashed, only_files, unpack_into};
 use super::fetching::{CRATES_MANIFEST, config, heard, listen, mb, put, read_manifest, say};
@@ -316,10 +316,11 @@ fn listed(dir: &Path) -> anyhow::Result<Vec<(String, PathBuf)>> {
     entries.map(named).collect()
 }
 
-/// Saves what the command compiled of the dependencies of the workspace `dir`, as the set `made`. Nothing here fails the
+/// Saves what the command compiled of the dependencies of the workspace `dir`, as the set `made`, if the command passed. Nothing here fails the
 /// job: without the set a later one compiles as before.
-pub(super) async fn save(spec: &Spec, made: anyhow::Result<Made>, dir: &Path, t: &Tools<'_>) {
-    let Some(level) = spec.fetch.built.as_ref().and_then(|b| b.put.as_ref()) else { return };
+pub(super) async fn save(spec: &Spec, ending: Ending, made: Option<anyhow::Result<Made>>, dir: &Path, t: &Tools<'_>) {
+    let level = spec.fetch.built.as_ref().and_then(|b| b.put.as_ref()).filter(|_| ending == Ending::Passed);
+    let (Some(level), Some(made)) = (level, made) else { return };
     t.host.end_job_processes();
     let (began, pack) = (Instant::now(), t.scratch.join("built-pack"));
     let saved = made.and_then(|made| {
@@ -495,4 +496,99 @@ impl Count {
 /// The line of the log that says it, for a job that saves or takes a set: 0 with a set that cargo took whole.
 pub(super) fn compiled_line(spec: &Spec, elsewhere: usize) -> Option<String> {
     spec.fetch.built.is_some().then(|| format!("mek job: cargo compiled {elsewhere} crates that aren't the repository's own\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use mek_testkit::Scratch;
+
+    use super::*;
+
+    const LOCK: &str = "version = 4\n[[package]]\nname = \"serde\"\nversion = \"1.0.0\"\nsource = \"registry+x\"\n\
+                        [[package]]\nname = \"two-names\"\nversion = \"1.0.0\"\nsource = \"git+x\"\n\
+                        [[package]]\nname = \"app\"\nversion = \"1.0.0\"\n\
+                        [[package]]\nname = \"patched\"\nversion = \"1.0.0\"\n\
+                        [[package]]\nname = \"both\"\nversion = \"1.0.0\"\nsource = \"registry+x\"\n\
+                        [[package]]\nname = \"both\"\nversion = \"2.0.0\"\n";
+
+    /// What of `files`, below a `target/`, is kept.
+    fn kept(name: &str, files: &[&str]) -> Vec<String> {
+        let scratch = Scratch::new(name);
+        for file in files {
+            let path = scratch.join("target").join(file);
+            std::fs::create_dir_all(path.parent().expect("a directory")).expect("dirs");
+            std::fs::write(path, "x").expect("a file");
+        }
+        std::fs::write(scratch.join("Cargo.lock"), LOCK).expect("a lockfile");
+        let found = dependencies(&scratch.join("target"), &scratch.join("Cargo.lock")).expect("found");
+        found.iter().map(|path| path.strip_prefix(scratch.join("target")).expect("below it").display().to_string()).collect()
+    }
+
+    /// Since cargo 1.101: a directory for each package. Coverage's `target/` is one deeper.
+    #[test]
+    fn only_dependencies_are_kept_of_cargos_newer_layout() {
+        let files = [
+            "llvm-cov-target/debug/build/serde/0123456789abcdef/out/libserde.rlib",
+            "llvm-cov-target/debug/build/app/0123456789abcdef/out/app",
+            "llvm-cov-target/debug/build/patched/0123456789abcdef/out/libpatched.rlib",
+            "llvm-cov-target/debug/build/both/0123456789abcdef/out/libboth.rlib",
+            "llvm-cov-target/debug/incremental/serde-1/x",
+            "llvm-cov-target/debug/app",
+            "llvm-cov-target/x.profraw",
+            "ci/build/two-names/0123456789abcdef/fingerprint/lib",
+        ];
+        assert_eq!(kept("built-newer", &files), ["ci/build/two-names", "llvm-cov-target/debug/build/serde"]);
+    }
+
+    /// Before: three directories, and a crate's file has its crate's name, which needn't be its package's.
+    #[test]
+    fn only_dependencies_are_kept_of_cargos_older_layout() {
+        let files = [
+            "ci/.fingerprint/serde-00000000000000aa/lib-serde",
+            "ci/.fingerprint/two-names-00000000000000bb/lib-other",
+            "ci/.fingerprint/app-00000000000000cc/bin-app",
+            "ci/build/serde-00000000000000dd/out/x",
+            "ci/build/app-00000000000000ee/out/x",
+            "ci/deps/libserde-00000000000000aa.rlib",
+            "ci/deps/other-00000000000000bb.d",
+            "ci/deps/app-00000000000000cc",
+            "ci/deps/serde-notahash.d",
+            "ci/app",
+        ];
+        let all = [
+            "ci/.fingerprint/serde-00000000000000aa",
+            "ci/.fingerprint/two-names-00000000000000bb",
+            "ci/build/serde-00000000000000dd",
+            "ci/deps/libserde-00000000000000aa.rlib",
+            "ci/deps/other-00000000000000bb.d",
+        ];
+        assert_eq!(kept("built-older", &files), all);
+    }
+
+    /// Cargo gives a build script two names: each gets a file of its own, with the time cargo compares.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_with_two_names_becomes_two_and_keeps_its_time() {
+        let scratch = Scratch::new("built-single");
+        let (one, two) = (scratch.join("one"), scratch.join("two"));
+        std::fs::write(&one, "x").expect("a file");
+        std::fs::hard_link(&one, &two).expect("a link");
+        let time = std::fs::metadata(&one).expect("there").modified().expect("a time");
+        assert_eq!(single(scratch.path()).expect("read"), Some(2));
+        only_files(scratch.path()).expect("no links");
+        for path in [&one, &two] {
+            assert_eq!(std::fs::metadata(path).expect("there").modified().expect("a time"), time);
+        }
+        std::os::unix::fs::symlink(&one, scratch.join("link")).expect("a link");
+        assert_eq!(single(scratch.path()).expect("read"), None);
+    }
+
+    #[test]
+    fn a_crate_is_counted_once_however_its_line_comes() {
+        let mut count = Count::default();
+        for piece in ["   Compi", "ling serde v1.0.0\n   Compiling app v1.0.0 (/work/src)\n", "Checking two-names v1.0.0 (https://x)\n"] {
+            count.heard(piece.as_bytes());
+        }
+        assert_eq!(count.elsewhere(), 2);
+    }
 }

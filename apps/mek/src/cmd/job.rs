@@ -190,11 +190,7 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
     phases.run_ms = ms(running.elapsed());
     left(&spec, &kind, moved.is_some(), ending, &mut phases);
     let tools = Tools { host: &host, mek: &mek, home: &home, scratch: &a.scratch };
-    if ending == Ending::Passed
-        && let Some(made) = made
-    {
-        built::save(&spec, made, &src.join(&spec.workspace), &tools).await;
-    }
+    built::save(&spec, ending, made, &src.join(&spec.workspace), &tools).await;
     let (ending, summary) = handoff::after(&spec, &src.join(&spec.workspace), &tools, ending, summary, &mut phases).await;
     mek.report(&Report { ending, exit, summary, phases, parts, output_base: output_base(&spec, &host) }).await
 }

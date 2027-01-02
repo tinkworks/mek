@@ -2343,7 +2343,7 @@ async fn mek_job_takes_mains_compiled_dependencies_whole_or_not_at_all() {
     assert_eq!(report.ending, Ending::Passed, "{report:?}\n{log}");
     assert!(log.contains("compiled dependencies saved: ") && log.contains("cargo compiled 1 crates that aren't"), "{log}");
     let saved = mek_core::clock::lock(&objects).clone();
-    assert!(saved.contains_key("set.manifest") && saved.len() > 2, "{:?}", saved.keys());
+    assert!(saved.contains_key("set.manifest") && saved.contains_key("set.0"), "{:?}", saved.keys());
 
     let (report, log) = run("bbbbbb02", false, "i", "").await;
     assert_eq!(report.ending, Ending::Passed, "{report:?}\n{log}");
@@ -2392,8 +2392,8 @@ async fn mek_job_takes_mains_compiled_dependencies_whole_or_not_at_all() {
     let (sizes, _) = first.rsplit_once(' ').expect("a hash");
     bad("set.manifest", text.replacen(first, &format!("{sizes} {}", sha256(b"")), 1).into_bytes());
     refused("bbbbbb15", "i", "", "aren't the ones that were packed").await;
-    bad("set.1", saved["set.1"][..saved["set.1"].len() / 2].to_vec());
-    refused("bbbbbb07", "i", "", "part 1").await;
+    bad("set.0", saved["set.0"][..saved["set.0"].len() / 2].to_vec());
+    refused("bbbbbb07", "i", "", "part 0").await;
     // Parts of a set made of the same by another job.
     bad("set.manifest", text.replace("by bbbbbb01", "by bbbbbb99").into_bytes());
     refused("bbbbbb08", "i", "", "another set's").await;
