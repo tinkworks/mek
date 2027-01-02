@@ -2681,6 +2681,7 @@ mod tests {
 
     impl Http for Arc<EndsAt> {
         async fn send(&self, method: Method, url: &str, _: &[(HeaderName, HeaderValue)], _: Option<Bytes>) -> Result<Answer, String> {
+            tokio::task::yield_now().await;
             let mut sent = lock(&self.sent);
             sent.push(format!("{method} {}", url.rsplit_once('/').map_or(url, |(_, last)| last)));
             if sent.len() == self.ends {
