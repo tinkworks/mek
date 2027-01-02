@@ -5,7 +5,7 @@ use super::{Outcome, Worker};
 use crate::api::{Error, InstallationApi, MAX_WAIT, Sha};
 use crate::pipeline::{VERDICT, external_id};
 use crate::queue::{Job, Kind, PullJob};
-use crate::rerun::{Again, RerunJob, What, is_running, judged_by_another, names, running, speaks, will_answer, without_round};
+use crate::rerun::{Again, RerunJob, What, is_running, judged_by_another, names, of_round, running, speaks, will_answer, without_round};
 use mek_core::retry::{Sleeper, Verdict as Retry};
 use mek_runs::{Commit, Listed, NewRun, Scope};
 
@@ -232,7 +232,7 @@ impl<S: Sleeper> Worker<S> {
         let now = runs.iter().find(|l| l.run.about.round == round).map_or_default(|l| l.jobs.clone());
         let begun = now.into_iter().map(|(job, _)| job).filter(|job| job.answer.is_none()).collect();
         let before = runs.into_iter().filter(|l| l.run.about.round < round).max_by_key(|l| l.run.about.round);
-        Ok((round, before.map(|l| Again { what, before: l.jobs.into_iter().map(|(job, _)| job).collect(), begun })))
+        Ok((round, before.map(|l| Again { what, before: of_round(l, crate::time::unix_ms(&*self.clock)), begun })))
     }
 
     /// Covers the verdict that the commit shows by one that says the run goes on again, before any job of the round

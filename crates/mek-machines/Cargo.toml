@@ -15,12 +15,13 @@ doctest = false
 
 [features]
 # `PgBookings`, bookings on Postgres (migration 000017_machine_bookings).
-postgres = ["dep:mek-db", "mek-db/postgres"]
+postgres = ["dep:futures-util", "dep:mek-db", "mek-db/postgres"]
 # `bookings::conformance`: the Bookings contract suite, for running against other stores (e2e).
 conformance = []
 
 [dependencies]
 bytes.workspace = true
+futures-util = { workspace = true, optional = true }
 http.workspace = true
 mek-client.workspace = true
 mek-core.workspace = true

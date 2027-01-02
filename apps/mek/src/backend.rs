@@ -116,6 +116,16 @@ pub(crate) fn posted_store(a: &DbArgs) -> anyhow::Result<Option<Arc<dyn mek_runs
     Ok(None)
 }
 
+/// What is decided once for a commit (#407), or `None` without a database: the worker's own memory, as the runs then are.
+pub(crate) fn firsts_store(a: &DbArgs) -> anyhow::Result<Option<Arc<dyn mek_runs::Firsts>>> {
+    require_postgres(a)?;
+    #[cfg(feature = "postgres")]
+    if let Some(p) = pool(a)? {
+        return Ok(Some(Arc::new(mek_runs::PgFirsts::new(p))));
+    }
+    Ok(None)
+}
+
 /// Where machine bookings are kept: Postgres when `DATABASE_URL` is set, otherwise in memory.
 pub(crate) fn bookings_store(a: &DbArgs) -> anyhow::Result<Arc<dyn mek_machines::Bookings>> {
     require_postgres(a)?;
@@ -124,6 +134,17 @@ pub(crate) fn bookings_store(a: &DbArgs) -> anyhow::Result<Arc<dyn mek_machines:
         return Ok(Arc::new(mek_machines::bookings::PgBookings::new(p)));
     }
     Ok(Arc::new(mek_machines::MemBookings::new()))
+}
+
+/// Where the logs of jobs that go on over a deploy wait for the next mek, or `None` without a database: then there is no
+/// other mek to hand over to. It connects only when mek starts or stops.
+pub(crate) fn job_logs(a: &DbArgs) -> anyhow::Result<Option<Arc<dyn mek_machines::handover::JobLogs>>> {
+    require_postgres(a)?;
+    #[cfg(feature = "postgres")]
+    if let Some(p) = pool(a)? {
+        return Ok(Some(Arc::new(mek_machines::handover::PgJobLogs::new(p))));
+    }
+    Ok(None)
 }
 
 /// Where the daemon's content-addressed blobs and change manifests are kept: Postgres when

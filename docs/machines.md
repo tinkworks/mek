@@ -41,7 +41,8 @@ stored by a mek before this is masked each time its summary is shown. A check al
 
 Two other texts are not masked. `mek box` output goes only to the developer who ran the command and to whoever holds
 `MEK_DAEMON_TOKEN`, and never enters a check: masking it would hide the developer's own output from
-them. What mek stores of it for the next mek is masked ([boxes.md](boxes.md#over-a-deploy)). An app session ([sessions.md](sessions.md)) holds no output: its strict format takes only the window's layout and
+them. What mek stores of it for the next mek is masked ([boxes.md](boxes.md#over-a-deploy)). A check's log that a deploy interrupts is stored
+encrypted instead, until the next mek takes it, and masked at the job's end as any ([hosting.md](hosting.md#handover)). An app session ([sessions.md](sessions.md)) holds no output: its strict format takes only the window's layout and
 app paths, and only its own person can read it.
 
 Masking took 5.9 ms for a log of 48 KiB, 126 ms for 1 MiB and 1.5 s for 8 MiB, the longest log mek keeps (2027-01-01,
@@ -134,22 +135,32 @@ A clean machine builds everything: a cargo workspace's own crates as well as its
   seen): on simee a warm slot's clippy answers in 1.4 s and a clean machine's in about 2 minutes. So a clean machine
   starts as soon as a warm one is unlikely to come in time. Then, or when Fly refuses the slot's update or start, or its
   machine is still running 15 s after its last job (`wait?state=stopped&timeout=15`), it tries another free slot at
-  once, and with none it gets a spare or a clean machine.
+  once, and with none it gets a spare or a clean machine. So that the machine stops soon, `mek job` ends what the job's
+  commands left running on a slot, such as Bazel's server, before it reports.
   A `bazel` job or a box, which a clean machine's disk can't hold (`commands::needs_room`, `Wait::Always`), never does:
-  it waits for a slot, and for every reason a slot's start can be refused (the machine still running after 60 s, an
+  it waits for a slot, and for every reason a slot's start can be refused (the machine still running after 25 s, an
   update or a start Fly refuses) it tries another free slot at once, and with none it takes one again after 5 s,
   this slot or another but never one refused for its volume's size. All its tries together wait at
   most 5 minutes (`fly::SLOT_LIMIT`, a choice: simee's own check waits 900 s). Past it the job has no machine and its
   check says "no slot came in 5 minutes: mek's own limit", not a failure of the repository. A repository with no slots
   gives every job a clean machine at once. A start that got no answer may be running the job, so it gets no second
   machine and no second try, whatever its `Wait`. The log's `the slot's machine was still running` line has the
-  machine's state and how long it waited.
+  machine's state and how long it waited, and `waited for the slot's machine to stop` the same of one that stopped in time.
 - **Fly makes no machine for now:** it refuses a new one when the organization has as many as it may ("Your organization
   has reached its machine limit"; 40 jobs of simee in a minute on 2026-12-27), or when too many are asked for at once
   (429). The job then waits up to 2 minutes (`fly::LIMIT_WAIT`, a choice) for the first of its repository's slots or the
   spares to come free, and asks for a new machine every 30 s, each job at a moment of its own. Past it the job has no
   machine and its check says what Fly said. Slots have no queue: while this lasts, these jobs take slots that a job which
   must have one is waiting for too.
+- **How warm was it:** one line of the job's log, `mek job: slot <n>:`, says what the job found
+  (`apps/mek/src/cmd/job/slot.rs`): the slot's last job (its commit, its function and eight digits of its command's digest) and
+  its last one with this same command (a filter aside) that ran to its end, each with how many files differ from this
+  job's commit, and `cut off` when the last job's command didn't end; how many files the checkout rewrote; how long git took; what was dropped for room; the free space.
+  The numbers are at the end of the check's `Time:` line too (`Slot <n>: ...`). The checkout leaves the modification time
+  of every file that is the same in the slot's last commit, whosever that was. One that went to another content and back
+  gets a new time, and its crates are built again: with its old time cargo would take the build of the content in between
+  for its own. A lock that a machine stopped in the middle of a checkout left in `/cache/git` is removed first,
+  and a repository there that git still refuses is made again once.
 - **Incremental:** `mek job` sets `CARGO_INCREMENTAL=1` for a cargo command whose target directory is the slot's
   (a [runner's slot](runners.md) and a [box](boxes.md) too), unless the call says `incremental: false`, which is a
   kind of its own (`apps/mek/src/cmd/job/incremental.rs`). When the command fails on the kept state
@@ -282,6 +293,10 @@ its three `test` jobs at 266, 255 and 258 s, two of them partitions 1/2 and 2/2 
 heads 3ce8f7a, 730fbf2 and 92e5aa7), the partitions took 244 to 257 s; the table gives each passed job's total only, so how
 much of that is the build is **not measured** (a warm slot's clippy command over the same crates was 85 s).
 
+**When to turn it on:** only once every mek that may serve the repository has the table of
+[splits](#split-by-recorded-time) (`mek_first_value`) and is steady. A rollback or a deploy to a mek without it, between two
+shares of one commit, could mix splits: one share runs by time and the other by count, and a test is in neither.
+
 **Building once is something a repository asks for:** `test({ partition: "m/n", archive: true })`. Without `archive: true`
 nothing changes, whatever mek's settings, so a deploy changes no repository that didn't ask. With it, on a mek with a store
 ([the fetch phase's](#the-fetch-phase): `MEK_CACHE_*`):
@@ -330,8 +345,41 @@ nothing changes, whatever mek's settings, so a deploy changes no repository that
 10. **Cost and time:** when the share that started the build ran on its own machine, the build's time line is on its
    check ("built once for every share"). What they cost is in mek's database, never in a check.
 
-**No test is lost or run twice:** every share runs nextest's `count:m/n` over the same archive, so they split one list, and a
-share that builds for itself (point 6) takes the same tests as it would from the archive. `the_shares_of_an_archive_run_every_test_once` builds a 17-test workspace as a
+### Split by recorded time
+
+`count:m/n` deals each binary's tests in turn, so a slow test lands where it falls. When main's own run has recorded how long
+each test takes, the shares are split by that instead (`crates/mek-machines/src/split.rs`):
+
+1. **Who records.** Only [main's own run](design.md#mains-own-run), once a week: the first push to main of the week runs the
+   call too, on machines with no warm slot, as a slot holds what pull requests' jobs left. nextest writes a JUnit report there
+   (`--tool-config-file`), and each share puts its tests' names and milliseconds to
+   `times/<owner>/<repo>/main/<build options>/<n>/<week>/<m>`. That it tried is kept (`mek_first_value`), so a machine that
+   fails isn't started again by every push. A pull request's job gets a URL to read those files and none to write one. A
+   repository that sets its own `junit.path` in nextest's default profile records nothing.
+2. **Who splits.** The machine that built the archive gets this week's times, or last week's. With none it stops there, for the
+   price of a request or two. Otherwise it lists the built tests (`cargo nextest list`), gives each its time, an unknown one
+   the median, and deals them out, the longest first, each to the share with the least so far. Most binaries go whole. Only the
+   longest tests of a long one are named alone, as a command's arguments hold 128 KiB each. The shares wait for the list: how
+   long it takes on simee's 18,405 tests is **not measured**, and the build's log says it ("the shares split the tests … (… ms)").
+3. **What each share runs.** One nextest filterset (`-E`) in place of `--partition`. The last share's is "all but the others'",
+   so a test that no list had still runs once.
+4. **One split for a commit.** mek keeps the first split under the commit in its database (`mek_runs::Firsts`) before a share
+   starts. Every share runs by what is kept: one that builds for itself (point 6 above), a second attempt, one after a
+   restart, and one of a later round, where another share may keep its answer of this one. "By count" is kept the same way. A
+   split is at most 128 KiB, mostly far less, one for each commit. A new one takes at most 20 old ones with it, never on a timer:
+   those over 30 days old whose commit has no open run and none that ended in the last 30 days. So that a share's answer
+   never outlives its split, a Re-run keeps none from a run that ended 29 days ago or earlier. A
+   database that doesn't answer leaves the share with no answer, as a guess could lose a test.
+5. **By count, as before:** nothing recorded, fewer than half of the tests known (a list that doesn't match), a share that would
+   get no test, a list that fails or takes over 60 s, times that give no better split, no archive, or a call with `filter` or
+   `ignored`.
+
+Not measured: what it saves on simee, and whether simee's build fits a clean machine's disk in main's run. If it doesn't, nothing
+is recorded and the shares go on by count.
+
+**No test is lost or run twice:** every share runs nextest's `count:m/n` over the same archive, or its filterset of one split, so
+they split one list, and a share that builds for itself (point 6) takes the same tests as it would from the archive. A property
+test holds that of any list and any times (`every_test_is_in_exactly_one_share`). `the_shares_of_an_archive_run_every_test_once` builds a 17-test workspace as a
 whole `test()` does, then into an archive with the command a machine runs, which compiles nothing more. It
 moves the build's directories away and runs the three shares in fresh checkouts at the same path with no `target/`: the union
 of what they ran is the `nextest list` of the archive, each once, and the output has no "Compiling".
@@ -364,8 +412,7 @@ nothing. Open with its machine running: stopped and paid at what it cost. Ended:
 most it could cost. Open and naming no machine: left to the [sweep](design.md#the-sweep), as one may have started all the same. A failure (the store of bookings, the provider) is logged and fails no share; the next share of
 the key tries again, and nothing does on a timer. An archive deleted between the question and a share's `GET` makes that share run as
 a call with no `archive` (point 6), never a green check without its tests. Not measured: the live cost of the `HEAD` on R2.
-The split is by count in each binary, so a slow test lands where it falls and the first share gets the test of every binary that has one, and the
-archive is one file, not binaries stored by hash: both are what is left of #407. A build that got no slot has its machine's
+The archive is one file, not binaries stored by hash, and a share unpacks it only after its source: both are what is left of #407. A build that got no slot has its machine's
 8 GB disk for the source, the crates, `target/` and the archive, and a share has the same for the source, the archive and what
 is in it: one that fills it costs its time, and then the call builds on each share's machine (point 6). `workspace` must be the Cargo workspace's root, not a member, or the shares fail.
 
@@ -490,6 +537,51 @@ are 82 MB. Not measured yet: the other 212, on Maven Central, and Robolectric's 
 run of the job on a machine puts the cache's packed size and the restore, download and save times here; the
 report's `restore_ms`, `download_ms` and `save_ms` carry them.
 
+### Crates and git dependencies
+
+A trial, off unless `MEK_CRATE_CACHE` names the repository ([hosting.md](hosting.md)). It is removed if it saves less than about 3 s on
+the longest job of a check on a real machine. Before naming a repository, check that its copy fits the 6 s limit (spectra's `desktop`, 268 MB,
+needs about 45 MB/s) and that it uses no registry with a git index, as `tidy` checks only `git/db`. With it a job on a clean machine restores what cargo downloaded
+for main before its `cargo fetch`, and downloads the difference only (`crates/mek-github/src/crate_cache.rs`,
+`apps/mek/src/cmd/job/crates.rs`). A warm slot has a cargo home of its own and restores nothing. Nor do a Windows
+target's jobs, whose cache is cargo-xwin's SDK, and the checks of a `together`.
+
+- **What is kept:** `registry/index`, `registry/cache` (the crates as they came) and `git/db` (the bare clones) of the job's
+  `CARGO_HOME`. Not `registry/src` and `git/checkouts`, which cargo unpacks again, and not its configuration or credentials.
+- **One copy** for each workspace, main's newest, as `fetch/<owner>/<repo>/main/crates-<hash of the workspace>`. Its manifest
+  names the SHA-256 of the `Cargo.lock` it is of, and the digest's first digit is in the part's name, so that two saves of main for other lockfiles
+  write one part only when that digit agrees (1 in 16); the checks below then apply. A pull request that changes `Cargo.lock` restores the same copy. A job that reads while
+  main writes finds a part of another length than the manifest says and fetches everything.
+- **Who writes it:** main's own run alone ([design.md](design.md#mains-own-run)), from its first call that fetches the workspace's crates, and only when
+  main's `Cargo.lock` isn't the copy's. That job takes no slot, restores nothing and saves before its command runs. Its command then runs too, so
+  a changed `Cargo.lock` costs a whole `lint` or `test` more for each workspace. When saving fails, mek tries again for another
+  `Cargo.lock` or after its next start, not at every push. Jobs of pull requests and merge groups have no URL that writes.
+- **Who reads it:** jobs of the same repository. A machine has no credentials for git or a registry, so a private dependency is
+  in no copy unless its repository's own job could download it.
+- **A copy that is slow or bad** costs seconds, never the job. A restore ends after 6 s, or 2 s under 1 MB/s (2 s for the manifest), an upload after 60 s, or 10 s
+  under 1 MB/s. When cargo refuses what was restored, its home is emptied and `prepare` runs once more without it.
+- **What is checked.** Cargo checks a crate's SHA-256 when it downloads it, and never again: a changed `.crate` in
+  `registry/cache` is unpacked and compiled without a word. So `mek job` compares each restored crate with the job's `Cargo.lock` and removes
+  the others; if it can't, it removes all. Git objects cargo checks itself, offline too: another content under a blob's id ends
+  the fetch with "object hash mismatch", and the commit is the one `Cargo.lock` names. (Both tried with cargo 1.101.0 on a Mac, 2027-01-01, on copies of
+  erk's.) `mek job` keeps
+  and uses no link, no hook of a clone and no clone whose `config` has other keys than libgit2 writes. Nothing checks the index (its checksums must agree with
+  `Cargo.lock`'s, its features needn't). What protects it is that only main writes.
+
+Measured on a Mac under load, 2027-01-01, `cargo fetch --locked` into an empty home against the kept parts unpacked and `cargo fetch --locked --offline`, 3
+runs each. The download from the bucket isn't in it.
+
+| | Packed | Empty home | Unpack + fetch |
+| --- | --- | --- | --- |
+| erk | 35 MB | 6.4 to 6.9 s | 1.5 to 2.3 s |
+| reseetz | 38 MB | 5.8 to 9.2 s | 3.3 to 3.6 s |
+| spectra | 56 MB | 8.2 to 11.5 s | 3.5 to 4.8 s |
+| spectra's `desktop` | 268 MB | 22.5 to 26.5 s | 6.4 to 9.3 s |
+
+With the copy of an older `Cargo.lock` of reseetz (1,909 lines differ) the fetch took 1.8 and 2.0 s, against 5.6 and 5.7 s. Not measured: a
+machine. To do so, name a repository, let a run of main save, and compare the log's "took" of `cargo fetch` plus "cache restored from level 0 … in … ms", on
+the longest job of a check, with the same before.
+
 ### The remote cache
 
 A Bazel job's command has no network, so it reaches grotz (tinkworks/grotz) through `mek job`
@@ -599,7 +691,12 @@ So mek keeps `MEK_MACHINE_SPARES` spare machines: slots with no volume, stopped 
 moved to each new image then by running `/bin/true` on them (`FlyProvider::prewarm`), three at a time and each free for a
 job as soon as it is ready; at most 32. A job with no free slot
 takes a free spare (an update of its config, then a start, as a slot's), and only when every spare is busy gets
-a new machine. A spare's root filesystem is the image's again at each start: nothing of one job is left for the
+a new machine. Spares are all alike, so a job takes one that has stopped before one that still stops after its last
+job, and waits only when no other is free: 15 s at most for all such spares together. A running spare that had no job of this mek's works for the mek
+before it, as just after a deploy: a job doesn't wait for that one. In 1,337 starts of 135 `mek` checks of five
+repositories (their `Time:` lines, 2026-12-27 to 2027-01-01) 13 jobs waited 15 s for a machine that still ran and then
+took a clean one, all in checks that began within 4 minutes of a deploy's end. A spare's root filesystem is the image's
+again at each start: nothing of one job is left for the
 next. A stopped spare costs only its root filesystem.
 
 ## Machines nobody waits for

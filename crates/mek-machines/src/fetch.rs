@@ -88,6 +88,10 @@ pub struct Cache {
     /// restored or fetched anew, and the cache is saved when no level had it (docs/design.md, "Main's own run").
     #[serde(default)]
     pub clean: bool,
+    /// It holds what cargo downloaded ([`crates()`]): a warm slot has its own and restores none, and what is restored is
+    /// checked against the job's `Cargo.lock`.
+    #[serde(default)]
+    pub crates: bool,
 }
 
 fn part_bytes() -> u64 {
@@ -96,7 +100,7 @@ fn part_bytes() -> u64 {
 
 impl Default for Cache {
     fn default() -> Self {
-        Cache { key: String::new(), levels: Vec::new(), put: None, part_bytes: PART_BYTES, paths: Vec::new(), clean: false }
+        Cache { key: String::new(), levels: Vec::new(), put: None, part_bytes: PART_BYTES, paths: Vec::new(), clean: false, crates: false }
     }
 }
 
@@ -109,6 +113,7 @@ impl std::fmt::Debug for Cache {
             .field("part_bytes", &self.part_bytes)
             .field("paths", &self.paths)
             .field("clean", &self.clean)
+            .field("crates", &self.crates)
             .finish()
     }
 }
@@ -139,6 +144,21 @@ pub fn manifest(parts: &[u64]) -> String {
     out
 }
 
+/// The start of the line that names the `Cargo.lock` a cache of crates was made of.
+const OF_LOCK: &str = "lock ";
+
+/// [`manifest`], for the crates of the `Cargo.lock` whose [`lock_digest`] is `lock`.
+#[must_use]
+pub fn manifest_of_lock(parts: &[u64], lock: &str) -> String {
+    format!("{}{OF_LOCK}{lock}\n", manifest(parts))
+}
+
+/// The [`lock_digest`] a manifest names, if it does.
+#[must_use]
+pub fn manifest_lock(text: &str) -> Option<&str> {
+    text.lines().last().and_then(|line| line.strip_prefix(OF_LOCK))
+}
+
 /// The part lengths a manifest names, refused when it isn't one, names no part or more than [`MAX_PARTS`], or
 /// a part that is empty or over `part_bytes`.
 ///
@@ -149,7 +169,10 @@ pub fn parse_manifest(text: &str, part_bytes: u64) -> Result<Vec<u64>, String> {
     if lines.next() != Some(MANIFEST) {
         return Err("not a mek cache manifest".to_owned());
     }
-    let parts = lines.map(|l| l.parse::<u64>().map_err(|_| format!("{l:?} isn't a length"))).collect::<Result<Vec<_>, _>>()?;
+    let parts = lines
+        .filter(|l| !l.starts_with(OF_LOCK))
+        .map(|l| l.parse::<u64>().map_err(|_| format!("{l:?} isn't a length")))
+        .collect::<Result<Vec<_>, _>>()?;
     if parts.is_empty() || parts.len() > MAX_PARTS {
         return Err(format!("{} parts, not 1 to {MAX_PARTS}", parts.len()));
     }
@@ -283,7 +306,65 @@ pub fn cache(bucket: &Bucket, repository: &str, level: Level, key: &str, paths: 
         part_bytes: PART_BYTES,
         paths: paths.iter().map(|p| (*p).to_owned()).collect(),
         clean: false,
+        crates: false,
     }
+}
+
+/// What is kept of cargo's home, relative to the job's: the registries' indexes and crates as they were downloaded, and the
+/// bare clones of git dependencies. Never what cargo unpacked from them (`registry/src`, `git/checkouts`), which it makes
+/// again, nor its configuration or credentials, which are beside these.
+pub const CRATE_PATHS: [&str; 3] = [".cargo/git/db", ".cargo/registry/cache", ".cargo/registry/index"];
+
+/// What cargo downloaded for the `Cargo.lock` of `workspace` of `repository`: main's newest, under one name, so that a job
+/// with another `Cargo.lock` finds it too and downloads the difference. Main's own run (`main`) writes it and reads nothing:
+/// what it keeps is what it downloaded, and no copy grows from the one before. Every other job has URLs that read, alone.
+pub fn crates(bucket: &Bucket, repository: &str, workspace: &str, main: bool, now: Duration, life: Duration) -> Cache {
+    let name = digest::digest(&digest::SHA256, format!("mek crates {FORMAT}\n{workspace:?}\n").as_bytes());
+    let key = format!("crates-{}", hex(name.as_ref()));
+    let name = object(repository, Level::Main, &key);
+    let signed = |method: &str| Object {
+        manifest: bucket.presign(method, &format!("{name}.manifest"), now, life),
+        parts: SLOTS.chars().map(|slot| bucket.presign(method, &crates_part(&name, slot), now, life)).collect(),
+    };
+    Cache {
+        levels: if main { Vec::new() } else { vec![signed("GET")] },
+        put: main.then(|| signed("PUT")),
+        part_bytes: PART_BYTES,
+        paths: CRATE_PATHS.iter().map(|p| (*p).to_owned()).collect(),
+        clean: main,
+        crates: true,
+        key,
+    }
+}
+
+/// The first digits a [`lock_digest`] can have. Crates are one part, named by its lock's: the parts of two lockfiles whose
+/// saves interleave have names of their own in 15 of 16 cases, a reader has a URL for each without knowing the lock, and no more than these are kept.
+const SLOTS: &str = "0123456789abcdef";
+
+fn crates_part(name: &str, slot: char) -> String {
+    format!("{name}.{slot}.tar.zst")
+}
+
+impl Object {
+    /// The object with the one part that holds the crates of the `Cargo.lock` whose [`lock_digest`] is `lock`.
+    #[must_use]
+    pub fn of_lock(&self, lock: &str) -> Option<Object> {
+        let part = self.parts.get(SLOTS.find(lock.chars().next()?)?)?;
+        Some(Object { manifest: self.manifest.clone(), parts: vec![part.clone()] })
+    }
+}
+
+/// [`cache_looks`] for the crates under `key` of the `Cargo.lock` whose [`lock_digest`] is `lock`.
+pub fn crates_looks(bucket: &Bucket, repository: &str, key: &str, lock: &str, now: Duration, life: Duration) -> (String, Vec<String>) {
+    let name = object(repository, Level::Main, key);
+    let part = lock.chars().next().map(|slot| bucket.presign("HEAD", &crates_part(&name, slot), now, life));
+    (bucket.presign("GET", &format!("{name}.manifest"), now, life), part.into_iter().collect())
+}
+
+/// What a manifest names a `Cargo.lock` by: the SHA-256 of its bytes.
+#[must_use]
+pub fn lock_digest(lock: &[u8]) -> String {
+    hex(digest::digest(&digest::SHA256, lock).as_ref())
 }
 
 /// What tells its holder whether `level` holds a whole cache under `key`, and nothing else: a URL that gets its
@@ -321,8 +402,53 @@ pub fn handoff(
 ) -> (Handoff, Handoff) {
     let name = handoff_object(repository, commit, key);
     let end = |method: &str| Some(bucket.presign(method, &name, now, life));
-    let both = Handoff { key: key.to_owned(), path: path.to_owned(), root: Some(MOUNT.to_owned()), get: None, put: None };
+    let both = Handoff {
+        key: key.to_owned(),
+        path: path.to_owned(),
+        root: Some(MOUNT.to_owned()),
+        get: None,
+        put: None,
+        split: None,
+        record: None,
+    };
     (Handoff { put: end("PUT"), ..both.clone() }, Handoff { get: end("GET"), ..both })
+}
+
+/// Where the split of a handoff's tests goes, beside its archive and as private to the run: what its builder puts, and
+/// what mek gets ([`crate::split`]).
+pub fn split_urls(bucket: &Bucket, repository: &str, commit: &str, key: &str, now: Duration, life: Duration) -> (String, String) {
+    let name = format!("{}.split", handoff_object(repository, commit, key));
+    (bucket.presign("PUT", &name, now, life), bucket.presign("GET", &name, now, life))
+}
+
+/// A recording of test times by main's own run: of `kind`, the tests' build options, in `shares` shares, in one week.
+#[derive(Clone, Copy, Debug)]
+pub struct Recording<'a> {
+    pub repository: &'a str,
+    pub kind: &'a str,
+    pub shares: u8,
+    /// Weeks since the Unix epoch.
+    pub week: u64,
+}
+
+impl Recording<'_> {
+    /// The week of `now`, a time since the Unix epoch.
+    #[must_use]
+    pub fn week_of(now: Duration) -> u64 {
+        now.as_secs() / (7 * 24 * 3600)
+    }
+
+    /// The object that holds the times of share `m`'s tests. Only a job of main's own run is ever given a URL to write one.
+    #[must_use]
+    pub fn object(&self, m: u8) -> String {
+        format!("times/{}/main/{}/{}/{}/{m}", self.repository, self.kind, self.shares, self.week)
+    }
+
+    /// A signed URL for share `m`'s, good for one `method`.
+    #[must_use]
+    pub fn url(&self, bucket: &Bucket, method: &str, m: u8, now: Duration, life: Duration) -> String {
+        bucket.presign(method, &self.object(m), now, life)
+    }
 }
 
 /// The key of a fetch phase: SHA-256 over [`FORMAT`], the files that declare what it fetches (path and
@@ -524,6 +650,41 @@ mod tests {
             ("mek cache 2\n18446744073709551616\n", "isn't a length"),
         ] {
             assert!(parse_manifest(text, 10).is_err_and(|e| e.contains(why)), "{text:?}: {:?}", parse_manifest(text, 10));
+        }
+    }
+
+    #[test]
+    fn a_manifest_of_crates_names_their_lockfile() {
+        let text = manifest_of_lock(&[5, 6], &lock_digest(b"abc"));
+        assert_eq!(parse_manifest(&text, 10), Ok(vec![5, 6]));
+        assert_eq!(manifest_lock(&text), Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+        assert_eq!(manifest_lock(&manifest(&[5, 6])), None);
+        assert!(parse_manifest("mek cache 2\nlock ab\n", 10).is_err(), "no part");
+    }
+
+    /// Only main's own run can write the crates, whatever reads them, and each repository and workspace has its own.
+    #[test]
+    fn crates_are_written_by_main_alone_and_read_in_their_own_repository() {
+        let (now, life) = (Duration::from_secs(1_797_642_000), Duration::from_secs(3600));
+        let of = |repository: &str, workspace: &str, main: bool| crates(&bucket(), repository, workspace, main, now, life);
+        let object = |o: &Object| o.manifest.split('?').next().unwrap_or_default().to_owned();
+        let main = of("o/r", "", true);
+        let pull = of("o/r", "", false);
+        assert!(main.clean && main.levels.is_empty(), "main keeps what it downloaded itself: {main:?}");
+        assert!(pull.put.is_none() && !pull.clean, "{pull:?}");
+        let put = main.put.as_ref().expect("main writes");
+        let written = object(put);
+        let part = |lock: &str| put.of_lock(lock).expect("a part").parts;
+        assert!(part("3f").len() == 1 && part("3f")[0].contains(".3.tar.zst?") && part("3f") != part("4f"), "{:?}", part("3f"));
+        assert!(put.of_lock("").is_none() && put.of_lock("x").is_none());
+        assert!(written.contains("/fetch/o/r/main/crates-"), "{written}");
+        assert_eq!(pull.levels.iter().map(object).collect::<Vec<_>>(), std::slice::from_ref(&written), "what main wrote, and nothing else");
+        for other in [of("o/private", "", false), of("o/r", "desktop", false)] {
+            assert_ne!(object(&other.levels[0]), written);
+        }
+        assert!(object(&of("o/private", "", false).levels[0]).contains("/fetch/o/private/main/"));
+        for path in CRATE_PATHS {
+            assert!(inside(path), "{path}");
         }
     }
 

@@ -2,8 +2,9 @@
 //! [`mek_machines::sweep()`]): once at its start, after it has taken over the runs an earlier start left open, and again
 //! when one of those runs ends for which a booking was left. A booking that can't be told yet, as its machine may still be
 //! on its way, is looked at again when the next run of any kind ends after that time; what a failed sweep or a start with no
-//! clear answer left, when the next run ends. And at once when a run ends that nobody waits for, such as one a newer push
-//! supersedes: its jobs may still be on machines ([`Sweeping::nobody_waits`]). Never on a timer.
+//! clear answer left, when the next run ends; what a job's own end left, as it says so ([`Machines::left`]), since its run
+//! can be over by then. And at once when a run ends that nobody waits for, such as one a newer push supersedes: its jobs
+//! may still be on machines ([`Sweeping::nobody_waits`]). Never on a timer.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -80,7 +81,10 @@ impl Sweeping {
                 again
             };
             if !again {
-                self.due.notified().await;
+                tokio::select! {
+                    () = self.due.notified() => {}
+                    () = machines.left() => {}
+                }
                 lock(&self.seen).swept = false;
             }
         }
@@ -151,7 +155,7 @@ mod tests {
 
     /// Counts its sweeps; each leaves a booking that can be told from second 900 on.
     #[derive(Default)]
-    struct Counted(std::sync::atomic::AtomicU32);
+    struct Counted(std::sync::atomic::AtomicU32, tokio::sync::Notify);
 
     impl Machines for Counted {
         fn run(
@@ -168,6 +172,10 @@ mod tests {
         fn sweep<'a>(&'a self, _runs: RunsOf<'a>) -> BoxFut<'a, Result<Swept, mek_machines::SweepError>> {
             self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Box::pin(async { Ok(Swept { later: Some(Duration::from_mins(15)), ..Swept::default() }) })
+        }
+
+        fn left(&self) -> BoxFut<'_, ()> {
+            Box::pin(self.1.notified())
         }
     }
 
@@ -206,6 +214,24 @@ mod tests {
         sweeping.ended(2, Duration::from_mins(15), false);
         assert!(run.as_mut().now_or_never().is_none());
         assert_eq!(count(), 2);
+    }
+
+    /// A job's end can fail after the last run's end, and no other run may follow for hours.
+    #[test]
+    fn what_a_jobs_end_left_is_swept_with_no_run_after_it() {
+        let (sweeping, machines, runs) = (Sweeping::default(), Counted::default(), mek_runs::MemStore::default());
+        let retry = Executor::new(mek_core::retry::Policy::default(), mek_core::retry::Instant::default());
+        let count = || machines.0.load(std::sync::atomic::Ordering::Relaxed);
+        let apart = apart();
+        let mut run = std::pin::pin!(sweeping.run(Some(&machines), &runs, &retry, &apart));
+        assert!(run.as_mut().now_or_never().is_none());
+        sweeping.ended(1, Duration::ZERO, false);
+        assert!(run.as_mut().now_or_never().is_none());
+        assert_eq!(count(), 1);
+        machines.1.notify_one();
+        assert!(run.as_mut().now_or_never().is_none());
+        assert!(run.as_mut().now_or_never().is_none());
+        assert_eq!(count(), 2, "once, and not again");
     }
 
     #[test]

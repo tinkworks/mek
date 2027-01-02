@@ -358,8 +358,8 @@ files do too. Main's own run gets none: the next push runs its jobs.
 
 What a run's machines do then: a [sweep](#the-sweep) follows at once. A machine of an earlier start it stops. A job that
 this mek started it tells to end, and the job's own end then stops the machine and pays for what it ran, as always. A job on
-a warm slot works to its end instead: the slot's volume outlives it, and a stop in the middle of a checkout or a toolchain's
-install would leave a half-made one for the next jobs. So does one this mek took over, whose machine may be a slot's.
+a warm slot works to its end instead: the slot's volume outlives it. A checkout that was cut off is made good by the next
+job, but nobody has shown that of a toolchain's install or a build tool's own state. So does one this mek took over, whose machine may be a slot's.
 
 ## The monthly limit
 
@@ -893,7 +893,9 @@ only as the rule above says, and writes nothing to main's level.
   every pull request with the same [inputs](#what-shelllint-reads) takes. The rule above is as it was: that answer is
   main's own, from a machine that took no warm slot and ran nothing of the repository's code, a pull request's answer
   still reaches no other, and main's run doesn't take one. It starts a machine only when no run of main has passed with
-  these inputs. The other quick checks stay out: they have every file as an input, so no pull request could take the answer. The action results `bazel()` would upload to grotz (#269) and a copy of
+  these inputs. Once a week also a `test()` with `partition` and `archive: true`, to record how long each test takes, by which
+  pull requests' shares are split ([machines.md](machines.md#split-by-recorded-time)). For a repository whose [crates are kept](machines.md#crates-and-git-dependencies), also the first call that fetches each workspace's
+  crates, when `Cargo.lock` isn't the one they were kept for. The other quick checks stay out: they have every file as an input, so no pull request could take the answer. The action results `bazel()` would upload to grotz (#269) and a copy of
   main's target directory for a slot (#405) are not built; `writes_for_pulls` in `crates/mek-github/src/pipeline.rs`
   is where each is added, and `bazel()`'s remote cache is where #269 turns on uploads for a run of main.
 - **What every other call returns there.** The answer of a call whose `when` is false: `{ skipped: true, conclusion:
@@ -1015,8 +1017,9 @@ start, once its machine has ended.
 once, else its pipeline does. If the sweep left a booking for such a run, mek sweeps again when that run ends, and
 never after the last of them, but for one case: a booking whose machine may still be on its way is looked at again
 when the next run of any kind ends, once the 15 minutes are over. What a failed sweep left, or a start since then
-that got no clear answer, is looked at when the next run ends. A run that is ended because nobody waits for it, as after a
-newer push, is followed by a sweep at once. An idle mek asks nothing. The sweep runs beside the
+that got no clear answer, is looked at when the next run ends. A job's end can come after its run's: if its machine's stop
+or its booking's settling failed, a sweep follows at once. So it does when a run is ended because nobody waits for it, as
+after a newer push. An idle mek asks nothing. The sweep runs beside the
 first pull requests, so the start doesn't wait for it. A call that fails is tried again a few times within seconds;
 what still fails is logged and left for the next run's end or the next start.
 

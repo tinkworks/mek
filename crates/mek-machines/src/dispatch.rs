@@ -166,6 +166,8 @@ pub struct Dispatcher<P> {
     server: String,
     /// The last sweep left something to do, or a start since then left its booking open.
     unsettled: AtomicBool,
+    /// Told when a job's end left something to the sweep, maybe after its run's end: nothing else would say so.
+    left: tokio::sync::Notify,
     /// When a sweep first saw each booking of no known run that names no machine ([`crate::sweep()`]).
     unnamed: std::sync::Mutex<BTreeMap<String, Duration>>,
 }
@@ -174,7 +176,17 @@ impl<P: List> Dispatcher<P> {
     /// A dispatcher whose machines call mek back at `server`.
     pub fn new(provider: P, bookings: Arc<dyn Bookings>, board: Arc<Board>, clock: SharedClock, ids: Arc<dyn IdGen>, server: &str) -> Self {
         let server = server.to_owned();
-        Dispatcher { provider, bookings, board, clock, ids, server, unsettled: AtomicBool::default(), unnamed: std::sync::Mutex::default() }
+        Dispatcher {
+            provider,
+            bookings,
+            board,
+            clock,
+            ids,
+            server,
+            unsettled: AtomicBool::default(),
+            left: tokio::sync::Notify::new(),
+            unnamed: std::sync::Mutex::default(),
+        }
     }
 
     /// The provider, for the sweep.
@@ -205,6 +217,18 @@ impl<P: List> Dispatcher<P> {
         self.unsettled.load(Ordering::Relaxed)
     }
 
+    /// Resolves when a job's end has left something to a sweep since the last time.
+    pub async fn left(&self) {
+        self.left.notified().await;
+    }
+
+    /// Notes that a job's end left something to the sweep: after the job is off the board, or a sweep that still sees it
+    /// there passes it over and clears the note.
+    fn leave_to_sweep(&self) {
+        self.unsettled.store(true, Ordering::Relaxed);
+        self.left.notify_one();
+    }
+
     /// Runs `request` on a machine, to its report or its limit. With a [`Request::key`] whose booking is open and
     /// whose machine still runs, an earlier start of mek dispatched it and stopped before its report: this takes
     /// that machine's report (its token is the same) rather than starting another.
@@ -231,7 +255,9 @@ impl<P: List> Dispatcher<P> {
                             (Ok(cost), Ok(others)) => sum(cost, others),
                             _ => booked.most,
                         };
-                        let _ = self.bookings.settle(&id, cost).await;
+                        if !self.close(&id, cost).await {
+                            self.leave_to_sweep();
+                        }
                     } else if booked.size == request.size.name && request.size.cost(limit).is_some_and(|most| most <= booked.most) {
                         return self.again(id, request, limit).await;
                     }
@@ -369,7 +395,7 @@ impl<P: List> Dispatcher<P> {
     /// Waits for the report of job `id` on `machine`, which an earlier attempt started and which works for it as of now:
     /// the seat is taken before anything else is waited for.
     async fn adopt(&self, id: String, machine: MachineId, request: Request, limit: Duration) -> Done {
-        let posted = self.board.post(Spec { id: id.clone(), ..request.spec });
+        let posted = self.board.post_again(Spec { id: id.clone(), ..request.spec });
         // A reused machine that asks again after the restart finds its job.
         self.board.seat(&machine.0, &id);
         let _ = self.bookings.placed(&id, &machine.0).await;
@@ -488,6 +514,15 @@ impl<P: List> Dispatcher<P> {
         Ok(self.finish(Started { id, machine, posted, size, limit, attempt, over, start_ms, start_steps, reported }).await)
     }
 
+    /// Closes booking `id` at `cost`; false when that write failed, and the next sweep has it to do.
+    async fn close(&self, id: &str, cost: Cents) -> bool {
+        let settled = self.bookings.settle(id, cost).await;
+        if let Err(error) = &settled {
+            tracing::warn!(booking = id, %error, "a booking wasn't settled; the sweep does it");
+        }
+        settled.is_ok()
+    }
+
     /// Waits for job `id`'s report on `machine`, stops it and settles its booking. Machines that earlier attempts may have
     /// made are ended and paid too; if that fails the booking stays open for the sweep.
     ///
@@ -510,6 +545,7 @@ impl<P: List> Dispatcher<P> {
         let mut done = Done { id, machine, report, log, dropped, cost: seen(), over, timing };
         let answered = done.report.is_some() && reported.is_some_and(|reported| reported.send(done.clone()).is_ok());
         let (id, machine) = (&done.id, &done.machine);
+        let mut whole = true;
         // `mek job` ends after its report and the machine removes itself; stopping is for one that didn't.
         let ended = if attempt == Attempt::Adopted {
             // Nothing here holds it for this job, so it may work for another by now.
@@ -518,8 +554,17 @@ impl<P: List> Dispatcher<P> {
             if let Some(holds) = done.report.as_ref().and_then(|r| r.output_base) {
                 self.provider.note_output_base(machine, holds);
             }
+            let left = match self.provider.leave(machine, id).await {
+                Ok(cost) => cost,
+                Err(ProviderError::Unknown(_)) => None,
+                Err(error) => {
+                    tracing::warn!(booking = id, %machine, %error, "a job's machine may still run; the sweep stops it");
+                    whole = false;
+                    None
+                }
+            };
             // Gone already, or another job's by now: what mek saw.
-            Ok(self.provider.leave(machine, id).await.ok().flatten().unwrap_or_else(seen))
+            Ok(left.unwrap_or_else(seen))
         };
         let all = match ended {
             Ok(cost) if attempt != Attempt::First => self.others(id, machine).await.map(|others| sum(cost, others)),
@@ -527,16 +572,19 @@ impl<P: List> Dispatcher<P> {
         };
         let cost = match all {
             Ok(cost) => {
-                let _ = self.bookings.settle(id, cost).await;
+                whole &= self.close(id, cost).await;
                 cost
             }
             Err(error) => {
                 tracing::warn!(booking = id, %error, "couldn't end every machine of a job's attempts; the sweep does");
-                self.unsettled.store(true, Ordering::Relaxed);
+                whole = false;
                 seen()
             }
         };
         self.board.forget(id);
+        if !whole {
+            self.leave_to_sweep();
+        }
         let settle_ms = ms(self.clock.now().saturating_duration_since(settling));
         if answered {
             tracing::info!(booking = id, settle_ms, "ended a job's machine after its answer");
@@ -749,6 +797,80 @@ mod tests {
         }
     }
 
+    /// The stop of such a job fails: mek hears that there is a sweep to do, which stops the machine. Paid once.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_stop_of_a_job_whose_run_has_ended_is_swept() {
+        let w = world(100).await;
+        w.provider.fail_stops(1);
+        w.provider.fail_statuses(1);
+        let d = w.dispatcher.clone();
+        let run = tokio::spawn(async move { d.run(request(7_200)).await });
+        while w.provider.running().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        w.clock.advance(Duration::from_hours(1));
+        let runs = |jobs: Vec<String>| async { Ok(jobs.into_iter().map(|job| (job, RunState::Ended(None))).collect()) };
+        w.dispatcher.sweep(runs).await.expect("swept");
+        let done = run.await.expect("joined").expect("dispatched");
+        assert_eq!(w.provider.running().len(), 1, "the stop failed");
+        let paid = w.bookings.get(&done.id).await.expect("store").expect("booked");
+        assert_eq!((paid.closed, paid.cost), (true, Some(Cents(9))));
+        tokio::time::timeout(Duration::ZERO, w.dispatcher.left()).await.expect("told");
+        let swept = w.dispatcher.sweep(runs).await.expect("swept");
+        assert_eq!((swept.stopped.len(), swept.closed.len()), (1, 0), "{swept:?}");
+        assert_eq!(w.provider.running(), vec![]);
+        assert_eq!(w.bookings.get(&done.id).await.expect("store").expect("booked").cost, Some(Cents(9)));
+    }
+
+    /// A booking that wasn't closed, or a machine that may still run, is the next sweep's: mek says there is one to do.
+    #[tokio::test(start_paused = true)]
+    async fn an_end_that_fails_is_left_to_the_next_sweep() {
+        for settles in [true, false] {
+            let w = world(100).await;
+            if settles {
+                w.bookings.fail_settles(1);
+            } else {
+                w.provider.fail_statuses(1);
+            }
+            let d = w.dispatcher.clone();
+            let run = tokio::spawn(async move { d.run(request(600)).await });
+            machine(&w, Duration::from_hours(1), Some(passed())).await;
+            let done = run.await.expect("joined").expect("dispatched");
+            assert_eq!((done.report, done.cost), (Some(passed()), Cents(9)));
+            assert!(w.dispatcher.unsettled());
+            assert_eq!(w.bookings.get(&done.id).await.expect("store").expect("booked").closed, !settles);
+            let ended = |jobs: Vec<String>| async { Ok(jobs.into_iter().map(|job| (job, RunState::Ended(None))).collect()) };
+            w.dispatcher.sweep(ended).await.expect("swept");
+            assert!(w.bookings.get(&done.id).await.expect("store").expect("booked").closed);
+            assert!(!w.dispatcher.unsettled());
+        }
+    }
+
+    /// A sweep that goes on as the job ends still sees it on the board: what the end left is for another sweep, and mek
+    /// hears of it.
+    #[tokio::test(start_paused = true)]
+    async fn a_sweep_under_way_does_not_clear_what_a_jobs_end_leaves() {
+        let w = world(100).await;
+        w.bookings.fail_settles(1);
+        let d = w.dispatcher.clone();
+        let run = tokio::spawn(async move { d.run(request(600)).await });
+        while w.provider.running().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        w.provider.hold_stops();
+        assert!(w.board.finish("job00001", passed()));
+        let runs = |jobs: Vec<String>| async { Ok(jobs.into_iter().map(|job| (job, RunState::Ended(None))).collect()) };
+        let swept = w.dispatcher.sweep(runs).await.expect("swept");
+        assert_eq!(swept.kept, 1, "{swept:?}");
+        assert!(tokio::time::timeout(Duration::ZERO, w.dispatcher.left()).await.is_err());
+        w.provider.let_stops();
+        run.await.expect("joined").expect("dispatched");
+        assert!(w.dispatcher.unsettled());
+        tokio::time::timeout(Duration::ZERO, w.dispatcher.left()).await.expect("told");
+        let swept = w.dispatcher.sweep(runs).await.expect("swept");
+        assert_eq!(swept.closed.len(), 1);
+    }
+
     /// A machine that never reported has no answer to hurry: it is told of only by the end.
     #[tokio::test(start_paused = true)]
     async fn a_job_with_no_report_is_not_told_early() {
@@ -847,9 +969,10 @@ mod tests {
         while board.spec(&job).is_none() {
             tokio::task::yield_now().await;
         }
-        assert!(board.append(&job, b"tests\n"));
+        assert!(board.append(&job, b"half a line\ntests\n"));
         assert!(board.finish(&job, passed()));
         let done = run.await.expect("joined").expect("adopted");
+        assert_eq!(done.log, b"tests\n", "from the first whole line on, as the log's start is lost");
         assert_eq!((done.id.as_str(), done.report), (job.as_str(), Some(passed())));
         assert_eq!(w.provider.list().await.expect("list").len(), 1, "no second machine");
         assert!(w.bookings.get(&job).await.expect("store").expect("booked").closed);

@@ -426,10 +426,12 @@ mod tests {
         let resumed = w.run("resumed1", RunState::Open(7)).await;
         let here = w.run("waiting1", w.ended()).await;
         let _posted = w.board.post(spec("waiting1"));
+        assert_eq!(w.board.going_on().len(), 1);
         let swept = w.sweep().await;
         let kept = || Swept { kept: 2, runs: BTreeSet::from([7]), ..Swept::default() };
         assert_eq!(swept, Swept { unwanted: vec!["waiting1".to_owned()], ..kept() });
         assert_eq!(w.sweep().await, kept());
+        assert_eq!(w.board.going_on(), [], "no later mek asks for its log");
         assert_eq!(w.provider.running(), vec![resumed, here]);
         assert_eq!((w.booked("resumed1").await, w.booked("waiting1").await), (OPEN, OPEN));
     }

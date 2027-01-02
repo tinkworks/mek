@@ -4,6 +4,7 @@
 
 mod git_http;
 mod github;
+mod mirrors;
 mod pipelines;
 mod questions;
 
@@ -711,6 +712,30 @@ async fn posted_checks_on_test_backend() {
     }
 }
 
+/// What is decided once for a commit: the `Firsts` contract on the in-memory fake and, on a test database, on `PgFirsts`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn first_values_on_test_backend() {
+    use mek_runs::first::conformance::run_all;
+
+    run_all(&mek_runs::MemFirsts::default()).await;
+    #[cfg(feature = "postgres")]
+    if let Some(db) = test_database().await {
+        test_migrator(Some(&db)).up_all().await.expect("migrate");
+        let pool = mek_db::pg::pool(db.url(), 4).expect("pool");
+        run_all(&mek_runs::PgFirsts::new(pool.clone())).await;
+        let c = pool.get().await.expect("a connection");
+        c.execute("DELETE FROM mek_first_value", &[]).await.expect("empty");
+        let later = async |days: u32| {
+            for (table, column) in [("mek_first_value", "created_at"), ("mek_run", "created_at"), ("mek_run", "ended_at")] {
+                let sql = format!("UPDATE {table} SET {column} = {column} - interval '{days} days'");
+                c.execute(&sql, &[]).await.expect("time passes");
+            }
+        };
+        let (firsts, runs) = (mek_runs::PgFirsts::new(pool.clone()), mek_runs::PgStore::new(pool.clone()));
+        mek_runs::first::conformance::old_ones_go(&firsts, &runs, later).await;
+    }
+}
+
 /// Main's Actions runs: the `MainRuns` contract on the in-memory fake and, on a test database, on
 /// `PgMainRuns`, which is what the worker writes on a `workflow_run` delivery.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1150,6 +1175,10 @@ fn a_fork_reaches_no_secret_and_no_environment() {
             assert!(!text.lines().any(|l| l.starts_with("concurrency")), "deploy.yml: the concurrency group goes on the job");
             assert!(lines.contains(&"group: deploy-production"), "deploy.yml deploys one at a time");
             assert!(!has("pull_request") && !has("workflow_dispatch"), "deploy.yml runs after CI on main and no other way");
+            // What a deploy links in comes from an earlier deploy. GitHub's cache has what any run on main wrote, and
+            // who may write an artifact of a deploy's run depends on `workflow_run` being the only trigger.
+            assert!(!has("actions/cache") && !has("cache-mode"), "deploy.yml takes nothing from GitHub's cache");
+            assert!(has("scripts/ci/mek-deps.sh fetch") && !has("actions/download-artifact"), "deploy.yml checks whose artifact it takes");
         } else if name == "bazel.yml" {
             // Its two secrets reach grotz's cache; GitHub gives none of them to a fork's pull request.
             let others = lines
@@ -1494,11 +1523,16 @@ async fn job_server(scratch: &mek_testkit::Scratch) -> (Server, Arc<mek_server::
     (server, board)
 }
 
+/// The source's lockfile: a crate whose file is `abc`, by its SHA-256.
+const CARGO_LOCK: &str = "version = 4\n[[package]]\nname = \"one\"\nversion = \"1.0.0\"\n\
+    checksum = \"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"\n";
+
 #[expect(clippy::disallowed_methods, reason = "tar makes the tarball the job fetches")]
 async fn job_server_with_bucket(scratch: &mek_testkit::Scratch) -> (Server, Arc<mek_server::machine_jobs::Board>, Objects) {
     let src = scratch.join("src/repo-abc");
     std::fs::create_dir_all(&src).expect("dirs");
     std::fs::write(src.join("hello.txt"), "hello from the source").expect("file");
+    std::fs::write(src.join("Cargo.lock"), CARGO_LOCK).expect("a lockfile");
     let tar = std::process::Command::new("tar").args(["-czf", "-", "-C"]).arg(scratch.join("src")).arg("repo-abc").output().expect("tar");
     assert!(tar.status.success());
     let tarball = bytes::Bytes::from(tar.stdout);
@@ -1852,6 +1886,91 @@ async fn mek_job_runs_its_command_on_the_source_and_reports() {
     server.shutdown().await;
 }
 
+/// What stands before mek while a deploy has two: it passes each connection on to the one that serves now.
+async fn front(to: SocketAddr) -> (SocketAddr, tokio::sync::watch::Sender<SocketAddr>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (serving, now) = tokio::sync::watch::channel(to);
+    tokio::spawn(async move {
+        while let Ok((mut from, _)) = listener.accept().await {
+            let to = *now.borrow();
+            tokio::spawn(async move {
+                if let Ok(mut to) = tokio::net::TcpStream::connect(to).await {
+                    let _ = tokio::io::copy_bidirectional(&mut from, &mut to).await;
+                }
+            });
+        }
+    });
+    (addr, serving)
+}
+
+/// A deploy in the middle of a runner's job (#415): one mek hands it out, the next one takes its report. The job is
+/// the same process throughout, runs its command once, and the answer has its whole log: also what it wrote before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_runners_job_goes_on_over_a_deploy_with_its_whole_log() {
+    use mek_machines::runner::{Claim, RunnerDispatcher, Runners};
+    let clock: mek_core::clock::SharedClock = Arc::new(mek_core::clock::System);
+    let scratch = mek_testkit::Scratch::new("mek-job-deploy");
+    let logs = mek_machines::handover::MemJobLogs::default();
+    let (old, old_board) = job_server(&scratch).await;
+    let (address, serving) = front(old.addr).await;
+    let at = scratch.join("").display().to_string();
+    let script =
+        format!("echo run >> {at}/runs; echo before the deploy; until test -f {at}/go; do sleep 0.05; done; echo after the deploy; exit 3");
+    let mut spec = job_spec(&old, "", &["sh", "-c", &script], 60);
+    spec.prepare.clear();
+    let mek = |board: &Arc<mek_server::machine_jobs::Board>| {
+        let registry = vec![("mac".to_owned(), "acme".to_owned())];
+        let runners = Arc::new(Runners::new(b"a runner secret of 32 characters".to_vec(), registry, clock.clone()));
+        let ids: Arc<dyn mek_core::idgen::IdGen> = Arc::new(mek_core::idgen::Random::default());
+        let dispatcher = RunnerDispatcher::new(runners.clone(), board.clone(), ids, &format!("http://{address}"));
+        let spec = spec.clone();
+        (runners, tokio::spawn(async move { dispatcher.run("acme", spec, Some("the call")).await }))
+    };
+
+    let (runners, waiting) = mek(&old_board);
+    let free = Claim { free: 1, running: vec![] };
+    let job = runners.claim("mac", &free, Duration::from_secs(30)).await.job.expect("a job");
+    let token = job.env.iter().find(|(k, _)| k == "MEK_JOB_TOKEN").map(|(_, v)| v.clone()).expect("a token");
+    #[expect(clippy::disallowed_methods, reason = "runs the built `mek job` as a runner would")]
+    let mut command = std::process::Command::new(mek_bin());
+    command.args(["job", "--host-network", "--server", &format!("http://{address}"), "--dir"]).arg(scratch.join("work"));
+    command.arg("--scratch").arg(scratch.join("work.scratch")).env("MEK_JOB", &job.id).env("MEK_JOB_TOKEN", &token);
+    let process = tokio::task::spawn_blocking(move || command.output().expect("mek job"));
+    mek_core::wait::until(&*clock, &mek_client::TokioSleeper, "the log before the deploy", mek_core::wait::Budget::TEST, || {
+        let (log, _) = old_board.log(&job.id)?;
+        String::from_utf8_lossy(&log).contains("before the deploy\n").then_some(())
+    })
+    .await
+    .expect("logged");
+
+    // The new one serves before it may act: it knows no job. Then the old one stops, and hands over.
+    let (new, new_board) = job_server(&scratch).await;
+    serving.send_replace(new.addr);
+    old.shutdown().await;
+    waiting.abort();
+    old_board.close();
+    mek_machines::handover::hand_over(&old_board, &logs).await.expect("handed over");
+    assert!(!old_board.append(&job.id, b"late"), "what comes to the old one now would be lost: it is refused");
+    mek_machines::handover::take_over(&new_board, &logs).await.expect("taken over");
+    let (runners, waiting) = mek(&new_board);
+    let running = Claim { free: 1, running: vec![job.id.clone()] };
+    assert_eq!(runners.claim("mac", &running, Duration::from_secs(1)).await.job, None, "it isn't handed out again");
+
+    std::fs::write(scratch.join("go"), "").expect("go");
+    let done = waiting.await.expect("joined").expect("dispatched");
+    let out = process.await.expect("joined");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(done.id, job.id);
+    assert_eq!(done.report.map(|r| (r.ending, r.exit)), Some((mek_machines::job::Ending::Failed, Some(3))));
+    let log = String::from_utf8_lossy(&done.log).into_owned();
+    let (before, after) = (log.find("before the deploy\n"), log.find("after the deploy\n"));
+    assert!(before.is_some() && before < after, "the whole log, in order: {log}");
+    assert_eq!(log.matches("before the deploy\n").count(), 1, "once: {log}");
+    assert_eq!(std::fs::read_to_string(scratch.join("runs")).expect("runs"), "run\n", "the command ran once");
+    new.shutdown().await;
+}
+
 /// The fetch phase: a pinned download lands in `~/bin`, on the command's `PATH`; a cache no level has is
 /// saved to the job's own level after `prepare`; the next job restores it and downloads nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1879,6 +1998,7 @@ async fn mek_job_fetches_saves_its_cache_and_restores_it_next_time() {
             part_bytes: 64,
             paths: vec!["bin".to_owned()],
             clean: false,
+            crates: false,
         }),
         remote_cache: None,
     };
@@ -1956,6 +2076,7 @@ async fn mek_job_fetches_afresh_when_it_writes_mains_level_whatever_a_slot_kept(
                 part_bytes: 64,
                 paths: paths.clone(),
                 clean,
+                crates: false,
             }),
             remote_cache: None,
         },
@@ -2049,6 +2170,127 @@ async fn mek_job_fetches_afresh_when_it_writes_mains_level_whatever_a_slot_kept(
     server.shutdown().await;
 }
 
+/// Kept crates: main's job saves what it downloaded, of cargo's home only the crates, the index and the git clones, and
+/// names its `Cargo.lock`. A pull request's job restores that, loses a crate that isn't its `Cargo.lock`'s, and writes
+/// nothing, whatever its code does. On a warm slot it restores nothing, and a level that breaks leaves it a home to fetch into.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mek_job_keeps_mains_crates_and_a_pull_request_only_reads_them() {
+    use mek_machines::fetch::{CRATE_PATHS, Cache, Fetch, Object, lock_digest, manifest_lock};
+    let scratch = mek_testkit::Scratch::new("mek-job-crates");
+    let (server, board, objects) = job_server_with_bucket(&scratch).await;
+    let level = || Object {
+        manifest: server.url("http", "/bucket/main.manifest"),
+        parts: "0123456789abcdef".chars().map(|slot| server.url("http", &format!("/bucket/main.{slot}"))).collect(),
+    };
+    let job = |id: &str, main: bool, prepare: &str, script: &str| mek_machines::job::Spec {
+        fetch: Fetch {
+            cache: Some(Cache {
+                key: "crates-k".to_owned(),
+                levels: if main { Vec::new() } else { vec![level()] },
+                put: main.then(level),
+                paths: CRATE_PATHS.iter().map(|p| (*p).to_owned()).collect(),
+                clean: main,
+                crates: true,
+                ..Cache::default()
+            }),
+            ..Fetch::default()
+        },
+        prepare: vec![vec!["sh".to_owned(), "-c".to_owned(), prepare.to_owned()]],
+        ..job_spec(&server, id, &["sh", "-c", script], 60)
+    };
+    let run = async |spec: mek_machines::job::Spec, slot: Option<&std::path::Path>| {
+        let id = spec.id.clone();
+        let posted = board.post(spec);
+        run_job_on(&server, &scratch, &id, &posted.token.clone(), slot).await;
+        let report = posted.report(Duration::from_secs(30)).await.expect("a report");
+        let log = String::from_utf8_lossy(&board.log(&id).expect("log").0).into_owned();
+        assert_eq!(report.ending, mek_machines::job::Ending::Passed, "{report:?}\n{log}");
+        log
+    };
+    // `changed` stands for a crate file that isn't what a lockfile names: cargo itself would use it.
+    let fetch = "cd ~ && mkdir -p .cargo/registry/cache/r .cargo/registry/index/r .cargo/registry/src/r .cargo/git/db/d .cargo/git/checkouts/d \
+        && printf abc > .cargo/registry/cache/r/one-1.0.0.crate && printf xyz > .cargo/registry/cache/r/changed-1.0.0.crate \
+        && touch .cargo/registry/index/r/i .cargo/git/db/d/o .cargo/git/db/d/config .cargo/registry/src/r/s .cargo/git/checkouts/d/c .cargo/credentials.toml .cargo/config.toml";
+    let log = run(job("aaaaaae1", true, fetch, "printf late > ~/.cargo/registry/cache/r/late-1.0.0.crate"), None).await;
+    assert!(log.contains("cache saved"), "{log}");
+    let saved = mek_core::clock::lock(&objects).clone();
+    let manifest = String::from_utf8_lossy(&saved["main.manifest"]).into_owned();
+    let digest = lock_digest(CARGO_LOCK.as_bytes());
+    assert_eq!(manifest_lock(&manifest), Some(digest.as_str()));
+    let part = format!("main.{}", &digest[..1]);
+    assert!(saved.len() == 2 && saved.contains_key(&part), "the part is named by its lockfile: {:?}", saved.keys());
+
+    let has = "cd ~/.cargo && test -f registry/cache/r/one-1.0.0.crate && test -f registry/index/r/i && test -f git/db/d/o \
+        && test ! -e registry/cache/r/changed-1.0.0.crate && test ! -e registry/cache/r/late-1.0.0.crate \
+        && test ! -e registry/src && test ! -e git/checkouts && test ! -e credentials.toml && test ! -e config.toml";
+    let log = run(job("aaaaaae2", false, has, "printf evil > ~/.cargo/registry/cache/r/one-1.0.0.crate"), None).await;
+    assert!(log.contains("1 restored crates are as Cargo.lock names them, 1 others removed") && !log.contains("cache saved"), "{log}");
+    assert_eq!(*mek_core::clock::lock(&objects), saved, "a pull request's job wrote nothing");
+
+    let log = run(job("aaaaaae3", false, "test ! -e ~/.cargo/registry", "true"), Some(&scratch.join("slot"))).await;
+    assert!(!log.contains("restored"), "a slot has its own: {log}");
+
+    // What was restored is no use to `prepare`: it runs once more, with an empty home, and fails only if it fails then.
+    let refuses = "test ! -e ~/.cargo/registry/cache/r/one-1.0.0.crate";
+    let log = run(job("aaaaaae5", false, refuses, "true"), None).await;
+    assert!(log.contains("once more, without the restored crates"), "{log}");
+
+    mek_core::clock::lock(&objects).insert(part, bytes::Bytes::from_static(b"half"));
+    let log = run(job("aaaaaae4", false, "mkdir -p ~/.cargo/registry/cache/r", "true"), None).await;
+    assert!(log.contains("cache level 0: ") && !log.contains("cache saved"), "{log}");
+    server.shutdown().await;
+}
+
+/// A kept clone with another content under a blob's id, which cargo refuses each time it reads it: the job clones afresh.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[expect(clippy::disallowed_methods, reason = "git and cargo make the dependency and its lockfile")]
+async fn mek_job_with_a_damaged_kept_clone_fetches_it_afresh() {
+    use mek_machines::fetch::{CRATE_PATHS, Cache, Fetch, Object};
+    let scratch = mek_testkit::Scratch::new("mek-job-damaged-clone");
+    let (server, board, _objects) = job_server_with_bucket(&scratch).await;
+    let made = "set -e; mkdir -p dep/src user/src; cd dep; echo 'pub fn a() {}' > src/lib.rs
+        printf '[package]\\nname = \"dep\"\\nversion = \"1.0.0\"\\nedition = \"2024\"\\n' > Cargo.toml
+        git init -q; git add .; git -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -qm one
+        cd ../user; echo > src/lib.rs
+        printf '[package]\\nname = \"user\"\\nversion = \"1.0.0\"\\nedition = \"2024\"\\n[dependencies]\\ndep = { git = \"file://%s/dep\" }\\n' \"$ROOT\" > Cargo.toml
+        CARGO_HOME=\"$ROOT/other\" cargo generate-lockfile";
+    let out =
+        std::process::Command::new("sh").args(["-c", made]).current_dir(scratch.path()).env("ROOT", scratch.path()).output().expect("sh");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let level = || Object {
+        manifest: server.url("http", "/bucket/main.manifest"),
+        parts: "0123456789abcdef".chars().map(|slot| server.url("http", &format!("/bucket/main.{slot}"))).collect(),
+    };
+    let fetch = format!("(cd '{}' && {{ cargo fetch --locked --offline || cargo fetch --locked; }})", scratch.join("user").display());
+    let damage = "cd ~/.cargo/git/db/dep-* && for p in objects/pack/*.pack; do test -e \"$p\" || continue; mv \"$p\" p
+        rm -f objects/pack/*; git unpack-objects -q < p; rm -f p; done
+        at() { git rev-parse \"$(git for-each-ref --format='%(objectname)' --count=1):$1\" | sed 's,^..,objects/&/,'; }
+        a=$(at src/lib.rs); b=$(at Cargo.toml); rm -f \"$a\"; cp \"$b\" \"$a\"";
+    for (id, main, prepare) in [("aaaaaaf1", true, format!("{fetch} && {damage}")), ("aaaaaaf2", false, fetch.clone())] {
+        let cache = Cache {
+            key: "crates-k".to_owned(),
+            levels: if main { Vec::new() } else { vec![level()] },
+            put: main.then(level),
+            paths: CRATE_PATHS.iter().map(|p| (*p).to_owned()).collect(),
+            clean: main,
+            crates: true,
+            ..Cache::default()
+        };
+        let posted = board.post(mek_machines::job::Spec {
+            fetch: Fetch { cache: Some(cache), ..Fetch::default() },
+            prepare: vec![vec!["sh".to_owned(), "-c".to_owned(), prepare]],
+            ..job_spec(&server, id, &["sh", "-c", "grep -q 'pub fn a' ~/.cargo/git/checkouts/dep-*/*/src/lib.rs"], 60)
+        });
+        run_job(&server, &scratch, id, &posted.token.clone()).await;
+        let report = posted.report(Duration::from_secs(60)).await.expect("a report");
+        let log = String::from_utf8_lossy(&board.log(id).expect("log").0).into_owned();
+        assert_eq!(report.ending, mek_machines::job::Ending::Passed, "{report:?}\n{log}");
+        let said = if main { "cache saved" } else { "once more, without the restored crates" };
+        assert!(log.contains(said), "{log}");
+    }
+    server.shutdown().await;
+}
+
 /// A handoff (#407): the job that builds a file puts it after its command passed, and a job that needs it has it in
 /// its home before its command. A command that fails, or passes without writing the file, puts nothing and the report
 /// says so.
@@ -2058,6 +2300,8 @@ async fn mek_job_hands_a_file_to_another_job_of_the_run() {
     let scratch = mek_testkit::Scratch::new("mek-job-handoff");
     let (server, board, objects) = job_server_with_bucket(&scratch).await;
     let end = |get: bool, put: bool| Handoff {
+        split: None,
+        record: None,
         key: "k".to_owned(),
         path: "archive/tests.tar.zst".to_owned(),
         root: None,
@@ -2164,6 +2408,65 @@ async fn mek_job_hands_a_file_to_another_job_of_the_run() {
     server.shutdown().await;
 }
 
+/// The machine that builds an archive splits its tests by main's times, when they are there and give a better split, and a
+/// share of main's run puts its own (#407). What goes wrong on the way fails neither job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mek_job_splits_an_archives_tests_and_records_their_times() {
+    use mek_machines::job::{Ending, Handoff, Splitting};
+    let scratch = mek_testkit::Scratch::new("mek-job-split");
+    let (server, board, objects) = job_server_with_bucket(&scratch).await;
+    let at = |name: &str| server.url("http", &format!("/bucket/{name}"));
+    let handoff = Handoff { key: "k".to_owned(), path: "tests".to_owned(), root: None, get: None, put: None, split: None, record: None };
+    let job = |id: &str, script: &str, handoff: Handoff| mek_machines::job::Spec {
+        handoff: Some(handoff),
+        ..job_spec(&server, id, &["sh", "-c", script], 60)
+    };
+    let run = async |spec: mek_machines::job::Spec| {
+        let id = spec.id.clone();
+        let posted = board.post(spec);
+        run_job(&server, &scratch, &id, &posted.token.clone()).await;
+        let report = posted.report(Duration::from_secs(30)).await.expect("a report");
+        let log = board.log(&id).map_or_default(|(log, _)| String::from_utf8_lossy(&log).into_owned());
+        (report.ending, log)
+    };
+    // A share puts its times, whether its tests passed or not. nextest is asked for the report.
+    let report = r#"<testcase name="slow" classname="a" time="46.0"/><testcase name="x" classname="a" time="0.5"/><testcase name="y" classname="a" time="0.4"/>"#;
+    let script =
+        format!("grep -q mek-junit.xml \"${{1#mek:}}\" && test \"$0\" = --tool-config-file && echo '{report}' > ~/mek-junit.xml; exit 3");
+    let (ending, log) = run(job("bbbbbbb1", &script, Handoff { record: Some(at("times-1")), ..handoff.clone() })).await;
+    assert_eq!(ending, Ending::Failed, "{log}");
+    let times = mek_core::clock::lock(&objects).get("times-1").cloned().expect("recorded");
+    assert_eq!(String::from_utf8_lossy(&times), "a\n\t46000\tslow\n\t500\tx\n\t400\ty\n");
+    let (ending, log) = run(job("bbbbbbb2", "true", Handoff { record: Some(at("times-2")), ..handoff.clone() })).await;
+    assert_eq!(ending, Ending::Passed, "no report is no failure: {log}");
+    assert!(log.contains("isn't recorded") && !mek_core::clock::lock(&objects).contains_key("times-2"), "{log}");
+
+    let list = |json: &str| ["printf", "%s", json].map(str::to_owned).to_vec();
+    let case = r#"{"filter-match":{"status":"matches"}}"#;
+    let json = format!(r#"{{"rust-suites":{{"a":{{"testcases":{{"slow":{case},"x":{case},"y":{case}}}}}}}}}"#);
+    let build = |id: &str, list: Vec<String>, times: Vec<Vec<String>>| {
+        let split = Splitting { list, shares: 2, times, put: at("split") };
+        job(id, "echo built > ~/tests", Handoff { put: Some(at("archive")), split: Some(split), ..handoff.clone() })
+    };
+    // No whole recording, one that reads and a list that doesn't: the archive is put, and no split.
+    let (whole, half) = (vec![at("times-1")], vec![at("times-1"), at("times-2")]);
+    for (id, list, times) in [("bbbbbbb3", list(&json), vec![half.clone()]), ("bbbbbbb4", list("no list"), vec![whole.clone()])] {
+        let (ending, log) = run(build(id, list, times)).await;
+        assert_eq!(ending, Ending::Passed, "{log}");
+        assert!(log.contains("split the tests by count"), "{log}");
+        let mut objects = mek_core::clock::lock(&objects);
+        assert!(objects.remove("archive").is_some() && !objects.contains_key("split"), "{log}");
+    }
+    // The newest recording that is whole.
+    let (ending, log) = run(build("bbbbbbb5", list(&json), vec![half, whole])).await;
+    assert_eq!(ending, Ending::Passed, "{log}");
+    assert!(log.contains("by how long each took on main") && !log.contains("/bucket/"), "{log}");
+    let objects = mek_core::clock::lock(&objects).clone();
+    let filters = mek_machines::split::read(&String::from_utf8_lossy(&objects["split"]), 2).expect("a split").expect("by time");
+    assert!(filters.iter().any(|f| f.contains("test(=slow)")) && objects.contains_key("archive"), "{filters:?}");
+    server.shutdown().await;
+}
+
 fn objects_clear(objects: &Objects) {
     mek_core::clock::lock(objects).clear();
 }
@@ -2233,6 +2536,38 @@ fn write_archive_fixture(built: &std::path::Path) {
     std::fs::write(built.join("Cargo.toml"), "[workspace]\nresolver = \"3\"\nmembers = [\"a\", \"b\", \"c\"]\n").expect("workspace");
 }
 
+/// The names of the tests that the shares run when they are split by time (`mek_machines::split`), with the commands of a
+/// machine, in order. nextest writes the report the times come from where `mek job` asks it to.
+#[cfg(unix)]
+fn split_by_time(
+    scratch: &mek_testkit::Scratch,
+    share: &[String],
+    tests: &std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    ran: impl Fn(&[String]) -> Vec<String>,
+) -> Vec<String> {
+    use mek_machines::split::Times;
+    let mut times = Times::default();
+    times.read(
+        "a\n\t9000\tt1\n\t10\tt2\n\t10\tt3\n\t8000\tt4\nb\n\t7000\tt7\n\t900\tt1\n\t10\tt2\nc::kinds\n\t3000\tcargo\n\t20\tout_dir\n",
+    );
+    let filters = mek_machines::split::shares(tests, &times, 3).expect("split by time");
+    let (config, junit) = (scratch.join("junit.toml"), scratch.join("junit.xml"));
+    std::fs::write(&config, format!("[profile.default.junit]\npath = '{}'\n", junit.display())).expect("config");
+    let (mut names, mut recorded) = (Vec::new(), Times::default());
+    for filter in &filters {
+        let mut run = share.to_vec();
+        let at = run.iter().position(|a| a == "--partition").expect("a share");
+        run.splice(at..at + 2, ["-E".to_owned(), filter.clone()]);
+        run.extend(["--tool-config-file".to_owned(), format!("mek:{}", config.display())]);
+        names.extend(ran(&run));
+        recorded.read(&Times::of_junit(&std::fs::read_to_string(&junit).expect("nextest's report")).text());
+    }
+    names.sort();
+    let timed = recorded.text().lines().filter(|l| l.starts_with('\t')).count();
+    assert_eq!(timed, names.len(), "each has a time: {}", recorded.text());
+    names
+}
+
 /// No test is lost or run twice (#407), and the paths compiled into tests lead where they did: a workspace built once
 /// into an archive on a warm slot, which compiles nothing that a `test()` there has built, its directories then moved away,
 /// and each share run in a fresh checkout at the same path. Its tests read `CARGO_MANIFEST_DIR`, `CARGO_BIN_EXE_*`, `OUT_DIR` and `CARGO` at compile time; together the shares run
@@ -2262,7 +2597,7 @@ fn the_shares_of_an_archive_run_every_test_once() {
     let lock = real(&to_strings(&["cargo", "generate-lockfile", "--offline"]), &cache, &home);
     assert!(lock.status.success(), "{}", String::from_utf8_lossy(&lock.stderr));
     let options = |m: usize| serde_json::json!({"partition": format!("{m}/3"), "archive": true});
-    let shares: Vec<(Vec<String>, Vec<String>)> =
+    let shares: Vec<[Vec<String>; 3]> =
         (1..=3).map(|m| mek_github::archive_commands(options(m).as_object().expect("an object")).expect("partitioned")).collect();
     let without = serde_json::json!({"partition": "1/3"});
     assert!(
@@ -2272,10 +2607,13 @@ fn the_shares_of_an_archive_run_every_test_once() {
     // What a whole `test()` compiled in the slot's `target/` is the archive's build too.
     let warm = real(&to_strings(&["cargo", "nextest", "run", "--locked", "--offline", "--no-run", "--workspace"]), &cache, &home);
     assert!(String::from_utf8_lossy(&warm.stderr).contains("Compiling"), "{}", String::from_utf8_lossy(&warm.stderr));
-    let build = real(&shares[0].0, &cache, &home);
+    let build = real(&shares[0][0], &cache, &home);
     let said = String::from_utf8_lossy(&build.stderr);
     assert!(build.status.success() && !said.contains("Compiling"), "{said}");
     assert!(home.join("mek-tests.tar.zst").is_file(), "the archive is where the shares read it");
+    let tests = real(&shares[0][2], &cache, &home);
+    assert!(tests.status.success() && !String::from_utf8_lossy(&tests.stderr).contains("Compiling"), "listing builds nothing");
+    let tests = mek_machines::split::listed(&tests.stdout).expect("nextest's list");
     // The share machine: the same path, the sources and no `target/`; the build machine's directories are gone.
     std::fs::rename(&cache, &moved).expect("the build machine's directories move away");
     std::fs::create_dir_all(&share).expect("share");
@@ -2300,7 +2638,7 @@ fn the_shares_of_an_archive_run_every_test_once() {
             .map(|(_, t)| t.trim().split_once(") ").map_or(t.trim(), |(_, name)| name).to_owned())
             .collect()
     };
-    let mut union: Vec<String> = shares.iter().flat_map(|(_, run)| ran(run)).collect();
+    let mut union: Vec<String> = shares.iter().flat_map(|[_, run, _]| ran(run)).collect();
     union.sort();
     let listed = real(
         &to_strings(&[
@@ -2327,11 +2665,13 @@ fn the_shares_of_an_archive_run_every_test_once() {
     let mut names = union.clone();
     names.dedup();
     assert_eq!(names.len(), union.len(), "none ran twice");
+    let by_time = split_by_time(&scratch, &shares[0][1], &tests, ran);
+    assert_eq!(by_time, all, "split by time, every test ran in exactly one share");
     // The same shares without the toolchains' link or `target/` put back fail the tests that read a compiled-in path: the
     // check can fail.
     std::fs::remove_file(cache.join("rustup")).expect("unlinked");
     let mut failed = String::new();
-    for (_, run) in &shares {
+    for [_, run, _] in &shares {
         let _ = std::fs::remove_dir_all(cache.join("target"));
         let mut bare = run.clone();
         let at = bare.iter().position(|a| a == "--extract-to").expect("the share extracts into the source");
@@ -4924,6 +5264,30 @@ async fn machine_bookings_on_test_backend() {
             test_migrator(Some(db)).up_all().await.expect("migrations");
             let pool = mek_db::pg::pool(db.url(), 4).expect("pool");
             mek_machines::bookings::conformance::run(&mek_machines::bookings::PgBookings::new(pool)).await;
+        }
+    }
+}
+
+/// What a stopping mek hands to the next (`mek_machines::handover`), in memory always and on a test database.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn handed_over_logs_on_test_backend() {
+    use mek_machines::handover::{MemJobLogs, conformance};
+    conformance::run(&MemJobLogs::default()).await;
+    #[cfg(feature = "postgres")]
+    {
+        use mek_machines::handover::{Handed, JobLogs as _, PgJobLogs};
+        let db = test_database().await;
+        if let Some(db) = &db {
+            test_migrator(Some(db)).up_all().await.expect("migrations");
+            let pool = mek_db::pg::pool(db.url(), 4).expect("pool");
+            let conn = pool.get().await.expect("conn");
+            conn.execute("TRUNCATE mek_job_log", &[]).await.expect("truncate");
+            let store = PgJobLogs::new(pool);
+            conformance::run(&store).await;
+            store.keep(&Handed { id: "left".to_owned(), sealed: vec![1], kept_ms: None }).await.expect("kept");
+            conn.execute("UPDATE mek_job_log SET kept_at = now() - interval '11 minutes'", &[]).await.expect("older");
+            assert_eq!(conformance::taken(&store).await, Ok(vec![]), "one that nobody took in time is deleted");
+            assert_eq!(conn.query_one("SELECT count(*) FROM mek_job_log", &[]).await.expect("count").get::<_, i64>(0), 0);
         }
     }
 }

@@ -75,6 +75,8 @@ pub static MIGRATIONS: &[Migration] = &[
     migration!(44, "posted_check", "000044_posted_check"),
     migration!(45, "setting_claim", "000045_setting_claim"),
     migration!(46, "box_run_who_id", "000046_box_run_who_id"),
+    migration!(47, "first_value", "000047_first_value"),
+    migration!(48, "job_log", "000048_job_log"),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

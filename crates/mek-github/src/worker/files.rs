@@ -26,17 +26,27 @@ pub(super) async fn files(github: &InstallationApi<'_>, pull: &Pull, known: &mut
         }
         return Err(Error::NotMerged);
     };
-    let tip = github.branch_sha(&pull.base_branch).await?;
+    let what = "reading the pipeline";
+    // Side by side, as none needs another's answer. The file is read before the merge is known to be the right one, but only
+    // on the first look at a head: while mek polls for a newer merge it would be one more call a poll.
+    let early = async {
+        if pull.fork || known.is_some() { None } else { Some(github.file(what, merge, pipeline::FILE, pipeline::MAX_SOURCE).await) }
+    };
+    let (tip, parents, early) = tokio::join!(github.branch_sha(&pull.base_branch), github.parents(merge), early);
+    let tip = tip?;
     // GitHub can still show the merge of an older commit of the pull request: that one isn't it. Its merge into an
     // older commit of the target is, as on GitHub's own runners: GitHub makes it again only when it gets round to
     // it, which on a busy target (simee's main, every few minutes) was not within 40 polls, and those pull requests
     // went unjudged (2026-12-19, 17:25 to 18:02 UTC).
-    let base = match github.parents(merge).await?.as_slice() {
+    let base = match parents?.as_slice() {
         [onto, of] if *of == pull.head && (*onto == tip || github.on_line(onto, &tip).await?) => onto.clone(),
         _ => return if pipeline_known(github, pull, &tip, known).await? { Err(Error::NotMerged) } else { Ok(Files::Legacy) },
     };
     let at = if pull.fork { &base } else { merge };
-    let file = github.file("reading the pipeline", at, pipeline::FILE, pipeline::MAX_SOURCE).await?;
+    let file = match early {
+        Some(file) => file?,
+        None => github.file(what, at, pipeline::FILE, pipeline::MAX_SOURCE).await?,
+    };
     Ok(match pipeline::source(file) {
         None => Files::Legacy,
         Some(Err(verdict)) => Files::Verdict(verdict, format!("{JUDGE} unread {merge}")),

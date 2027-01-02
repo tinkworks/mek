@@ -136,8 +136,8 @@ pub trait Provider: Send + Sync {
         let _ = (machine, holds);
     }
 
-    /// Whether what the job on `machine` writes outlives it, on a warm slot's volume: a stop in the middle of a checkout or a
-    /// toolchain's install would leave a half-made one for the jobs after it. Known for a machine this provider started.
+    /// Whether what the job on `machine` writes outlives it, on a warm slot's volume: a stop in the middle of a
+    /// toolchain's install could leave a half-made one for the jobs after it. Known for a machine this provider started.
     fn keeps_volume(&self, machine: &MachineId) -> bool {
         let _ = machine;
         false

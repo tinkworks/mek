@@ -57,6 +57,7 @@ secrets. None has a default that has to be kept secret. The GitHub App's are [be
 | `MEK_GROTZ_ROOT` | the one secret every tenant's grotz key comes from (32 printable characters or more; no default). A tenant's grotz is its `grotz` setting, the name of a `grotz-*` app in mek's own Fly organization, and its key is `HMAC-SHA256(MEK_GROTZ_ROOT, "grotz-key/v1/" + app)` in hex, derived when needed and never stored, logged or returned ([machines.md](machines.md#the-remote-cache), [settings.md](settings.md)). Changing it changes every tenant's key: set the new value on each tenant's app too (`GROTZ_KEY` there), so rotate by bumping `v1` or by a planned reset, never by accident | tenants' grotz is off (a tenant that has one gets no remote cache, never the shared one); `mek serve` starts and the boot log names `MEK_GROTZ_ROOT` |
 | `GROTZ_APP`, `GROTZ_KEY` | the fallback grotz, for repositories whose tenant has none: `bazel()`'s remote cache at `<GROTZ_APP>.flycast:8081` over Fly's private network through `mek job`'s proxy ([machines.md](machines.md#the-remote-cache)); the key is a secret, no default | those repositories' `bazel()` jobs build with no remote cache; the boot log names the first missing variable |
 | `MEK_CACHE_ENDPOINT`, `MEK_CACHE_BUCKET`, `MEK_CACHE_KEY_ID`, `MEK_CACHE_SECRET`, `MEK_CACHE_REGION` | the S3-compatible bucket (Cloudflare R2: `https://<account>.r2.cloudflarestorage.com`, region `auto`, the default) that keeps `bazel()`'s fetch phase cache ([machines.md](machines.md#the-fetch-phase)) and [the logs](#logs); the key's secret is a secret, no default | every `bazel()` job downloads everything, and Postgres keeps the logs; the boot log names the first missing variable |
+| `MEK_CRATE_CACHE` | the repositories, `owner/name` separated by commas, whose crates and git dependencies are kept in the `MEK_CACHE_*` bucket ([machines.md](machines.md#crates-and-git-dependencies)); a trial, and what ends it is there; not a secret; needs that bucket | every clean machine downloads them; a malformed one is logged and counts as unset |
 | `MEK_GIT_BUCKET`, and optionally `MEK_GIT_ENDPOINT`, `MEK_GIT_KEY_ID`, `MEK_GIT_SECRET`, `MEK_GIT_REGION` | a bucket of the [git mirrors'](#the-mirrors-in-object-storage) own; each of the last four defaults to its `MEK_CACHE_*` value (the region, then, to `auto`); the secret is a secret, no default. Needs `MEK_GIT_DIR` and `DATABASE_URL` | the mirrors are on the machine's own disk only, and each deploy fetches them from GitHub again; the boot log names the first missing or malformed variable |
 | `MEK_MACHINE_APP`, `MEK_FLY_API_TOKEN` | the Fly app machines start in, and a token that may create machines there (a secret, no default) | no machines start; the boot log names the missing variable |
 | `MEK_BOXES` | boxes: `owner/name=gb` separated by commas (`auto-mobile-oss/simee=100`), one warm slot each with a volume of that size, booked against the owner's box limit every month ([boxes.md](boxes.md)); needs machines and `MEK_DAEMON_TOKEN` | no boxes; `/api/v1/box/*` is a 404 |
@@ -107,6 +108,14 @@ and no wait.
 - **A version from before the handover never writes the row.** A new machine beside it takes at once and both act,
   so this has to be live before the deploy strategy changes, and again after a rollback past it.
 - A `mek job` asks for its seat and spec for up to 3 minutes, as it does for its report.
+- Once the old one has drained its connections it refuses what a job's machine still sends, as for an unknown job. The
+  machine keeps it and sends it to the new one. A report it took before that it still has 2 s to store.
+
+A job's log goes on over a handover (#415). The old one keeps what it has of each job without a report in `mek_job_log`,
+whole, for at most 3 s and the shortest first, and the new one takes it over before it resumes a run, for at
+most 5 s. A new one that stops before a run asks for its job hands that job's log on. A log isn't masked before the job's end, so it is stored encrypted, under a key made from `MEK_MACHINE_SECRET`,
+and the new one deletes the rows as it reads them. After a crash, or when the database fails, the log begins with the
+first whole line that came after; the job still goes on.
 
 A box run goes on over a handover: once nothing reaches the old one's routes it stores the runs' logs, for at most 3 s and
 before it releases, and the new one goes on with them when it holds ([boxes.md](boxes.md#over-a-deploy)). In those 3 s each
@@ -655,6 +664,8 @@ bare repositories on a Fly volume, served by `git` itself, and 10 GB as the smal
   default branch's push named. It is kept in memory since the start, where every mirror is fetched, and asks the database nothing.
   `mek_mirrors_behind` counts the repositories whose mirror isn't known to be current (all of them for a moment after a start) and
   `mek_mirror_fetches_failed_total` the tries that failed, retries included.
+  `mek repo view -R OWNER/NAME` says the same of one repository to a person with a token of `MEK_API_TOKENS`, but for why a
+  fetch failed, which is in the log.
 - **Failing.** A fetch that fails after its retries, for want of a token too, is one failure in a row. At 3 the
   repository's mirror is `failing`: mek logs the error `the git mirror is failing`, `mek_mirrors_failing` counts it, and
   the app's list of repositories says so until a fetch succeeds. There is no inbox on mek's server to put it in yet.
@@ -755,7 +766,7 @@ A pull request, from a fork or not, can't deploy or read the token: CI has no se
 runs only after a push to this repository's main, and the `production` environment refuses every
 other branch. An e2e test keeps the first two true.
 
-To roll back, re-run the Deploy run of the last good commit: it deploys that commit again. The
+To roll back, re-run the Deploy run of the last good commit, which its name gives: it deploys that commit again. The
 next merge to main deploys forward. Migrations are not rolled back, so a migration must leave the
 previous version working. A commit from before blue/green mounts the volume `mek_git`: keep that volume, or the
 rollback has nothing to mount. Such a rollback stops the running machine before it starts the next, so it has
@@ -790,12 +801,61 @@ So a deploy asks little of that builder:
 - **mek is compiled once, on GitHub's runner** (`scripts/ci/build-mek.sh`), where it was compiled twice on the builder,
   once for each image. With nothing cached that
   took 4 min 8 s on `ubuntu-latest` (4 vCPUs) at 916e314, and 2 min 30 s over the target directory of 25 merges before
-  (2027-01-01, `time scripts/ci/build-mek.sh`, run 53193148454). No cache is kept: GitHub's 10 GB for the
-  repository are full of CI's. The compiler runs in a container that has the source read-only and nothing else of the job, because a
+  (2027-01-01, `time scripts/ci/build-mek.sh`, run 53193148454). It starts from
+  [the dependencies that an earlier deploy compiled](#the-dependencies-a-deploy-keeps). The compiler runs in a container that has the source read-only and nothing else of the job, because a
   dependency's build script must not reach the deploy token. When this build fails, the run says so
   in a warning, and the builder compiles mek as before, and once: the two Dockerfiles' `build` stages are the same.
 - **The web app is built only when it changed** ([below](#the-web-apps-build)). It is still built on Fly's builder, and is now
   most of what that does.
+
+### The dependencies a deploy keeps
+
+A deploy that had to compile mek's dependencies keeps them for the next ones, as an artifact of its own run called
+`mek-deps-<hash>`. The hash is of every crate from outside with its checksum, what the root `Cargo.toml` asks of
+them, the profiles, `.cargo/config.toml`, the image's name and fly.toml's build arguments (`scripts/ci/build-mek.sh key`). Of the 40 merges
+before 5427deb1 (2027-01-01), 2 changed the crates or what is asked of them.
+
+What is kept is linked into the mek that is deployed: whoever can write it controls the deployed server and all that the
+server can read, and nothing in the repository would show it. So:
+
+- **Only a deploy writes it.** Any run can upload an artifact with this name, a fork's pull request too. So `scripts/ci/mek-deps.sh` takes
+  one only from a run of `deploy.yml` that `workflow_run` started on this repository's main. GitHub takes the workflow for that event from the
+  default branch, and no other run can add to that run's artifacts. Who could still write one can change main or has the
+  deploy job already.
+- **Not GitHub's cache.** A pull request can't write what main's runs read
+  ([GitHub's rules](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching)), but every push to
+  main and every run started by hand on main can, under any key. CI's do that with the tests, the tools and the test
+  dependencies running in the same job, none of which is in mek, and a run by hand can be at any commit (`ref`), one of a pull request
+  included. A `workflow_run` can't save to that cache at all, unless the workflow asks for it. And its 10 GB are full of CI's.
+- **The build scripts stay in the container.** They see the source read-only and this directory. The archive is packed and unpacked
+  in the container too, so the runner follows no path in it.
+- **Other dependencies, another name.** A dependency that is taken out or replaced leaves nothing behind: its build script
+  only ever wrote under the old name. While the crates stay the same, what one of them wrote stays too. To
+  compile everything again, delete the artifacts:
+
+  ```bash
+  gh api --paginate 'repos/{owner}/{repo}/actions/artifacts?per_page=100' \
+    --jq '.artifacts[] | select(.name | startswith("mek-deps-")) | .id' | xargs -I{} gh api -X DELETE 'repos/{owner}/{repo}/actions/artifacts/{}'
+  ```
+
+- **mek's own crates are not kept.** Cargo tells by the files' times whether those changed. Over a target directory with
+  mek's crates in it, newer than the checkout, it compiled nothing, and the mek would have been that of 10 merges before (run 53206776371).
+
+Without a kept one, or when the build over it fails, the deploy compiles everything and keeps that. They expire as the repository's
+artifacts do.
+
+Measured on `ubuntu-latest` on 2027-01-01 with the deploy's scripts at 5427deb1, on three runners, each building over the kept
+dependencies and then from nothing (run 53208713633, whole steps, with about 7 s for the image's download in the first
+of the two):
+
+| Runner | Fetch | Build over them | Build from nothing |
+| --- | --- | --- | --- |
+| 1 | 4 s | 184 s | 394 s |
+| 2 | 3 s | 177 s | 321 s |
+| 3 | 2 s | 182 s | 391 s |
+
+On all three the two binaries have the same SHA-256. The archive is 309 MB. Packing it took about 40 s, which
+only the deploy that compiled everything spends.
 
 ### The web app's build
 
@@ -928,12 +988,27 @@ verdict` prints the stages of that tree for each verdict. Whatever time in a spa
 attributed (#189), so anything above the first bucket there is a gap to name. `jobs` still has the wait for
 machines and the jobs' own work in it, which have no spans yet. Its labels are mek's own span names. Under the stages are their calls (#191): each request to GitHub's API, by its method and its path without the
 names in it, each query of the run stores, with the wait for a pooled connection (`postgres.connection`) apart, tokens
-(`github.token`, with `kept` if GitHub wasn't asked) and waits. They have numbers as attributes, never a token, a name or a
+(`github.token`, with `kept` if GitHub wasn't asked), the run's commits brought into the mirror (`git.run_mirror`) and waits. They have numbers as attributes, never a token, a name or a
 text. What is about no run (main's Actions runs, the mirrors, the sweep, re-runs, the start) has traces of its own: in the
 metrics, and as a tree in the debug log. `mek_jobs_claim_wait_seconds{kind=...}` is how long a background job was due before
-a runner claimed it. A trace has at most 1,500 calls; the root's `calls_left_out` says how many more there were.
+a runner claimed it. `mek_parses_total{outcome=...}` counts the parses of `nagz()` and `a11yLint()`, and
+`mek_parse_cpu_seconds{outcome=...}` has their processor time: `judged`, `refused`, past a limit (`size`, `work`, `wait`),
+`stopped` or `busy` (its turn didn't come). A trace has at most 1,500 calls; the root's `calls_left_out` says how many more there were.
 `mek_span_seconds{name=...}` has each span, and the table `mek_run_trace` the trace of each
 attempt at a run, main's own runs included; an attempt that a stopping mek left in the middle has none.
+
+Where the time went on 2027-01-01, 23:05 to 23:22 UTC, in the 15 verdicts whose jobs needed no machine (the `push to
+verdict` lines of `fly logs --app mek`; medians, the slowest in parentheses):
+
+| Verdicts | whole | `queue` | `plan` | `jobs` | `checks` |
+| --- | --- | --- | --- | --- | --- |
+| 4 in which `nagz()` ran on mek's own files | 4.6 s (5.0) | 0 | 1.5 s (1.8) | 2.7 s (2.8) | 0.5 s (0.5) |
+| 11 others | 2.3 s (3.0) | 0 | 1.6 s (2.3) | 0.1 s (0.5) | 0.4 s (0.5) |
+
+`plan` was then one round trip after the other: the pull request, its target's tip, the merge's parents, the pipeline, the
+commit's checks, and the fetch of the merge into the mirror. The three reads about the merge are now asked side by side,
+and so are the checks and the fetch (#408). The table starts at the delivery: from the push to it took 2.5 s more on
+average (`mek_webhook_delivery_seconds`, 16 verdicts from 23:00), up to 1 s of it from GitHub's push time in whole seconds.
 
 Per-repository numbers are not yet measured: the labels carry no repository, so a per-repository
 table needs another way to read them.

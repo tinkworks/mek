@@ -108,6 +108,47 @@ impl Default for Builds {
     }
 }
 
+/// Keeps a split as the one every share of the commit runs by, and answers with the one that is kept: an earlier one, if
+/// there was ([`mek_runs::Firsts`]).
+pub(crate) type Settle = Arc<dyn Fn(String) -> BoxFuture<'static, Result<String, String>> + Send + Sync>;
+
+/// How a share learns which tests are its own, when they are split by the time main's run recorded
+/// ([`mek_machines::split`]).
+///
+/// The split is made once, on the machine that built the archive, and kept under the commit before any share starts: a
+/// share that builds for itself, one of a later round or one after a restart runs by the same, or a test would be lost.
+/// With none made, that is what is kept, and all of them split by count. A store that can't say which is kept is no
+/// answer: the share doesn't run on a guess.
+pub(crate) struct Split {
+    /// This share, from 1, and how many there are.
+    pub share: (u8, u8),
+    /// A signed `GET` of what the build's machine made (a secret).
+    pub made: String,
+    pub settle: Settle,
+}
+
+impl Split {
+    /// Makes `specs`, this share's ways to run, run by the split that is kept; `built`: whether there is an archive, so a
+    /// split may have been made with it.
+    async fn apply(&self, built: bool, presence: &Arc<dyn Presence>, specs: [&mut Spec; 2]) -> Result<(), String> {
+        let (m, n) = self.share;
+        let made = if built { presence.text(self.made.clone()).await } else { Ok(None) };
+        let made = made.and_then(|text| text.map_or(Ok(String::new()), |text| mek_machines::split::read(&text, n).map(|_| text)));
+        let made = made.unwrap_or_else(|why| {
+            tracing::warn!(why, "no split of the tests by time: by count");
+            String::new()
+        });
+        let kept = (self.settle)(made).await?;
+        let Some(filters) = mek_machines::split::read(&kept, n)? else { return Ok(()) };
+        let filter = filters.into_iter().nth(usize::from(m).saturating_sub(1)).ok_or("a split without this share")?;
+        for spec in specs {
+            let at = spec.argv.iter().position(|a| a == "--partition").ok_or("a share's command with no partition")?;
+            spec.argv.splice(at..at.saturating_add(2), ["-E".to_owned(), filter.clone()]);
+        }
+        Ok(())
+    }
+}
+
 /// What a partitioned `test()` call is: the build it shares and the run that is its own.
 pub(crate) struct Plan {
     /// Names the build: shares with the same key share it.
@@ -125,6 +166,8 @@ pub(crate) struct Plan {
     pub head: String,
     /// Makes the build's and the share's source tokens as each starts.
     pub mint: Mint,
+    /// How the tests are split by time; `None`: by count, whatever was recorded.
+    pub split: Option<Split>,
 }
 
 /// `spec` with a token made now: what the call's token has left is unknown by the time a machine is asked for. An error
@@ -225,8 +268,8 @@ pub(crate) fn dispatch(
             (build, true)
         }
     };
-    let machines = machines.clone();
-    let (run, fallback, pool, mint) = (plan.run, plan.fallback, plan.pool, plan.mint);
+    let (machines, presence) = (machines.clone(), presence.clone());
+    let (mut run, mut fallback, pool, mint, split) = (plan.run, plan.fallback, plan.pool, plan.mint, plan.split);
     let mut alive = builds.alive.subscribe();
     tokio::spawn(async move {
         let built = tokio::select! {
@@ -243,6 +286,9 @@ pub(crate) fn dispatch(
             Some(b) if !passed(&b) && !no_handoff(&b) => return Ok(if owner { b } else { not_run(b) }),
             other => other,
         };
+        if let Some(split) = split {
+            split.apply(!built.as_ref().is_some_and(no_handoff), &presence, [&mut run, &mut fallback]).await?;
+        }
         let mut done = if built.as_ref().is_some_and(no_handoff) {
             own(fallback, pool).await?
         } else {
@@ -388,6 +434,7 @@ mod tests {
             pool: None,
             head: "https://x/h".to_owned(),
             mint,
+            split: None,
         }
     }
 
@@ -450,6 +497,8 @@ mod tests {
             overlay: Vec::new(),
             network: Network::None,
             handoff: Some(Handoff {
+                split: None,
+                record: None,
                 key: "k".to_owned(),
                 path: "a".to_owned(),
                 root: None,

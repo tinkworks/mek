@@ -69,6 +69,7 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
     let policy = Policy { max_attempts: 4, initial: Duration::from_secs(1), max_delay: Duration::from_secs(30), ..Policy::default() };
     let runs: Arc<dyn Store> = Arc::new(Traced(Arc::new(MemStore::default()) as Arc<dyn Store>));
     let main_runs: Arc<dyn MainRuns> = Arc::new(Traced(Arc::new(MemMainRuns::default()) as Arc<dyn MainRuns>));
+    let firsts = Arc::new(mek_runs::MemFirsts::new(clock.clone(), runs.clone()));
     let worker = Worker {
         queue,
         repositories: settings.repositories,
@@ -78,6 +79,7 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
         runs,
         main_runs,
         posted: None,
+        firsts,
         boot: tokio::sync::OnceCell::new(),
         clock,
         metrics: None,
@@ -87,6 +89,8 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
         machines: None,
         places: std::collections::BTreeMap::new(),
         fetch_cache: None,
+        crate_cache: std::collections::BTreeSet::new(),
+        crates_tried: crate::crate_cache::Tried::default(),
         presence: None,
         grotz: None,
         trust: None,
@@ -129,6 +133,8 @@ pub struct Worker<S> {
     main_runs: Arc<dyn MainRuns>,
     /// Which checks mek posted; `None`: GitHub is asked each time.
     posted: Option<Records>,
+    /// What is decided once for a commit, such as how a partitioned `test()`'s tests are split (#407).
+    firsts: Arc<dyn mek_runs::Firsts>,
     /// This start of mek, asked of the store at its first run: an idle mek asks it nothing.
     boot: tokio::sync::OnceCell<Boot>,
     /// The process clock, for stamping a verdict's moment.
@@ -147,6 +153,9 @@ pub struct Worker<S> {
     places: std::collections::BTreeMap<&'static str, Arc<dyn crate::Machines>>,
     /// The bucket a fetch phase's cache is kept in (`bazel()`), when one is configured.
     fetch_cache: Option<Arc<mek_machines::store::Bucket>>,
+    /// The repositories whose crates and git dependencies are kept there, `owner/name` in lower case.
+    crate_cache: std::collections::BTreeSet<String>,
+    crates_tried: crate::crate_cache::Tried,
     /// How a partitioned `test()` asks the store for its archive; `None`: over `github`'s HTTP client.
     presence: Option<Arc<dyn crate::archive::Presence>>,
     /// grotz, `bazel()`'s remote cache over Fly's private network, when it is configured.
@@ -259,10 +268,12 @@ impl<S: Sleeper> Worker<S> {
         Some(format!("{}/{repository}/runs/{run}", self.app.as_ref()?))
     }
 
-    /// Keeps the runs in `store`, the database's when mek has one.
+    /// Keeps the runs in `store`, the database's when mek has one. What is decided once for a commit is then in memory, until
+    /// [`Worker::with_firsts`] is called after this.
     #[must_use]
     pub fn with_runs(mut self, store: Arc<dyn Store>) -> Self {
         self.runs = Arc::new(Traced(store));
+        self.firsts = Arc::new(mek_runs::MemFirsts::new(self.clock.clone(), self.runs.clone()));
         self
     }
 
@@ -278,6 +289,13 @@ impl<S: Sleeper> Worker<S> {
     #[must_use]
     pub fn with_posted(mut self, store: Arc<dyn Posted>) -> Self {
         self.posted = Some(Records::new(Arc::new(Traced(store))));
+        self
+    }
+
+    /// Keeps what is decided once for a commit in `store`, which must outlive a restart as the runs do (#407).
+    #[must_use]
+    pub fn with_firsts(mut self, store: Arc<dyn mek_runs::Firsts>) -> Self {
+        self.firsts = store;
         self
     }
 
@@ -314,6 +332,13 @@ impl<S: Sleeper> Worker<S> {
     #[must_use]
     pub fn with_fetch_cache(mut self, bucket: mek_machines::store::Bucket) -> Self {
         self.fetch_cache = Some(Arc::new(bucket));
+        self
+    }
+
+    /// Keeps what cargo downloads for these repositories (`crate_cache::parse`) in the fetch cache's bucket too.
+    #[must_use]
+    pub fn with_crate_cache(mut self, repositories: std::collections::BTreeSet<String>) -> Self {
+        self.crate_cache = repositories;
         self
     }
 
@@ -861,7 +886,10 @@ impl<S: Sleeper> Worker<S> {
         let id = crate::pipeline::external_id(&files.merge.to_string());
         // Main's own run posts nothing, so it has no verdict to find: a run that has ended is found in the store.
         let on = On { repository: subject.repository_id, at: subject.head, name: VERDICT };
-        let newest = if subject.push { None } else { self.newest_check(github, on).await? };
+        let newest = async { if subject.push { Ok(None) } else { self.newest_check(github, on).await } };
+        // Side by side: the fetch of the run's commits doesn't need the answer, and is seldom for nothing.
+        let (newest, mirror) = tokio::join!(newest, self.run_mirror(github, job, files));
+        let newest = newest?;
         let shown = newest.as_deref();
         if let Some(shown) = shown.filter(|shown| crate::rerun::without_round(shown) == id)
             && !self.wanted(job, subject.head)
@@ -871,13 +899,13 @@ impl<S: Sleeper> Worker<S> {
             return Ok(None);
         }
         let gone = |id| Error::Runs(mek_runs::Error::Store(format!("run {id} is gone")));
-        let (mut run_id, mut timing, mut fell_back) = self.open_and_run(github, job, subject, files, shown, stages).await?;
+        let (mut run_id, mut timing, mut fell_back) = self.open_and_run(github, job, subject, (files, &mirror), shown, stages).await?;
         let (mut run, mut jobs) = self.runs.look(run_id).await.map_err(Error::Runs)?.ok_or_else(|| gone(run_id))?;
         // A run that a deploy interrupted can end with the old judge's answer. Its verdict isn't posted, not even for a
         // moment, as a green one could merge the pull request: the round that judges again comes first.
         let stale = jobs.iter().any(crate::rerun::judged_by_another);
         if stale && run.outcome.is_some() && matches!(subject.scope, Scope::Pull(_)) {
-            (run_id, timing, fell_back) = self.open_and_run(github, job, subject, files, shown, stages).await?;
+            (run_id, timing, fell_back) = self.open_and_run(github, job, subject, (files, &mirror), shown, stages).await?;
             (run, jobs) = self.runs.look(run_id).await.map_err(Error::Runs)?.ok_or_else(|| gone(run_id))?;
         }
         if run.outcome.is_none() {
@@ -941,7 +969,7 @@ impl<S: Sleeper> Worker<S> {
         github: &InstallationApi<'_>,
         job: &Job,
         subject: &Subject<'_>,
-        files: &Pipeline,
+        (files, mirror): (&Pipeline, &mirror::RunMirror),
         shown: Option<&str>,
         stages: &Stages,
     ) -> Result<(RunId, Option<Timing>, Option<&'static str>), Error> {
@@ -971,7 +999,6 @@ impl<S: Sleeper> Worker<S> {
             Kind::Group(group) => (group.candidate.made, group.receipt),
             Kind::Run(_) | Kind::Mirror | Kind::Push | Kind::Rerun(_) | Kind::Unpushed(_) => (None, 0),
         };
-        let mirror = self.run_mirror(github, job, files).await;
         let nap = |wait| -> futures_util::future::BoxFuture<'_, ()> { Box::pin(self.retry.sleeper().sleep(wait)) };
         let workflows = crate::actions::Workflows {
             github: &self.github,
@@ -1024,13 +1051,19 @@ impl<S: Sleeper> Worker<S> {
             machines: self.machines.clone(),
             places: self.places.clone(),
             fetch_cache: self.fetch_cache.clone(),
+            crates: self
+                .crate_cache
+                .contains(&job.repository.to_string().to_ascii_lowercase())
+                .then(|| crate::crate_cache::Crates::new(self.crates_tried.clone())),
             grotz: self.grotz.clone(),
             presence: self.presence.clone().unwrap_or_else(|| Arc::new(crate::archive::HttpPresence(self.github.http.clone()))),
             mint: self.mint_for(job),
+            firsts: self.firsts.clone(),
+            repository_id: subject.repository_id,
         };
         stages.planned(&*self.clock);
         let ran = context.run(&files.source).await;
-        let fell_back = mirror::note_fallback(mirror, stages);
+        let fell_back = mirror::note_fallback(mirror.clone(), stages);
         stages.answered(&*self.clock);
         self.run_ended(held.run());
         ran.map(|(run, timing)| (run.id, Some(timing), fell_back))

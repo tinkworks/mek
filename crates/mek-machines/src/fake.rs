@@ -35,6 +35,7 @@ struct Inner {
     slow_stops: u32,
     fail_lists: u32,
     keeps_volumes: bool,
+    fail_statuses: u32,
     /// Machines that removed themselves: on no list, and still known by their id.
     destroyed: BTreeMap<MachineId, Machine>,
 }
@@ -112,6 +113,11 @@ impl FakeProvider {
     /// Every machine is a warm slot's from now on ([`Provider::keeps_volume`]).
     pub fn keep_volumes(&self) {
         lock(&self.inner).keeps_volumes = true;
+    }
+
+    /// The next `n` [`Provider::status`]es get no answer.
+    pub fn fail_statuses(&self, n: u32) {
+        lock(&self.inner).fail_statuses = n;
     }
 
     /// The next `n` listings fail.
@@ -193,7 +199,11 @@ impl Provider for FakeProvider {
     }
 
     fn status(&self, id: &MachineId) -> impl Future<Output = Result<Status, ProviderError>> + Send {
-        std::future::ready(self.status_now(id))
+        let mut inner = lock(&self.inner);
+        let failed = inner.fail_statuses.checked_sub(1);
+        inner.fail_statuses = failed.unwrap_or(0);
+        drop(inner);
+        std::future::ready(if failed.is_some() { Err(ProviderError::Failed("timed out".into())) } else { self.status_now(id) })
     }
 }
 
