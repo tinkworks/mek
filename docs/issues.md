@@ -5,8 +5,8 @@ stays planned at very low priority; nothing here waits for it or depends on it. 
 items and mek's are numbered apart: GitHub's issues and pull requests are `gh-12` in mek, and mek's own issues and
 change requests have normal numbers.
 
-The owner accepted this design on 2027-01-01, and then changed what deleting a request means: it hides it. What is built is in [Built](#built), and the rest is in the order of
-[Next](#next). A choice marked "mek's addition" is part of the design but wasn't put to the owner by itself.
+The owner accepted this design on 2027-01-01, and then changed what deleting a request means: it hides it. What is
+built is in [Built](#built), and the rest is in the order of [Next](#next). A choice marked "mek's addition" is part of the design but wasn't put to the owner by itself.
 
 ## Two stores
 

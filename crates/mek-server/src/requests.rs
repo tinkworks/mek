@@ -7,7 +7,8 @@
 //!   token: its size capped before and while it is read, its text cleaned of what could act on a terminal
 //!   or hide from a reader, rate-limited per client and for everyone at once, refused if erk finds a
 //!   secret in it, and kept only for a repository mek serves (in `MEK_GITHUB_REPOSITORIES`, its tenant
-//!   named in `MEK_API_TOKENS`), for good: nothing expires. It answers 202 and nothing else when it is kept.
+//!   named in `MEK_API_TOKENS`), for good: nothing expires. It answers 202 and nothing else when it is kept,
+//!   and the same for a repository mek doesn't serve, where nothing is kept.
 //! - `GET /api/repos/{owner}/{repo}/requests` lists them, newest first (`?limit=`, at most 100), to a person
 //!   with `maintain` or `admin` in the tenant. An agent's token is refused whatever its grant.
 //!
@@ -533,7 +534,7 @@ pub(crate) async fn submit(State(s): State<AppState>, Path((owner, repo)): Path<
         }
     }
     if !api.serves(&request.scope) {
-        // The same answer as a kept one: the route doesn't say which repositories mek serves.
+        // The same answer as a kept one (docs/requests.md).
         tracing::debug!(scope = %request.scope, "a stranger's request to a repository mek doesn't serve was dropped");
         return received();
     }
