@@ -28,6 +28,7 @@ use mek_settings::{Change, Key, Layer, Settings, Source};
 use serde_json::{Value as JsonValue, json};
 use std::fmt;
 use std::sync::Arc;
+use subtle::ConstantTimeEq as _;
 
 /// The largest `PUT` body read.
 const MAX_BODY: usize = 1024;
@@ -266,11 +267,10 @@ impl ApiTokens {
     }
 
     /// The token `presented` is, compared in constant time with every one.
-    #[expect(deprecated, reason = "ring's constant-time comparison, as the daemon's token; ring 0.17 has no replacement yet")]
     fn find(&self, presented: &[u8]) -> Option<&Token> {
         let mut found = None;
         for token in &self.0 {
-            if ring::constant_time::verify_slices_are_equal(token.secret.as_bytes(), presented).is_ok() {
+            if bool::from(token.secret.as_bytes().ct_eq(presented)) {
                 found = Some(token);
             }
         }
@@ -603,6 +603,21 @@ mod tests {
         let api = SettingsApi::new(tokens(), Arc::new(MemStore::new()));
         let state = AppState::new(Config { settings: Some(api), clock: clock.clone(), ..Config::default() });
         (crate::router(state), clock)
+    }
+
+    #[test]
+    fn a_token_is_found_by_all_of_its_bytes_only() {
+        let tokens = tokens();
+        for token in [ALICE, BOB, BOT, READER, OTHER] {
+            let found = tokens.find(token.as_bytes()).expect("a token of the list");
+            assert_eq!(found.secret, token);
+            let (first, last) = (&token.as_bytes()[1..], &token.as_bytes()[..token.len() - 1]);
+            let longer = format!("{token}a");
+            let other = format!("{}!", &token[..token.len() - 1]);
+            for wrong in [first, last, longer.as_bytes(), other.as_bytes(), b""] {
+                assert!(tokens.find(wrong).is_none(), "{wrong:?}");
+            }
+        }
     }
 
     async fn call(app: &Router, method: &str, path: &str, token: Option<&str>, body: &str) -> (StatusCode, JsonValue) {
