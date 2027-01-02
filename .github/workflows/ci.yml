@@ -165,6 +165,10 @@ jobs:
       - if: matrix.half == 1 && github.event_name == 'push' && steps.setup.outputs.deps != 'hit'
         run: |
           cargo clean --workspace --profile ci
+          # With --target-dir, cargo cleans only a directory with its tag, which one that a cache restored may lack.
+          for dir in target target/loom; do
+            mkdir -p "$dir" && echo 'Signature: 8a477f597d28d172789f06886806bc55' > "$dir/CACHEDIR.TAG"
+          done
           cargo clean --workspace --manifest-path app/Cargo.toml --target-dir target
           cargo clean --workspace --target-dir target/loom
           rm -rf target/doc target/tmp target/nextest target/loom/tmp
