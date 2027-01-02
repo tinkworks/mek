@@ -1509,7 +1509,19 @@ fn owned_by_job(_dir: &Path) -> bool {
 
 /// Where `program` is on `path`. A directory that isn't absolute doesn't count: it would depend on where the program starts.
 fn find(program: &str, path: Option<&OsStr>) -> Option<PathBuf> {
-    std::env::split_paths(path?).filter(|dir| dir.is_absolute()).map(|dir| dir.join(program)).find(|at| at.is_file())
+    std::env::split_paths(path?).filter(|dir| dir.is_absolute()).map(|dir| dir.join(program)).find(|at| can_run(at))
+}
+
+/// Whether `at` is a file that someone may run: a shell passes over any other on `PATH`, too.
+#[cfg(unix)]
+fn can_run(at: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::metadata(at).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn can_run(at: &Path) -> bool {
+    at.is_file()
 }
 
 /// What starts `program` from this program's own `PATH`: its absolute path, or its bare name when it isn't there.
@@ -2008,15 +2020,26 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
-    fn a_tool_is_looked_up_in_absolute_directories_only() {
+    fn a_tool_is_a_file_that_runs_in_an_absolute_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
         let scratch = mek_testkit::Scratch::new("job-find");
-        std::fs::write(scratch.join("tool"), "").expect("a file");
+        for (dir, mode) in [("text", 0o644), ("runs", 0o755)] {
+            let at = scratch.join(dir).join("tool");
+            std::fs::create_dir_all(scratch.join(dir)).expect("a directory");
+            std::fs::write(&at, "").expect("a file");
+            std::fs::set_permissions(&at, std::fs::Permissions::from_mode(mode)).expect("its mode");
+        }
         let path = |dirs: &[&Path]| std::env::join_paths(dirs).expect("a path");
-        let absent = scratch.join("absent");
-        let found = find("tool", Some(&path(&[Path::new("."), Path::new(""), &absent, scratch.path()])));
-        assert_eq!(found, Some(scratch.join("tool")));
-        assert_eq!((find("Cargo.toml", Some(&path(&[Path::new(".")]))), find("tool", None)), (None, None));
+        let dirs = ["absent", "text", "runs"].map(|dir| scratch.join(dir));
+        let found = find("tool", Some(&path(&[Path::new("."), Path::new(""), &dirs[0], &dirs[1], &dirs[2]])));
+        assert_eq!(found, Some(dirs[2].join("tool")));
+        // The same directory by a relative path.
+        let up: PathBuf = std::env::current_dir().expect("here").components().skip(1).map(|_| "..").collect();
+        let relative = up.join(dirs[2].strip_prefix("/").expect("absolute"));
+        assert!(relative.join("tool").is_file());
+        assert_eq!((find("tool", Some(&path(&[&relative]))), find("tool", None)), (None, None));
     }
 
     fn plain_host() -> Host {
