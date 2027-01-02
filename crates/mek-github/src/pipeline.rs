@@ -34,7 +34,6 @@ use mek_machines::job::{self as machine, Handoff, Spec, Splitting};
 use mek_machines::provider::{Pool, Wait};
 use mek_runs::{Answer, Call, Ending, File as InputFile, Held, Inputs, Job, JobId, Kind, Log, Outcome, Run, Source, Store, Timing};
 use psychoscript::{Data, DurableFunction, HostError, HostValue, Limits, ProgramOptions, Runtime};
-use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};

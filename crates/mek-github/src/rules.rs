@@ -218,11 +218,7 @@ fn judge(question: &Question, fetch: &mut Fetch<'_>) -> Result<Answer, mek_runs:
     let notes = checked.notes;
     if problems.is_empty() {
         let value = json!({"ok": true, "conclusion": "success", "title": "Rules hold", "notes": notes});
-        let summary = if notes.is_empty() {
-            "Every rule in `repo-rules.toml` holds.".to_owned()
-        } else {
-            findings(&[("Notes", &notes)])
-        };
+        let summary = if notes.is_empty() { "Every rule in `repo-rules.toml` holds.".to_owned() } else { findings(&[("Notes", &notes)]) };
         Answer::new(Outcome::Passed, value, &summary)
     } else {
         let title = format!("{} problem{}", problems.len(), if problems.len() == 1 { "" } else { "s" });
@@ -309,7 +305,13 @@ fn put(what: &str, question: &Question, out: &mut impl Write) -> io::Result<()> 
 }
 
 /// The server's side of [`judge`]: gives each file that is asked for, until the answer comes.
-fn answer(question: &Question, fetch: &mut Fetch<'_>, sent: &Cell<usize>, from: &mut impl Read, out: &mut impl Write) -> Result<Answer, Stopped> {
+fn answer(
+    question: &Question,
+    fetch: &mut Fetch<'_>,
+    sent: &Cell<usize>,
+    from: &mut impl Read,
+    out: &mut impl Write,
+) -> Result<Answer, Stopped> {
     put("check", question, out)?;
     loop {
         let said: Value = serde_json::from_slice(&receive_within(from, MAX_SAID)?).map_err(io::Error::from)?;
@@ -524,7 +526,10 @@ impl Context<'_> {
                     .map_err(crate::api::Error::Runs);
             }
             RulesFile::TooLarge => {
-                return failed("Too large to check", format!("`repo-rules.toml` is over {} KiB, the most mek reads of it.", MAX_TEXT >> 10));
+                return failed(
+                    "Too large to check",
+                    format!("`repo-rules.toml` is over {} KiB, the most mek reads of it.", MAX_TEXT >> 10),
+                );
             }
             RulesFile::Text(text) => text,
             RulesFile::NotText => return failed("Not text", "`repo-rules.toml` isn't UTF-8 text.".to_owned()),
