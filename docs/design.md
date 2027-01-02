@@ -1218,6 +1218,7 @@ downloaded.
 | Log | 64 KiB |
 | Whole run, with its waits | 1 hour |
 | Jobs | 40, counted by mek |
+| Files in the merge | 100,000, or 12 MiB of their names: a function that needs the list fails and says so |
 
 A test runs the example under these. One gap: psychoscript can't interrupt a regular expression that
 backtracks, so each program gets a thread of its own.
