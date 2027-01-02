@@ -1064,6 +1064,7 @@ Neon suspends a database that nobody queries, and bills the hours it is awake.
   global rate limits and the client's share of the repository, gets that far ([requests.md](requests.md));
   a malformed body, a limited client or another repository never does. At most 2 a second, so a
   stranger can keep Neon awake by sending one every few minutes, at the cost of the compute hours.
+- **A maintainer who reads, deletes or restores requests** asks it each time; nobody else's call to those routes does.
 - **An admin's read of issues** asks three times or so, and a few more while it imports. Nothing imports on a timer.
 
 - **An agent** (`/api/repos/*/agents/*`, with a token) asks once per write, per read of the claims and per read of

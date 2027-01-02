@@ -414,12 +414,7 @@ pub fn router(state: AppState) -> Router {
         app = people_routes(app);
     }
     if state.0.requests.is_some() {
-        app = app
-            .route("/api/repos/{owner}/{repo}/requests", get(requests::list).post(requests::submit))
-            .route("/api/repos/{owner}/{repo}/requests/delete", post(requests::delete::delete))
-            .route("/api/repos/{owner}/{repo}/requests/deleted", get(requests::delete::deleted))
-            .route("/api/repos/{owner}/{repo}/requests/deletions/{id}/skip", post(requests::delete::skip))
-            .route("/api/repos/{owner}/{repo}/requests/deletions/{id}/undo", post(requests::delete::undo));
+        app = request_routes(app);
     }
     if state.0.sessions.is_some() {
         app = app.route("/api/sessions", get(sessions::list)).route("/api/sessions/{id}", get(sessions::get).put(sessions::put));
@@ -442,6 +437,15 @@ pub fn router(state: AppState) -> Router {
             .layer(SetResponseHeaderLayer::if_not_present(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"))),
     )
     .with_state(state)
+}
+
+/// Strangers' requests (`requests`): sending one, and a maintainer's reading, deleting and restoring.
+fn request_routes(app: Router<AppState>) -> Router<AppState> {
+    app.route("/api/repos/{owner}/{repo}/requests", get(requests::list).post(requests::submit))
+        .route("/api/repos/{owner}/{repo}/requests/delete", post(requests::delete::delete))
+        .route("/api/repos/{owner}/{repo}/requests/deleted", get(requests::delete::deleted))
+        .route("/api/repos/{owner}/{repo}/requests/deletions/{id}/skip", post(requests::delete::skip))
+        .route("/api/repos/{owner}/{repo}/requests/deletions/{id}/undo", post(requests::delete::undo))
 }
 
 /// The operator's router, for a listener the internet can't reach (`mek serve --internal-addr`).

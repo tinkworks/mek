@@ -123,7 +123,7 @@ for the same people as the list, and every refusal there holds here.
   a word of a request, in one transaction with the rows. Only this store writes those verbs.
 - An undo is by entry, so a request deleted again since then stays with the later deletion.
 - Up to 5,000 deleted requests in a repository and 15,000 in a tenant take no room from new ones. Past that a deletion
-  still hides, makes no room, and its answer has a `note` that says so. Restoring is never refused, also into a full repository.
+  still hides but makes less room or none, and its answer has a `note` that says so. Restoring is never refused, also into a full repository.
 - After a rollback to the version before, which doesn't know that they are deleted, maintainers see them again, and they
   count towards `full`.
 

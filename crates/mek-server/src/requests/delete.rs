@@ -156,10 +156,14 @@ pub(super) fn deletion(scope: &Scope, who: &Who, count: u64) -> Result<action::A
     action::Action::done(by, DELETE, &target(scope), &format!("restores {}", requests(count)))
 }
 
-/// The entry that undoes `entry`, which hid `count` requests (`hidden`) or restored them.
-pub(super) fn undoing(entry: &action::Entry, who: &Who, hidden: bool, count: u64) -> Result<action::Action, InvalidAction> {
-    let redo = if hidden { "hides" } else { "restores" };
-    action::Action::undo(action::Principal::person(who.name.clone()), entry, &format!("{redo} {}", requests(count)))
+/// The entry that undoes `entry`, which hid `count` of `scope`'s requests (`hidden`) or restored them.
+pub(super) fn undoing(scope: &Scope, entry: u64, who: &Who, hidden: bool, count: u64) -> Result<action::Action, InvalidAction> {
+    let undo = format!("{} {}", if hidden { "hides" } else { "restores" }, requests(count));
+    let step = action::Step::Undo { of: entry, undo };
+    let action =
+        action::Action { principal: action::Principal::person(who.name.clone()), what: DELETE.to_owned(), target: target(scope), step };
+    action.check()?;
+    Ok(action)
 }
 
 /// The entry for ending the wait of deletion `entry`.
@@ -233,7 +237,7 @@ pub(crate) async fn delete(
                 "count": counted.count,
                 "confirm": counted.to_string(),
                 "question": format!(
-                    "Delete {}: hidden from everyone but this repository's admins and mek's operators, who can restore it. \
+                    "Delete {}: hidden from everyone but this repository's admins and mek's operators. An admin can restore it. \
                      You can take it back for {}. Send this again with `confirm` to do it.",
                     requests(counted.count),
                     days(api.take_back_ms),
@@ -259,7 +263,7 @@ pub(crate) async fn delete(
     match api.store.room(&scope).await {
         Ok(room) if room.past_deleted(api.store.caps()) => {
             answer["note"] = json!(
-                "They are hidden, but this made no room for new requests: there are too many deleted ones. An admin can ask mek's operators to raise the limit."
+                "They are hidden. There are more deleted requests than their limit now, and those past it take room from new ones, so this made less room or none. An admin can ask mek's operators to raise the limit."
             );
         }
         Ok(_) => {}

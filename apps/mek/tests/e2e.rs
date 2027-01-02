@@ -1330,6 +1330,7 @@ fn readme_route_table_matches_the_routers() {
         routes("fn issue_routes(", "public"),
         routes("fn act_routes(", "public"),
         routes("fn github_routes(", "public"),
+        routes("fn request_routes(", "public"),
         routes("fn settings_routes(", "public"),
         routes("fn write_routes(", "public"),
         routes("fn agent_routes(", "public"),
@@ -5976,7 +5977,8 @@ async fn mek_serve_signs_anyone_in_only_with_accounts_open() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stranger_requests_on_test_backend() {
     let clock = Arc::new(mek_core::clock::Fake::at_unix(1_000));
-    mek_server::requests::conformance::run(&mek_server::requests::MemRequests::new(clock.clone()), &clock).await;
+    let memory = mek_server::requests::MemRequests::new(clock.clone());
+    mek_server::requests::conformance::run(&memory, memory.actions(), &clock).await;
     #[cfg(feature = "postgres")]
     {
         let db = test_database().await;
@@ -5989,7 +5991,9 @@ async fn stranger_requests_on_test_backend() {
             // Small caps: filling a tenant to the server's 3,000 took 27 s on pgmem (#357). Memory, above
             // and in mek-server's unit tests, checks the server's own caps.
             let small = mek_server::requests::conformance::SMALL;
-            mek_server::requests::conformance::run(&mek_server::requests::PgRequests::with_caps(pool, clock.clone(), small), &clock).await;
+            let log = mek_settings::action::PgStore::new(pool.clone(), clock.clone());
+            let store = mek_server::requests::PgRequests::with_caps(pool, clock.clone(), small);
+            mek_server::requests::conformance::run(&store, &log, &clock).await;
         }
     }
 }
@@ -6026,6 +6030,16 @@ async fn the_version_before_deletes_no_request_on_test_backend() {
     tx.commit().await.expect("commit");
     assert_eq!(titles().await, ["its", "new"]);
     assert_eq!(c.execute(old, &[&"rolled-back", &99i64]).await.expect("no error"), 0, "the setting ended with its transaction");
+
+    // The version before migration 51 shows a deleted request and counts it: nothing of it is lost (docs/requests.md).
+    let who = mek_server::requests::Who { name: mek_settings::action::Name::new("max").expect("a name"), admin: true };
+    let all = mek_server::requests::Which::All;
+    let counted = store.count(&scope, &all).await.expect("count");
+    store.delete(&scope, &all, &counted, &who, 1).await.expect("delete");
+    assert_eq!(titles().await, Vec::<String>::new());
+    let list = "SELECT title FROM mek_stranger_request WHERE tenant = $1 AND repository = $2 ORDER BY id DESC LIMIT $3";
+    let rows = c.query(list, &[&"rolled-back", &"r", &10i64]).await.expect("its list");
+    assert_eq!(rows.iter().map(|r| r.get::<_, String>(0)).collect::<Vec<_>>(), ["its", "new"]);
 }
 
 /// Box runs kept for the next mek (mek#387): in memory and on Postgres.

@@ -171,7 +171,7 @@ impl Store for PgStore {
 /// [`Store::append`] inside the caller's READ COMMITTED transaction, so a domain store
 /// ([`crate::trust`]) commits its change and its entry together. Checks the action ([`Action::check`])
 /// but allows a reserved verb: only a domain store calls it.
-pub async fn append_in(tx: &impl GenericClient, clock: &dyn Clock, action: &Action) -> Result<Entry, AppendError> {
+pub(crate) async fn append_in(tx: &impl GenericClient, clock: &dyn Clock, action: &Action) -> Result<Entry, AppendError> {
     action.check().map_err(Refused::from)?;
     let failed = |e: String| AppendError::Store(e);
     let locked = match action.step.of() {
@@ -194,8 +194,14 @@ pub async fn append_in(tx: &impl GenericClient, clock: &dyn Clock, action: &Acti
     Ok(Entry { id, at_ms: now_ms, action: action.clone() })
 }
 
+/// [`append_in`] for the store of strangers' requests, in `mek-server`: `request.*` verbs only.
+pub async fn append_request_in(tx: &impl GenericClient, clock: &dyn Clock, action: &Action) -> Result<Entry, AppendError> {
+    super::check_request(action)?;
+    append_in(tx, clock, action).await
+}
+
 /// Entry `id`, inside the caller's transaction; `None` if there is none this build can read.
-pub async fn get_in(c: &impl GenericClient, id: u64) -> Result<Option<Entry>, String> {
+pub(crate) async fn get_in(c: &impl GenericClient, id: u64) -> Result<Option<Entry>, String> {
     let key = i64::try_from(id).map_err(store)?;
     let row = c.query_opt(&format!("SELECT {COLUMNS} FROM mek_action WHERE id = $1"), &[&key]).await.map_err(store)?;
     Ok(row.as_ref().map(entry).transpose()?.flatten())

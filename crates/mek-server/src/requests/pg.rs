@@ -37,30 +37,32 @@ impl PgRequests {
         tx: &impl GenericClient,
         action: Result<action::Action, action::InvalidAction>,
     ) -> Result<action::Entry, StoreError> {
-        action::append_in(tx, self.clock.as_ref(), &action.map_err(failed)?).await.map_err(failed)
+        action::append_request_in(tx, self.clock.as_ref(), &action.map_err(failed)?).await.map_err(failed)
     }
 
-    /// Under the tenant's lock, the entry `who` may undo, its state and how many requests it holds.
-    async fn open(&self, tx: &impl GenericClient, scope: &Scope, entry: u64, who: &Who) -> Result<(action::Entry, Hide, u64), StoreError> {
+    /// Under the tenant's lock, the state of what `entry` hid or restored, if `who` may undo it, and how many requests
+    /// that is. One query, so that an entry they may not see takes as long as one that isn't there.
+    async fn open(&self, tx: &impl GenericClient, scope: &Scope, entry: u64, who: &Who) -> Result<(Hide, u64), StoreError> {
         let (tenant, repository) = names(scope);
         let Ok(key) = i64::try_from(entry) else { return Err(StoreError::NoDeletion) };
         // Every row that names an entry was changed by it, so they all say the same.
         let row = tx
             .query_opt(
-                "SELECT hidden, hidden_ms, hidden_until_ms, count(*) AS n FROM mek_stranger_request \
-                 WHERE hidden_action = $1 AND tenant = $2 AND repository = $3 GROUP BY hidden, hidden_ms, hidden_until_ms",
+                "SELECT r.hidden, r.hidden_ms, r.hidden_until_ms, a.person, count(*) AS n \
+                 FROM mek_stranger_request r JOIN mek_action a ON a.id = r.hidden_action \
+                 WHERE r.hidden_action = $1 AND r.tenant = $2 AND r.repository = $3 \
+                 GROUP BY r.hidden, r.hidden_ms, r.hidden_until_ms, a.person",
                 &[&key, &tenant, &repository],
             )
             .await
             .map_err(failed)?;
-        let (Some(row), Some(found)) = (row, action::get_in(tx, entry).await.map_err(failed)?) else {
-            return Err(StoreError::NoDeletion);
-        };
+        let Some(row) = row else { return Err(StoreError::NoDeletion) };
         let hide = Hide { entry, at_ms: number(&row, "hidden_ms")?, until_ms: number(&row, "hidden_until_ms")?, hidden: row.get("hidden") };
-        if !hide.open_to(found.action.principal.user(), who, clock_ms(self.clock.as_ref())) {
+        let by = Name::new(row.get("person")).map_err(failed)?;
+        if !hide.open_to(&by, who, clock_ms(self.clock.as_ref())) {
             return Err(StoreError::NoDeletion);
         }
-        Ok((found, hide, number(&row, "n")?))
+        Ok((hide, number(&row, "n")?))
     }
 }
 
@@ -254,8 +256,8 @@ impl Requests for PgRequests {
         Box::pin(async move {
             let mut client = self.pool.get().await.map_err(failed)?;
             let tx = locked(&mut client, scope.tenant_name()).await?;
-            let (found, was, count) = self.open(&tx, scope, entry, who).await?;
-            let new = self.append(&tx, delete::undoing(&found, who, was.hidden, count)).await?;
+            let (was, count) = self.open(&tx, scope, entry, who).await?;
+            let new = self.append(&tx, delete::undoing(scope, entry, who, was.hidden, count)).await?;
             let until_ms = if was.hidden { was.until_ms } else { new.at_ms.saturating_add(wait_ms) };
             let hidden = !was.hidden;
             tx.execute(
@@ -273,7 +275,7 @@ impl Requests for PgRequests {
         Box::pin(async move {
             let mut client = self.pool.get().await.map_err(failed)?;
             let tx = locked(&mut client, scope.tenant_name()).await?;
-            let (_, hide, count) = self.open(&tx, scope, entry, who).await?;
+            let (hide, count) = self.open(&tx, scope, entry, who).await?;
             if !who.admin || !hide.hidden {
                 return Err(StoreError::NoDeletion);
             }

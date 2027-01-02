@@ -36,7 +36,7 @@ use std::sync::Mutex;
 #[cfg(feature = "postgres")]
 pub(crate) mod pg;
 #[cfg(feature = "postgres")]
-pub use pg::{PgStore, append_in, get_in};
+pub use pg::{PgStore, append_request_in};
 
 /// The most entries one read returns.
 pub const MAX_LOG: usize = 100;
@@ -235,6 +235,11 @@ fn reserved_verb(what: &str) -> bool {
 /// What [`Store::append`] refuses beyond [`Action::check`]: a verb its own domain's store writes.
 fn check_open(action: &Action) -> Result<(), Refused> {
     if reserved_verb(&action.what) { Err(Refused::Reserved(action.what.clone())) } else { Ok(()) }
+}
+
+/// What the requests' store may append: its own verbs, and no other domain's.
+fn check_request(action: &Action) -> Result<(), Refused> {
+    if action.what.starts_with("request.") { Ok(()) } else { Err(Refused::Reserved(action.what.clone())) }
 }
 
 /// An action to append, checked: a principal, what (a verb such as `settings.set`), on what (a
@@ -527,8 +532,8 @@ impl MemStore {
     }
 
     /// [`Store::append`] without a future, so a domain store ([`crate::trust`]) can append under its
-    /// own lock: its change and its entry are one. It allows a reserved verb: only a domain store calls it.
-    pub fn append_now(&self, action: &Action) -> Result<Entry, AppendError> {
+    /// own lock: its change and its entry are one.
+    pub(crate) fn append_now(&self, action: &Action) -> Result<Entry, AppendError> {
         action.check().map_err(Refused::from)?;
         let mut log = self.entries();
         let now_ms = at_ms(self.clock.as_ref()).map_err(AppendError::Store)?;
@@ -540,6 +545,12 @@ impl MemStore {
         let entry = Entry { id, at_ms: now_ms, action: action.clone() };
         log.push(entry.clone());
         Ok(entry)
+    }
+
+    /// [`MemStore::append_now`] for the store of strangers' requests, in `mek-server`: `request.*` verbs only.
+    pub fn append_request_now(&self, action: &Action) -> Result<Entry, AppendError> {
+        check_request(action)?;
+        self.append_now(action)
     }
 
     /// [`Store::get`] without a future.
@@ -887,6 +898,16 @@ mod tests {
         let mut ask = Action::request(alice, "t", Exception::SecretPurge, 1).expect("ok");
         ask.step = Step::Request { exception: Exception::SecretPurge, wait_ms: MAX_WAIT_MS + 1 };
         assert_eq!(store.append(&ask).await, Err(AppendError::Refused(Refused::Invalid(InvalidAction::Wait))));
+    }
+
+    #[test]
+    fn the_requests_store_writes_only_its_own_verbs() {
+        let store = MemStore::new(std::sync::Arc::new(mek_core::clock::Fake::at_unix(1)));
+        let by = Principal::person(Name::new("max").expect("a name"));
+        for (what, ok) in [("request.delete", true), ("trust.set", false), ("vouch.hide", false), ("settings.set", false)] {
+            let action = Action::done(by.clone(), what, "x", "back").expect("an action");
+            assert_eq!(store.append_request_now(&action).is_ok(), ok, "{what}");
+        }
     }
 
     #[tokio::test]

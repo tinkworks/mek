@@ -279,7 +279,7 @@ per-repository readers, every route is for admins signed in through Cloudflare A
 
 - The issue store with GitHub's issues and mek's own fields (`crates/mek-issues`, migration `000041_issues`), its
   import and its two routes.
-- Requests: sending, limits, keeping them for good, and the maintainers' route for the newest 100
+- Requests: sending, limits, keeping them for good, the maintainers' route, and deleting and restoring
   ([requests.md](requests.md)).
 - Agents' claims and events (`crates/mek-agents`, migration `000038_agents`).
 
@@ -296,7 +296,7 @@ One pull request each, in this order. Each works without the ones after it.
    - The trigger stays: deleting a request never removes a row, so it also keeps a mistake in later code from doing it.
      The down migration drops it and its function.
 2. (Built but for its last paragraph, migration `000051_requests_deleted`, [requests.md](requests.md#deleting-them).) The maintainers' route, paged, so that every kept request can be read; deleting one, those picked, those older than a
-   date, or all, which hides them; restoring; and the limit of deleted ones. Until then a full repository stays full. A rollback to step 1 shows
+   date, or all, which hides them; restoring; and the limit of deleted ones. A rollback to step 1 shows
    maintainers the deleted ones again, and counts them, so it can answer `full`, until mek goes forward.
 
    Still to build here: mek's operators reading and restoring deleted ones, and removing a request for a secret or a legal

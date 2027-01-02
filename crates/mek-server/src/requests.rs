@@ -416,16 +416,22 @@ impl MemRequests {
     }
 
     fn append(&self, action: Result<action::Action, action::InvalidAction>) -> Result<action::Entry, StoreError> {
-        self.actions.append_now(&action.map_err(failed)?).map_err(failed)
+        self.actions.append_request_now(&action.map_err(failed)?).map_err(failed)
     }
 
-    /// The entry `who` may undo, its state and how many requests it holds.
-    fn open(&self, state: &MemState, scope: &Scope, entry: u64, who: &Who, now_ms: u64) -> Option<(action::Entry, Hide, u64)> {
+    /// The state of what `entry` hid or restored, if `who` may undo it, and how many requests that is.
+    fn open(&self, state: &MemState, scope: &Scope, entry: u64, who: &Who, now_ms: u64) -> Option<(Hide, u64)> {
         let held: Vec<&Hide> = state.rows(scope).iter().filter_map(|row| row.hide.as_ref()).filter(|h| h.entry == entry).collect();
         let hide = (*held.first()?).clone();
-        let found = self.actions.get_now(entry)?;
+        let by = self.actions.get_now(entry)?;
         let count = u64::try_from(held.len()).ok()?;
-        hide.open_to(found.action.principal.user(), who, now_ms).then_some((found, hide, count))
+        hide.open_to(by.action.principal.user(), who, now_ms).then_some((hide, count))
+    }
+
+    /// Its action log, for the contract to read.
+    #[cfg(any(test, feature = "conformance"))]
+    pub fn actions(&self) -> &action::MemStore {
+        &self.actions
     }
 }
 
@@ -524,8 +530,8 @@ impl Requests for MemRequests {
         Box::pin(async move {
             let mut state = self.state();
             let now_ms = clock_ms(self.clock.as_ref());
-            let (found, was, count) = self.open(&state, scope, entry, who, now_ms).ok_or(StoreError::NoDeletion)?;
-            let new = self.append(delete::undoing(&found, who, was.hidden, count))?;
+            let (was, count) = self.open(&state, scope, entry, who, now_ms).ok_or(StoreError::NoDeletion)?;
+            let new = self.append(delete::undoing(scope, entry, who, was.hidden, count))?;
             let until_ms = if was.hidden { was.until_ms } else { new.at_ms.saturating_add(wait_ms) };
             let hide = Hide { entry: new.id, at_ms: new.at_ms, until_ms, hidden: !was.hidden };
             for row in state.rows_mut(scope).iter_mut().filter(|row| row.hide.as_ref().is_some_and(|h| h.entry == entry)) {
@@ -539,8 +545,8 @@ impl Requests for MemRequests {
         Box::pin(async move {
             let mut state = self.state();
             let now_ms = clock_ms(self.clock.as_ref());
-            let open = self.open(&state, scope, entry, who, now_ms).filter(|(_, hide, _)| who.admin && hide.hidden);
-            let (_, hide, count) = open.ok_or(StoreError::NoDeletion)?;
+            let open = self.open(&state, scope, entry, who, now_ms).filter(|(hide, _)| who.admin && hide.hidden);
+            let (hide, count) = open.ok_or(StoreError::NoDeletion)?;
             if hide.until_ms <= now_ms {
                 return Ok(Done { entry, count, hidden: true, until_ms: hide.until_ms });
             }
@@ -568,7 +574,7 @@ pub mod conformance {
         deleted_per_tenant: (MAX_LIST + 30) * 3,
     };
     use mek_core::clock::Fake;
-    use mek_settings::action::Name;
+    use mek_settings::action::{self, Name, Step};
     use mek_settings::store::Scope;
     use std::time::Duration;
 
@@ -581,7 +587,7 @@ pub mod conformance {
     }
 
     /// Every part of the contract, one after the other.
-    pub async fn run(store: &dyn Requests, clock: &Fake) {
+    pub async fn run(store: &dyn Requests, log: &dyn action::Store, clock: &Fake) {
         kept_per_repository_newest_first(store).await;
         capped_per_repository_then_per_tenant(store).await;
         a_request_does_not_expire(store).await;
@@ -590,6 +596,8 @@ pub mod conformance {
         a_deletion_is_seen_by_whom_it_may(store, clock).await;
         undoing_and_undoing_that(store, clock).await;
         deleting_makes_room_up_to_its_own_limit(store).await;
+        the_log_says_who_and_how_many(store, log).await;
+        at_once_only_one_wins(store).await;
     }
 
     /// Requests are kept per repository and read back newest first as they were kept.
@@ -753,7 +761,7 @@ pub mod conformance {
         assert_eq!(store.undo(&elsewhere, first.entry, &ada, TAKE_BACK_MS).await, Err(StoreError::NoDeletion), "another repository's");
 
         clock.advance(Duration::from_millis(TAKE_BACK_MS));
-        assert!(deleted(store, &scope, &max).await.is_empty(), "the wait is over");
+        assert_eq!(deleted(store, &scope, &max).await, Vec::<String>::new(), "the wait is over");
         assert_eq!(store.undo(&scope, first.entry, &max, TAKE_BACK_MS).await, Err(StoreError::NoDeletion));
         assert_eq!(deleted(store, &scope, &ada).await, ["a"]);
 
@@ -763,7 +771,7 @@ pub mod conformance {
         let skipped = store.skip(&scope, second.entry, &ada).await.expect("skip");
         assert_eq!((skipped.entry, skipped.hidden), (second.entry, true));
         assert!(skipped.until_ms < second.until_ms);
-        assert!(deleted(store, &scope, &max).await.is_empty(), "the admin ended it");
+        assert_eq!(deleted(store, &scope, &max).await, Vec::<String>::new(), "the admin ended it");
         assert_eq!(store.skip(&scope, second.entry, &ada).await.expect("again").until_ms, skipped.until_ms, "it changes nothing");
 
         clock.advance(Duration::from_millis(TAKE_BACK_MS * 1000));
@@ -781,7 +789,7 @@ pub mod conformance {
         let back = store.undo(&scope, gone.entry, &max, TAKE_BACK_MS).await.expect("undo");
         assert_eq!((back.count, back.hidden), (3, false));
         assert_eq!(titles(store, &scope).await, ["c", "b", "a"]);
-        assert!(deleted(store, &scope, &ada).await.is_empty());
+        assert_eq!(deleted(store, &scope, &ada).await, Vec::<String>::new());
         assert_eq!(store.undo(&scope, gone.entry, &ada, TAKE_BACK_MS).await, Err(StoreError::NoDeletion), "undone already");
         assert_eq!(store.skip(&scope, back.entry, &ada).await, Err(StoreError::NoDeletion), "nothing waits");
 
@@ -798,6 +806,62 @@ pub mod conformance {
         assert_eq!(titles(store, &scope).await, ["c", "b", "a"]);
         for entry in [0, u64::MAX] {
             assert_eq!(store.undo(&scope, entry, &ada, TAKE_BACK_MS).await, Err(StoreError::NoDeletion));
+        }
+    }
+
+    /// Each change has its entry, with who, what and how many, and no word of a request. `log` is the store's action log.
+    pub async fn the_log_says_who_and_how_many(store: &dyn Requests, log: &dyn action::Store) {
+        let scope = repository("logged", "r");
+        let (max, ada) = (who("max", false), who("ada", true));
+        add_all(store, &scope, &["a", "b"]).await;
+        let first = delete(store, &scope, &Which::All, &max).await;
+        let back = store.undo(&scope, first.entry, &ada, TAKE_BACK_MS).await.expect("undo");
+        let again = store.undo(&scope, back.entry, &ada, TAKE_BACK_MS).await.expect("redo");
+        for _ in 0..2 {
+            store.skip(&scope, again.entry, &ada).await.expect("skip");
+        }
+        let entries = log.log("requests/logged/r", 10).await.expect("log");
+        let said: Vec<_> =
+            entries.iter().rev().map(|e| (e.id, e.action.principal.to_string(), e.action.what.as_str(), e.action.step.clone())).collect();
+        let skip = format!("nothing to undo: it ended the wait of deletion {}, which an admin can still restore", again.entry);
+        let last = entries.first().expect("an entry").id;
+        let undo = |of, undo: &str| Step::Undo { of, undo: undo.to_owned() };
+        assert_eq!(
+            said,
+            [
+                (first.entry, "user:max".to_owned(), "request.delete", Step::Done { undo: "restores 2 requests".to_owned() }),
+                (back.entry, "user:ada".to_owned(), "request.delete", undo(first.entry, "hides 2 requests")),
+                (again.entry, "user:ada".to_owned(), "request.delete", undo(back.entry, "restores 2 requests")),
+                (last, "user:ada".to_owned(), "request.skip", Step::Done { undo: skip }),
+            ],
+            "the second skip changed nothing"
+        );
+    }
+
+    /// Of two people doing the same at once, one does it: a deletion is never counted or undone twice. What is added
+    /// meanwhile stays.
+    pub async fn at_once_only_one_wins(store: &dyn Requests) {
+        let (max, ada) = (who("max", false), who("ada", true));
+        for n in 0..8 {
+            let scope = repository("raced", &format!("r{n}"));
+            add_all(store, &scope, &["a", "b", "c"]).await;
+            let counted = store.count(&scope, &Which::All).await.expect("count");
+            let late = new(&scope, "late", 9);
+            let (one, two, added) = futures_util::join!(
+                store.delete(&scope, &Which::All, &counted, &max, TAKE_BACK_MS),
+                store.delete(&scope, &Which::All, &counted, &ada, TAKE_BACK_MS),
+                store.add(&late),
+            );
+            added.expect("add");
+            let done = match (one, two) {
+                (Ok(done), Err(StoreError::Changed)) | (Err(StoreError::Changed), Ok(done)) => done,
+                both => panic!("one deletes: {both:?}"),
+            };
+            assert_eq!((done.count, titles(store, &scope).await), (3, vec!["late".to_owned()]));
+            let undo = || store.undo(&scope, done.entry, &ada, TAKE_BACK_MS);
+            let both = futures_util::join!(undo(), undo());
+            assert!(matches!(both, (Ok(_), Err(StoreError::NoDeletion)) | (Err(StoreError::NoDeletion), Ok(_))), "one restores: {both:?}");
+            assert_eq!(titles(store, &scope).await.len(), 4);
         }
     }
 
@@ -819,13 +883,14 @@ pub mod conformance {
 
         delete(store, &scope, &Which::All, &ada).await;
         let room = store.room(&scope).await.expect("room");
-        assert_eq!((room.kept, room.deleted), (0, caps.per_repository * 2));
+        assert_eq!((room.kept, room.deleted), (0, caps.per_repository.saturating_mul(2)));
         assert!(room.past_deleted(caps) && !room.full(caps));
         fill().await;
-        let left = caps.per_repository - (caps.per_repository * 2 - caps.deleted_per_repository);
+        let past = room.deleted.saturating_sub(caps.deleted_per_repository);
+        let left = caps.per_repository.saturating_sub(past);
         assert_eq!(store.room(&scope).await.expect("room").kept, left, "those past the limit take room");
         delete(store, &scope, &Which::All, &ada).await;
-        assert!(titles(store, &scope).await.is_empty(), "it hides them all the same");
+        assert_eq!(titles(store, &scope).await, Vec::<String>::new(), "it hides them all the same");
         assert_eq!(store.add(&new(&scope, "one more", 1)).await, Err(StoreError::Full), "and makes no room");
 
         store.undo(&scope, first.entry, &ada, TAKE_BACK_MS).await.expect("restoring is never refused");
@@ -1259,9 +1324,11 @@ mod tests {
     #[tokio::test]
     async fn memory_keeps_the_contract() {
         let clock = Arc::new(mek_core::clock::Fake::at_unix(1_000));
-        conformance::run(&MemRequests::new(clock.clone()), &clock).await;
+        let store = MemRequests::new(clock.clone());
+        conformance::run(&store, store.actions(), &clock).await;
         let clock = Arc::new(mek_core::clock::Fake::at_unix(1_000));
-        conformance::run(&MemRequests::with_caps(clock.clone(), conformance::SMALL), &clock).await;
+        let store = MemRequests::with_caps(clock.clone(), conformance::SMALL);
+        conformance::run(&store, store.actions(), &clock).await;
     }
 
     /// Both refusals of a well-formed request say that it wasn't kept, and why.
@@ -1594,7 +1661,7 @@ mod tests {
         let step = |what: &str| format!("{PATH}/deletions/{}/{what}", done["entry"]);
         assert_eq!(titles(&app, &deleted, MAX).await, ["hello"]);
         assert_eq!(titles(&app, &deleted, MAYA).await, ["hello"], "an admin");
-        assert!(titles(&app, &deleted, MIA).await.is_empty(), "another maintainer");
+        assert_eq!(titles(&app, &deleted, MIA).await, Vec::<String>::new(), "another maintainer");
         let other = call(&app, "POST", &step("undo"), Some(MIA), "").await;
         assert_eq!(other, call(&app, "POST", &format!("{PATH}/deletions/999/undo"), Some(MIA), "").await, "as one that isn't there");
         assert_eq!(other.0, StatusCode::NOT_FOUND);
@@ -1606,7 +1673,7 @@ mod tests {
         }
         assert_eq!(call(&app, "POST", &step("skip"), Some(MAX), "").await.0, StatusCode::FORBIDDEN);
         assert_eq!(call(&app, "POST", &step("skip"), Some(MAYA), "").await.0, StatusCode::OK);
-        assert!(titles(&app, &deleted, MAX).await.is_empty());
+        assert_eq!(titles(&app, &deleted, MAX).await, Vec::<String>::new());
         assert_eq!(call(&app, "POST", &step("undo"), Some(MAX), "").await.0, StatusCode::NOT_FOUND);
         let (status, back) = call(&app, "POST", &step("undo"), Some(MAYA), "").await;
         assert_eq!((status, &back["deleted"], &back["count"]), (StatusCode::OK, &json!(false), &json!(1)), "{back}");
@@ -1651,7 +1718,7 @@ mod tests {
         assert!(delete_all(&app, MAX).await.get("note").is_none());
         sent(&app, &["two", "three"]).await;
         let done = delete_all(&app, MAX).await;
-        assert!(done["note"].as_str().is_some_and(|n| n.contains("made no room")), "{done}");
+        assert!(done["note"].as_str().is_some_and(|n| n.contains("less room or none")), "{done}");
         assert_eq!(call(&app, "POST", PATH, None, GOOD).await.1["error"]["code"], "full");
         let (_, body) = call(&app, "GET", PATH, Some(MAYA), "").await;
         let room = &body["room"];
