@@ -1,5 +1,5 @@
 use crate::Error;
-use crate::dial::Dials;
+use crate::dial::{Dials, Lead};
 use crate::stream::{Conn, Stream, target};
 use bytes::Bytes;
 use http::uri::Scheme;
@@ -136,14 +136,22 @@ impl HttpClient {
 
     /// Sends `req` once it has a connection or is the one that dials: one at a time to an origin that may
     /// speak HTTP/2.
-    async fn request(&self, mut req: Request<Full<Bytes>>) -> Result<http::Response<Incoming>, Error> {
+    async fn request(&self, req: Request<Full<Bytes>>) -> Result<http::Response<Incoming>, Error> {
         let origin = req.uri().scheme().cloned().zip(req.uri().authority().cloned());
         let origin = origin.filter(|(scheme, _)| if *scheme == Scheme::HTTPS { self.http2.0 } else { self.http2.1 });
         let lead = match &origin {
             Some(origin) => self.dials.turn(origin).await?,
             None => None,
         };
-        let Some(lead) = lead else { return Ok(self.inner.request(req).await?) };
+        match lead {
+            None => Ok(self.inner.request(req).await?),
+            // Boxed: it is rare and large, and would make every caller's future as large.
+            Some(lead) => Box::pin(self.dial(req, lead)).await,
+        }
+    }
+
+    /// Sends the request that dials, and tells those that wait how the dial ended.
+    async fn dial(&self, mut req: Request<Full<Bytes>>, lead: Lead) -> Result<http::Response<Incoming>, Error> {
         let mut captured = capture_connection(&mut req);
         let mut answer = self.inner.request(req);
         let early = tokio::select! {
