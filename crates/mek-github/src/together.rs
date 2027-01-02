@@ -17,7 +17,7 @@ use std::sync::Arc;
 use futures_util::FutureExt as _;
 use futures_util::future::{BoxFuture, Shared};
 use mek_machines::dispatch::Done;
-use mek_machines::job::{ALL_PARTS, Ending, MAX_PARTS, Parts, Report, part_line};
+use mek_machines::job::{ALL_PARTS, Ending, MAX_PARTS, NOT_THE_COMMITS, Parts, Report, part_line};
 use mek_machines::money::Cents;
 use mek_runs::JobId;
 use serde_json::{Map, Value, json};
@@ -92,8 +92,9 @@ pub(crate) fn answer_of(done: &Done, at: usize, of: usize) -> Result<Done, Strin
     let cost = if at == 0 { done.cost } else { Cents::ZERO };
     let Some(report) = &done.report else { return Ok(Done { cost, ..done.clone() }) };
     let Some(parts) = &report.parts else {
-        // It ended before the checks: the source didn't fetch. Anything else is a `mek job` that knows no parts.
-        if report.ending == Ending::Broken {
+        // It ended before the checks: the source didn't fetch, or isn't the commit's. Anything else is a `mek job` that
+        // knows no parts.
+        if report.ending == Ending::Broken || report.summary.starts_with(NOT_THE_COMMITS) {
             return Ok(Done { cost, ..done.clone() });
         }
         return Err("the machine's `mek job` ran none of the checks: it is of another version of mek".to_owned());
@@ -111,7 +112,15 @@ pub(crate) fn answer_of(done: &Done, at: usize, of: usize) -> Result<Done, Strin
             part.run_ms % 1000 / 10
         )
     };
-    let report = Report { ending: part.ending, exit: part.exit, summary, phases: report.phases, parts: None, output_base: None };
+    let report = Report {
+        ending: part.ending,
+        exit: part.exit,
+        summary,
+        phases: report.phases,
+        parts: None,
+        output_base: None,
+        compared: report.compared,
+    };
     let (log, lost) = log_of(&done.log, parts, at);
     let dropped = usize::try_from(part.dropped).unwrap_or(usize::MAX).saturating_add(usize::from(lost));
     Ok(Done { report: Some(report), log, dropped, cost, ..done.clone() })
@@ -182,6 +191,7 @@ mod tests {
                 phases: Phases::default(),
                 parts: Some(parts),
                 output_base: None,
+                compared: true,
             }),
             log: log.as_bytes().to_vec(),
             dropped: 0,

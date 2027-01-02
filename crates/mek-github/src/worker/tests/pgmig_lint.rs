@@ -31,6 +31,7 @@ impl Lints {
         let started = self.started();
         let (spec, pool) = started.last().expect("a machine");
         assert!(pool.is_none() && !spec.git && spec.prepare.is_empty(), "a clean machine, and no step with the network");
+        assert!(spec.tree.is_some(), "the machine compares its files with the merge's tree");
         let [command @ .., base] = &spec.argv[..] else { panic!("no argv") };
         assert_eq!(command.join(" "), "mek tool pgmig-lint --dir db --limit-secs 600 --base");
         let mut base: Base = serde_json::from_str(base).expect("the base");
@@ -54,6 +55,7 @@ impl crate::Machines for Lints {
                 phases: Phases::default(),
                 parts: None,
                 output_base: None,
+                compared: true,
             }),
             log: self.log.clone().into_bytes(),
             dropped: 0,

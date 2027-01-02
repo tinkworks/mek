@@ -442,7 +442,10 @@ impl Again {
         }
         let answer = before.answer.as_ref()?;
         let keep = match answer.outcome {
-            Outcome::Passed => before.inputs.is_none() && job.inputs.is_none() && !before.taken_back && (own || !before.machine),
+            Outcome::Passed => {
+                let ours = !before.machine || (own && crate::pipeline::by_these_rules(answer));
+                before.inputs.is_none() && job.inputs.is_none() && !before.taken_back && ours
+            }
             Outcome::Failed | Outcome::NoAnswer => !self.what.all,
             Outcome::Cancelled | Outcome::Skipped => false,
         };

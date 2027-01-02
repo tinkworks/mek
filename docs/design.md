@@ -696,7 +696,8 @@ the files the process can, and it has no limit of its own.
   environment is `PATH` and two settings of git's, and the job's tokens are in the environment of `mek job`, which is root's. It can't
   write itself a pass: only one whole report that agrees with pgmig's exit code counts. pgmig is stopped after 10 minutes, and may
   map 4 GiB. A fork's pull request gets no machine.
-- **Inputs:** the blob ids of the migrations in `dir` at the base and at the merge, the base's `pgmig.toml`, the pinned tools, and the version of the function's own rules.
+- **Inputs:** the blob ids of the migrations in `dir` at the base and at the merge, the base's `pgmig.toml`, the pinned tools, and the versions of the function's
+  own rules and of those by which a machine gets its files ([machines.md](machines.md#the-commits-own-files)).
   An answer counts again for the same pull request alone, as any machine's.
 - **Not covered:** rows, triggers, grants and locks that block a busy table ([ci.md](ci.md), "Migrations", has pgmig's limits).
 

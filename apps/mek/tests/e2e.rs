@@ -1620,6 +1620,7 @@ fn job_spec(server: &Server, id: &str, argv: &[&str], limit: u64) -> mek_machine
         time_limit_secs: limit,
         overlay: Vec::new(),
         git: false,
+        tree: None,
         packages: None,
         network: mek_machines::job::Network::None,
         handoff: None,
@@ -1660,6 +1661,33 @@ async fn run_job_on(
     let mut command = job_command(server, &scratch.join(format!("work-{id}")), id, token, slot);
     let run = move || command.output().expect("mek job");
     tokio::task::spawn_blocking(run).await.expect("join")
+}
+
+/// The id of the tree that [`job_server`]'s tarball has, as `git write-tree` gives it.
+const TARBALL_TREE: &str = "ad254b773bf3f0f32c6bee629a9744fae9c46122";
+
+/// A job whose spec names its commit's tree runs on those files, and its report says so; on others nothing of it runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mek_job_compares_its_source_with_the_tree_before_anything_runs() {
+    use mek_machines::job::Ending;
+    let scratch = mek_testkit::Scratch::new("mek-job-tree");
+    let (server, board) = job_server(&scratch).await;
+    for (id, tree, ending) in
+        [("eeeeeee1", TARBALL_TREE, Ending::Passed), ("eeeeeee2", "4b825dc642cb6eb9a060e54bf8d69288fbee4904", Ending::Broken)]
+    {
+        let ran = scratch.join(format!("ran-{id}"));
+        let mut spec = job_spec(&server, id, &["cat", "hello.txt"], 60);
+        spec.prepare = vec![vec!["touch".to_owned(), ran.display().to_string()]];
+        spec.tree = Some(tree.to_owned());
+        let posted = board.post(spec);
+        let out = run_job(&server, &scratch, id, &posted.token).await;
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let report = posted.report(Duration::from_secs(30)).await.expect("a report");
+        let passed = ending == Ending::Passed;
+        assert_eq!((report.ending, report.compared, ran.exists()), (ending, passed, passed), "{report:?}");
+        // The server isn't GitHub, where the machine would get the commit with git.
+        assert!(passed || report.summary.contains("files come by git"), "{report:?}");
+    }
 }
 
 /// A job stopped as rustc was compiling leaves its slot to the next job (#576), which passes there. So does one that finds

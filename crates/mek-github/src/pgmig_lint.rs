@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use crate::api::{Error, File, TreeEntry};
 use crate::commands;
-use crate::pipeline::{Context, MEK_VERSION, digest, machine_tools, options_of, place};
+use crate::pipeline::{Context, MEK_VERSION, SOURCE_RULES, digest, machine_tools, options_of, place};
 use crate::scrub::scrub;
 use crate::summary::small;
 
@@ -215,8 +215,12 @@ impl Context<'_> {
     /// the tools. Not the base's commit: a merge of something else changes nothing here.
     pub(crate) async fn pgmig_inputs(&self, arguments: &Value) -> Result<Option<Inputs>, Error> {
         let dir = dir_of(arguments);
-        let mut facts =
-            vec![("mek".to_owned(), MEK_VERSION.to_owned()), ("rules".to_owned(), RULES.to_owned()), ("tools".to_owned(), machine_tools())];
+        let mut facts = vec![
+            ("mek".to_owned(), MEK_VERSION.to_owned()),
+            ("rules".to_owned(), RULES.to_owned()),
+            ("source".to_owned(), SOURCE_RULES.to_owned()),
+            ("tools".to_owned(), machine_tools()),
+        ];
         let mut slots: Vec<(String, Kind, String)> = Vec::new();
         for (slot, at) in [("base", self.base), ("merge", self.merge)] {
             let entries = self.tree_entries(at).await?;

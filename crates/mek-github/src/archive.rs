@@ -189,7 +189,7 @@ fn with_token(mut spec: Spec, token: String) -> Spec {
 /// mek deployed in the middle of a run.
 pub(crate) fn key(group: &str, commit: &str, workspace: &str, round: i32) -> String {
     let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
-    for part in [group, commit, workspace] {
+    for part in [group, commit, workspace, mek_runs::MACHINE_RULES] {
         ctx.update(&u64::try_from(part.len()).unwrap_or(u64::MAX).to_le_bytes());
         ctx.update(part.as_bytes());
     }
@@ -368,6 +368,7 @@ mod tests {
                 phases: Phases::default(),
                 parts: None,
                 output_base: None,
+                compared: true,
             }),
             log: b"log".to_vec(),
             dropped: 0,
@@ -489,6 +490,7 @@ mod tests {
             prepare: Vec::new(),
             fetch: mek_machines::fetch::Fetch::default(),
             git: false,
+            tree: None,
             packages: None,
             round: 0,
             argv: Vec::new(),

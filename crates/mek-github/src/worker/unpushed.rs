@@ -172,6 +172,7 @@ impl<S: Sleeper> Worker<S> {
             proof: None,
             trees: Mutex::default(),
             rules_file: Mutex::default(),
+            tree: std::sync::OnceLock::new(),
             released: crate::release::Gathered::default(),
             changed: Mutex::default(),
             push_time: None,

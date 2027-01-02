@@ -28,6 +28,7 @@ use anyhow::Context as _;
 use base64::Engine as _;
 
 use super::slot::{self, Moved};
+use super::tree;
 
 /// The repository, `owner` and `name`, that a GitHub tarball URL names:
 /// `https://api.github.com/repos/<owner>/<name>/tarball/<commit>`.
@@ -39,11 +40,26 @@ pub(super) fn github_repo(url: &str) -> Option<(&str, &str)> {
     (tarball == "tarball" && fine(owner) && fine(name)).then_some((owner, name))
 }
 
-/// Moves `<cache>/src` to `commit` of `owner/name` on GitHub, read with `token`, for a job of `kind` ([`slot::kind`]), and
+/// What a checkout is of: the commit, and its tree where mek names it ([`mek_machines::job::Spec::tree`]).
+#[derive(Clone, Copy)]
+pub(super) struct Want<'a> {
+    pub(super) commit: &'a str,
+    pub(super) tree: Option<&'a str>,
+}
+
+impl Want<'_> {
+    fn check(&self) -> anyhow::Result<()> {
+        let commit = self.commit;
+        anyhow::ensure!(commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()), "not a commit: {commit:?}");
+        Ok(())
+    }
+}
+
+/// Moves `<cache>/src` to `want` of `owner/name` on GitHub, read with `token`, for a job of `kind` ([`slot::kind`]), and
 /// answers it and what that did. Runs as root, with the network: before the job's own commands.
-pub(super) fn checkout(cache: &Path, owner: &str, name: &str, token: &str, commit: &str, kind: &str) -> anyhow::Result<(PathBuf, Moved)> {
-    anyhow::ensure!(commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()), "not a commit: {commit:?}");
-    let moved = on_slot(cache, &format!("https://github.com/{owner}/{name}.git"), token, commit, kind, root_only)?;
+pub(super) fn checkout(cache: &Path, owner: &str, name: &str, token: &str, want: Want<'_>, kind: &str) -> anyhow::Result<(PathBuf, Moved)> {
+    want.check()?;
+    let moved = on_slot(cache, &format!("https://github.com/{owner}/{name}.git"), token, want, kind, root_only)?;
     Ok((cache.join("src"), moved))
 }
 
@@ -51,21 +67,22 @@ pub(super) fn checkout(cache: &Path, owner: &str, name: &str, token: &str, commi
 /// machine stopped at the wrong moment can leave it without its configuration, or with an empty index, which git refuses at
 /// every later checkout too. The new one takes its place only when it has the commit, so that a network that is down costs
 /// the slot nothing, and the work tree starts empty: with no index, git can't say what is in the old one.
-fn on_slot(cache: &Path, url: &str, token: &str, commit: &str, kind: &str, trusted: impl Fn(&Path) -> bool) -> anyhow::Result<Moved> {
+fn on_slot(cache: &Path, url: &str, token: &str, want: Want<'_>, kind: &str, trusted: impl Fn(&Path) -> bool) -> anyhow::Result<Moved> {
     let (git_dir, src, new) = (cache.join("git"), cache.join("src"), cache.join("git.new"));
     // Left by a machine that was stopped in the middle of the fetch below. Nothing else would ever free its room.
     if let Err(e) = remove(&new) {
         tracing::warn!(error = %format!("{e:#}"), "what an earlier checkout left stays on the slot's volume");
     }
     if trusted(&git_dir) {
-        let moved = make_root_only(&git_dir).and_then(|()| move_to(&git_dir, &src, token, commit, kind));
+        let moved = make_root_only(&git_dir).and_then(|()| move_to(&git_dir, &src, token, want, kind));
         let Err(e) = moved else { return moved };
         tracing::warn!(error = %format!("{e:#}"), "the slot's checkout failed: once more with a new repository");
     }
     remove(&new)?;
     make_root_only(&new)?;
-    let fetched = new_repository(&new, url, token)
-        .and_then(|()| Git { dir: &new, work: None, token }.fetch(&["fetch", "-q", "--no-tags", "--filter=blob:none", "origin", commit]));
+    let fetched = new_repository(&new, url, token).and_then(|()| {
+        Git { dir: &new, work: None, token }.fetch(&["fetch", "-q", "--no-tags", "--filter=blob:none", "origin", want.commit])
+    });
     if let Err(e) = fetched {
         let _ = remove(&new);
         return Err(e);
@@ -73,7 +90,7 @@ fn on_slot(cache: &Path, url: &str, token: &str, commit: &str, kind: &str, trust
     remove(&src)?;
     remove(&git_dir)?;
     std::fs::rename(&new, &git_dir).with_context(|| format!("moving the new repository to {}", git_dir.display()))?;
-    move_to(&git_dir, &src, token, commit, kind)
+    move_to(&git_dir, &src, token, want, kind)
 }
 
 /// Makes the slot's repository in `git_dir`: partial, its blobs fetched from `url` as a checkout needs them.
@@ -96,7 +113,10 @@ fn new_repository(git_dir: &Path, url: &str, token: &str) -> anyhow::Result<()> 
 /// Moves `src` to `commit`, and records the job in `git_dir` ([`slot::record`]). A file whose content is the same in the
 /// commit `src` was at keeps its modification time, whosever commit that was. One that differs gets a new time, also when
 /// the checkout goes back to an earlier commit: its old time would have cargo take for fresh what was built in between.
-fn move_to(git_dir: &Path, src: &Path, token: &str, commit: &str, kind: &str) -> anyhow::Result<Moved> {
+///
+/// The files are compared with the commit's tree afterwards ([`tree`]).
+fn move_to(git_dir: &Path, src: &Path, token: &str, want: Want<'_>, kind: &str) -> anyhow::Result<Moved> {
+    let commit = want.commit;
     // The work tree is the job's: a link in its place would have root write elsewhere.
     if std::fs::symlink_metadata(src).is_ok_and(|m| !m.is_dir()) {
         remove(src)?;
@@ -120,11 +140,16 @@ fn move_to(git_dir: &Path, src: &Path, token: &str, commit: &str, kind: &str) ->
         SystemTime::now()
     });
     let began = Instant::now();
+    exact(git_dir)?;
     git.run(&["checkout", "-q", "--force", "--detach", commit])?;
     git.run(&["clean", "-q", "-ffdx"])?;
-    let head = git.output(&["rev-parse", "HEAD"])?;
-    anyhow::ensure!(head.trim() == commit, "the checkout is at {}, not {commit}", head.trim());
     let checked_out = began.elapsed();
+    let began = Instant::now();
+    let known = tree::Known::of(git_dir);
+    // What is known of these files is no more once they are the job's; the hand-over has it written again.
+    tree::Known::forget(git_dir)?;
+    let tree = git.compared(want, &known)?;
+    let compared = began.elapsed();
     let files = git.output(&["ls-files", "-z"])?;
     let rewritten = slot::written_since(src, files.split('\0').filter(|f| !f.is_empty()), since);
     job_git(git_dir, src, commit)?;
@@ -133,8 +158,26 @@ fn move_to(git_dir: &Path, src: &Path, token: &str, commit: &str, kind: &str) ->
         let files = git.differ(&job.commit, commit);
         (job, files)
     };
-    Ok(Moved { last: last.map(far), same: same.map(far), rewritten, fetched, checked_out })
+    Ok(Moved { last: last.map(far), same: same.map(far), rewritten, fetched, checked_out, compared, files: tree })
 }
+
+/// Records the slot's files as they are now, in the job's hands and before its first process ([`tree::Known`]). A failure is
+/// only logged: the next job reads them all.
+pub(super) fn handed(cache: &Path, moved: &Moved) {
+    if let Err(e) = tree::Known::record(&cache.join("git"), &cache.join("src"), &moved.files) {
+        tracing::warn!(error = %format!("{e:#}"), "recording the slot's files");
+    }
+}
+
+/// Has git write every file as the commit has it, byte for byte. Only mek's own git commands read this file.
+fn exact(git_dir: &Path) -> anyhow::Result<()> {
+    let info = git_dir.join("info");
+    std::fs::create_dir_all(&info).with_context(|| format!("making {}", info.display()))?;
+    std::fs::write(info.join("attributes"), EXACT).with_context(|| format!("writing {}", info.join("attributes").display()))
+}
+
+/// The attributes of [`exact`]: git converts nothing.
+pub(in crate::cmd) const EXACT: &str = "* -text -eol -crlf -ident -filter -working-tree-encoding -export-ignore -export-subst\n";
 
 /// Records the slot's job ([`slot::record`]). A failure is only logged: the checkout is good without it.
 fn note(git_dir: &Path, commit: &str, kind: &str, ended: bool) {
@@ -162,7 +205,7 @@ pub(super) fn ended(cache: &Path, commit: &str, kind: &str) {
 
 /// Puts commit `commit` of `owner/name` in `dir` with a `.git` of its own, for a job on a machine with no slot's
 /// checkout: `git fetch --depth=1` of the commit, then a checkout. Runs as root, with the network, before the job's own
-/// commands, and answers `dir`.
+/// commands.
 ///
 /// Every object of the commit is in `.git` (a shallow fetch with its blobs, not a partial one: a partial clone
 /// fetches blobs lazily, which a job with no network can't), so `git status`, `diff`, `ls-files`, `archive HEAD` and
@@ -170,13 +213,17 @@ pub(super) fn ended(cache: &Path, commit: &str, kind: &str) {
 /// environment for the fetch, never in its arguments or a file, and the URL is an argument, not a configured remote.
 /// Measured on simee at efcc966 (2026-12-20, a cloud VM in Oregon, not a Fly region): the fetch took 3.7 s and the
 /// checkout 1.4 s, 64 MB, against 4.8 s and 1.8 s for the tarball (docs/machines.md, "Git on every machine").
-pub(super) fn git_source(dir: &Path, owner: &str, name: &str, token: &str, commit: &str) -> anyhow::Result<PathBuf> {
-    fetch_git(dir, &format!("https://github.com/{owner}/{name}.git"), token, commit)
+///
+/// Its files are the commit's, byte for byte ([`exact`]), or the error is [`tree::NotTheCommits`]. What the comparison took
+/// is the answer.
+pub(super) fn git_source(dir: &Path, owner: &str, name: &str, token: &str, want: Want<'_>) -> anyhow::Result<Duration> {
+    fetch_git(dir, &format!("https://github.com/{owner}/{name}.git"), token, want)
 }
 
 /// [`git_source`] from `url`.
-fn fetch_git(dir: &Path, url: &str, token: &str, commit: &str) -> anyhow::Result<PathBuf> {
-    anyhow::ensure!(commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()), "not a commit: {commit:?}");
+fn fetch_git(dir: &Path, url: &str, token: &str, want: Want<'_>) -> anyhow::Result<Duration> {
+    want.check()?;
+    let commit = want.commit;
     anyhow::ensure!(!dir.join(".git").exists(), "{} has a .git already", dir.display());
     std::fs::create_dir_all(dir).with_context(|| format!("making {}", dir.display()))?;
     anyhow::ensure!(std::fs::read_dir(dir)?.next().is_none(), "{} isn't empty", dir.display());
@@ -190,10 +237,14 @@ fn fetch_git(dir: &Path, url: &str, token: &str, commit: &str) -> anyhow::Result
         git.run(&["config", key, value])?;
     }
     git.fetch(&["fetch", "-q", "--no-tags", "--depth=1", url, commit])?;
+    exact(&dot)?;
     git.run(&["checkout", "-q", "--force", "--detach", commit])?;
-    let head = git.output(&["rev-parse", "HEAD"])?;
-    anyhow::ensure!(head.trim() == commit, "the checkout is at {}, not {commit}", head.trim());
-    Ok(dir.to_path_buf())
+    let began = Instant::now();
+    git.compared(want, &tree::Known::default())?;
+    let compared = began.elapsed();
+    // The job's own git reads the repository's attributes, as in a clone (`git check-attr`, `git archive`).
+    remove(&dot.join("info/attributes"))?;
+    Ok(compared)
 }
 
 /// Makes `<src>/.git` for the job: `HEAD` at `commit`, the checkout's index, and the objects of `git_dir` borrowed
@@ -304,6 +355,19 @@ impl Git<'_> {
         }
     }
 
+    /// The commit's files, once the work tree has them and nothing else ([`tree::put_right`]).
+    fn compared(&self, want: Want<'_>, known: &tree::Known) -> anyhow::Result<tree::Listing> {
+        let src = self.work.context("a repository with no work tree")?;
+        let commit = want.commit;
+        let head = self.output(&["rev-parse", "HEAD", "HEAD^{tree}"])?;
+        let (head, id) = head.trim().split_once('\n').context("git named no tree")?;
+        anyhow::ensure!(head == commit, "the checkout is at {head}, not {commit}");
+        let args = ["ls-tree", "-r", "-z", "--full-tree", id];
+        let files = tree::commits(&Self::bytes(self.command(&args), &args)?, id, want.tree)?;
+        tree::put_right(src, &files, known, || self.run(&["checkout", "-q", "--force", "--detach", commit]))?;
+        Ok(files)
+    }
+
     /// How many files differ between two commits, from their trees alone; `None` when one isn't here, which is no reason to
     /// fetch it, or when it takes longer than [`DIFF_LIMIT`].
     fn differ(&self, from: &str, to: &str) -> Option<u32> {
@@ -318,10 +382,14 @@ impl Git<'_> {
         Self::said(self.command(args), args)
     }
 
-    fn said(mut command: Command, args: &[&str]) -> anyhow::Result<String> {
+    fn said(command: Command, args: &[&str]) -> anyhow::Result<String> {
+        Self::bytes(command, args).map(|out| String::from_utf8_lossy(&out).into_owned())
+    }
+
+    fn bytes(mut command: Command, args: &[&str]) -> anyhow::Result<Vec<u8>> {
         let out = command.output().context("starting git")?;
         anyhow::ensure!(out.status.success(), "git {} failed: {}", args[0], String::from_utf8_lossy(&out.stderr).trim());
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        Ok(out.stdout)
     }
 }
 
@@ -384,6 +452,10 @@ fn remove(path: &Path) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn at(commit: &str) -> Want<'_> {
+        Want { commit, tree: None }
+    }
 
     #[test]
     fn a_github_tarball_url_names_its_repository() {
@@ -496,7 +568,7 @@ mod tests {
         let commit = git(&["rev-parse", "HEAD"]);
         let url = format!("file://{}", origin.display());
         let token = "not-a-real-token-for-tests";
-        assert_eq!(fetch_git(&dir, &url, token, &commit).expect("fetched"), dir);
+        assert!(fetch_git(&dir, &url, token, at(&commit)).is_ok());
 
         // Offline: the repository it came from is gone, and nothing was left to ask for a blob.
         std::fs::remove_dir_all(&origin).expect("origin gone");
@@ -560,7 +632,7 @@ mod tests {
         let time = |name: &str| std::fs::metadata(src.join(name)).expect("there").modified().expect("a time");
         let times = || ["same.rs", "one.rs", "two.rs"].map(time);
         let to = |commit: &str, kind: &str| {
-            let moved = move_to(&git_dir, &src, "t", commit, kind).expect("moved");
+            let moved = move_to(&git_dir, &src, "t", at(commit), kind).expect("moved");
             let job = |at: Option<slot::Distance>| at.map(|(job, files)| (job.commit, job.ended, files));
             // The hand-over to `job` gives each file a new ctime, and its command leaves files of its own.
             for name in ["same.rs", "one.rs", "two.rs"] {
@@ -613,7 +685,7 @@ mod tests {
         let commit = git(&["rev-parse", "HEAD"]);
         let url = format!("file://{}", origin.display());
         let (git_dir, src) = (cache.join("git"), cache.join("src"));
-        let to = |url: &str, commit: &str| on_slot(&cache, url, "t", commit, "test/1", Path::is_dir);
+        let to = |url: &str, commit: &str| on_slot(&cache, url, "t", at(commit), "test/1", Path::is_dir);
         let good = || {
             assert_eq!(std::fs::read_to_string(src.join("a.rs")).expect("there"), "a");
             assert!(!src.join("left.rs").exists() && !cache.join("git.new").exists());
@@ -648,6 +720,120 @@ mod tests {
         good();
     }
 
+    /// A repository with a file of each kind: its commit, and that commit's tree.
+    #[cfg(unix)]
+    fn of_every_kind(origin: &Path, home: &Path) -> (String, String) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::create_dir_all(origin.join("a/b")).expect("origin");
+        let git = |args: &[&str]| git_out(origin, home, args);
+        git(&["init", "-q"]);
+        for key in ["uploadpack.allowFilter", "uploadpack.allowAnySHA1InWant"] {
+            git(&["config", key, "true"]);
+        }
+        let attributes = "*.bat text eol=crlf\n*.id ident\n*.u16 working-tree-encoding=UTF-16\n*.big filter=lfs -text\n";
+        let big = "version https://git-lfs.github.com/spec/v1\noid sha256:00\nsize 1\n";
+        let files = [
+            (".gitattributes", attributes),
+            ("a/b/run.sh", "#!/bin/sh\n"),
+            ("a.bat", "one\ntwo\n"),
+            ("a.id", "$Id$\n"),
+            ("a.u16", "text\n"),
+            ("a.big", big),
+            ("a-0", ""),
+            ("a0", "as it is\r\n"),
+        ];
+        for (name, text) in files {
+            std::fs::write(origin.join(name), text).expect("a file");
+        }
+        std::fs::set_permissions(origin.join("a/b/run.sh"), std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        std::os::unix::fs::symlink("b/run.sh", origin.join("a/link")).expect("a link");
+        std::os::unix::fs::symlink("nowhere", origin.join("dangling")).expect("a link");
+        // Committed as the files are.
+        std::fs::write(origin.join(".git/info/attributes"), EXACT).expect("attributes");
+        git(&["add", "."]);
+        git(&["update-index", "--add", "--cacheinfo", &format!("160000,{},module", "1".repeat(40))]);
+        git(&["commit", "-qm", "one"]);
+        (git(&["rev-parse", "HEAD"]), git(&["rev-parse", "HEAD^{tree}"]))
+    }
+
+    /// What each kind of repository gets: the bytes that are committed, LF where a checkout would have CRLF, and a pointer
+    /// for a file of LFS. A submodule is an empty directory.
+    #[test]
+    #[cfg(unix)]
+    fn a_fetched_source_has_the_commits_bytes() {
+        let scratch = mek_testkit::Scratch::new("git-source-exact");
+        let (origin, dir) = (scratch.path().join("origin"), scratch.path().join("src"));
+        let (commit, tree) = of_every_kind(&origin, scratch.path());
+        let url = format!("file://{}", origin.display());
+        fetch_git(&dir, &url, "t", Want { commit: &commit, tree: Some(&tree) }).expect("fetched");
+        let text = |name: &str| std::fs::read_to_string(dir.join(name)).expect("there");
+        assert_eq!((text("a.bat"), text("a.id"), text("a.u16")), ("one\ntwo\n".into(), "$Id$\n".into(), "text\n".into()));
+        assert_eq!(text("a0"), "as it is\r\n");
+        assert!(text("a.big").starts_with("version https://git-lfs") && text("a/link") == "#!/bin/sh\n");
+        assert_eq!(std::fs::read_dir(dir.join("module")).expect("an empty directory").count(), 0);
+        // The job's git reads the repository's attributes, not mek's, and finds nothing changed.
+        let job = |args: &[&str]| git_out(&dir, scratch.path(), args);
+        assert!(job(&["check-attr", "eol", "a.bat"]).ends_with("eol: crlf"));
+        assert_eq!(job(&["status", "--porcelain"]), "");
+
+        let other = scratch.path().join("other");
+        let wrong = Want { commit: &commit, tree: Some("0000000000000000000000000000000000000001") };
+        assert!(format!("{:#}", fetch_git(&other, &url, "t", wrong).expect_err("another tree")).contains("mek asked for"));
+    }
+
+    /// A slot's files are compared with the commit's tree for each job, and those that differ are written again.
+    #[test]
+    #[cfg(unix)]
+    fn a_slots_files_are_compared_with_the_commits() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let scratch = mek_testkit::Scratch::new("slot-compared");
+        let (origin, cache) = (scratch.path().join("origin"), scratch.path().join("cache"));
+        std::fs::create_dir_all(&cache).expect("cache");
+        let (commit, tree) = of_every_kind(&origin, scratch.path());
+        let (url, src) = (format!("file://{}", origin.display()), cache.join("src"));
+        let to = || {
+            let want = Want { commit: &commit, tree: Some(&tree) };
+            let moved = on_slot(&cache, &url, "t", want, "test/1", Path::is_dir).expect("moved");
+            handed(&cache, &moved);
+            moved.rewritten
+        };
+        let same = || {
+            let listing = git_in(&origin, scratch.path(), &["ls-tree", "-r", "-z", "--full-tree", &tree]).stdout;
+            tree::check(&src, &listing, &tree).map_err(|e| e.to_string())
+        };
+        assert_eq!((to(), same()), (10, Ok(())), "a new slot");
+        assert_eq!((to(), same()), (0, Ok(())), "nothing to do");
+
+        let at = src.join("a0");
+        let time = std::fs::metadata(&at).and_then(|m| m.modified()).expect("its time");
+        std::fs::write(&at, "as it was\r\n").expect("the same size");
+        std::fs::File::options().write(true).open(&at).and_then(|f| f.set_modified(time)).expect("its time set back");
+        assert_eq!(
+            git_out(&src, scratch.path(), &["-c", "core.checkStat=minimal", "-c", "core.trustctime=false", "diff", "--name-only"]),
+            ""
+        );
+        assert!(same().is_err());
+        assert_eq!((to(), same()), (1, Ok(())), "only that file is written again");
+
+        // A mode, a file gone, one more, links for a file and for a directory, a directory for a file, and a pipe.
+        std::fs::set_permissions(src.join("a/b/run.sh"), std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        std::fs::remove_file(src.join("a-0")).expect("gone");
+        std::fs::write(src.join("module/x"), "x").expect("more");
+        for (name, to) in [("a.id", "a0"), ("dangling", "a0")] {
+            std::fs::remove_file(src.join(name)).expect("gone");
+            std::os::unix::fs::symlink(to, src.join(name)).expect("a link");
+        }
+        std::fs::remove_file(src.join("a.bat")).expect("gone");
+        std::fs::create_dir_all(src.join("a.bat/x")).expect("a directory");
+        assert!(git_in(&src, scratch.path(), &["init", "-q", "nested"]).status.success());
+        assert_eq!((to() > 0, same()), (true, Ok(())));
+
+        std::fs::rename(src.join("a"), scratch.path().join("elsewhere")).expect("moved");
+        std::os::unix::fs::symlink(scratch.path().join("elsewhere"), src.join("a")).expect("a link");
+        assert_eq!((to() > 0, same()), (true, Ok(())));
+        assert!(scratch.path().join("elsewhere/b/run.sh").exists(), "what a link points to isn't touched");
+    }
+
     #[test]
     #[cfg(unix)]
     #[expect(clippy::disallowed_methods, reason = "a child that is killed when its time is up")]
@@ -667,21 +853,21 @@ mod tests {
         let commit = "a".repeat(40);
         let dir = scratch.path().join("src");
         let missing = format!("file://{}", scratch.path().join("nowhere").display());
-        let why = format!("{:#}", fetch_git(&dir, &missing, "t", &commit).expect_err("no such repository"));
+        let why = format!("{:#}", fetch_git(&dir, &missing, "t", at(&commit)).expect_err("no such repository"));
         assert!(why.contains("git fetch failed"), "{why}");
-        assert!(fetch_git(&dir, &missing, "t", &commit).is_err(), "a .git left by the failure is no source to reuse");
+        assert!(fetch_git(&dir, &missing, "t", at(&commit)).is_err(), "a .git left by the failure is no source to reuse");
         let full = scratch.path().join("full");
         std::fs::create_dir_all(&full).expect("full");
         std::fs::write(full.join("a"), "a").expect("a");
-        assert!(format!("{:#}", fetch_git(&full, &missing, "t", &commit).expect_err("not empty")).contains("isn't empty"));
-        assert!(fetch_git(&full, &missing, "t", "HEAD").is_err(), "a full commit id only");
+        assert!(format!("{:#}", fetch_git(&full, &missing, "t", at(&commit)).expect_err("not empty")).contains("isn't empty"));
+        assert!(fetch_git(&full, &missing, "t", at("HEAD")).is_err(), "a full commit id only");
     }
 
     #[test]
     fn a_checkout_wants_a_full_commit_id() {
         // Refused before anything is read or written.
         let scratch = Path::new("/nonexistent");
-        assert!(checkout(scratch, "o", "r", "t", "HEAD", "test/1").is_err());
-        assert!(checkout(scratch, "o", "r", "t", "abc", "test/1").is_err());
+        assert!(checkout(scratch, "o", "r", "t", at("HEAD"), "test/1").is_err());
+        assert!(checkout(scratch, "o", "r", "t", at("abc"), "test/1").is_err());
     }
 }
