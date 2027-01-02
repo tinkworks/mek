@@ -9,7 +9,7 @@ use anyhow::Context as _;
 
 /// Each crate file's name and the SHA-256 that `lock`, a `Cargo.lock`, gives it. Two registries may each have one.
 fn named(lock: &str) -> anyhow::Result<BTreeMap<String, BTreeSet<String>>> {
-    // Without the parser's words, which have a line of the file: it can be a link to this program's environment.
+    // Without the parser's words: they quote the file.
     let lock: toml::Table = lock.parse().map_err(|_| anyhow::anyhow!("Cargo.lock isn't TOML"))?;
     let mut named: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for package in lock.get("package").and_then(toml::Value::as_array).into_iter().flatten() {

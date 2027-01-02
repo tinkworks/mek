@@ -651,11 +651,11 @@ be bad ([#704](https://github.com/tinkworks/mek/issues/704)). Off unless `MEK_MU
 repository ([hosting.md](hosting.md)). Then a job on a clean machine fetches its crates there (`apps/mek/src/cmd/job/muztazh.rs`), before
 `prepare`, whose own `cargo fetch` finds them all.
 
-**Never** for a fork's change, and never on a warm slot: an earlier job could have changed cargo or its home there, and cargo has the
-token in its environment. Nor for what fetches more than the crates of the job's own workspace (`sets` with another
+**Never** for a fork's change, and never on a warm slot, where an earlier job could have
+changed cargo or its home. Nor for what fetches more than the crates of the job's own workspace (`sets` with another
 `workspace`, the checks of a `together`) or without a source of its own workspace, `check({ locked: true })`: those go to crates.io as before.
 
-What each rule is for: the repository may be hostile, and a token reads every crate muztazh has for 15 minutes.
+What each rule is for: a token reads every crate muztazh has for 15 minutes, and the repository isn't trusted with it.
 
 - **mek's server asks** for the token when it starts the machine, with its own secret, and gives it to the machine once (`POST
   /machine/jobs/{id}/crates-token`). The spec says only that there is one.
@@ -664,9 +664,7 @@ What each rule is for: the repository may be hostile, and a token reads every cr
   is empty and the job's user can't write there, so cargo reads no configuration of the repository's and rustup no toolchain file.
   `mek job` reads the toolchain file, and names the toolchain. One with a `path` fails the job. The source, its
   index and the credential provider come by `--config`, the token by cargo's variable for it. None of the spec's variables is set.
-- **The log** never has the token. Cargo prints a line of a manifest, a lockfile or a git dependency's manifest that it can't read, and one that
-  is a link to `/proc/self/environ` is the token's line. Cargo also cuts long lines. So of all that it prints, a line ends where `mzj_`
-  begins, or 8 characters in a row of the token's secret part.
+- **The log** never has the token: of all that cargo prints, a line ends where `mzj_` or a part of the token's secret begins.
 - **Afterwards** `CARGO_HOME/config.toml` names the source and its index, without a token, so that the job's commands look for the
   crates where they are. A repository whose own `.cargo/config.toml` replaces crates.io wins over that.
 

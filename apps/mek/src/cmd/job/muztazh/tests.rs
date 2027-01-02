@@ -219,12 +219,12 @@ async fn a_restored_address_gets_no_token() {
     assert!(lock(&other.muztazh.asked).is_empty(), "{:?}", lock(&other.muztazh.asked));
 }
 
-/// A manifest that is a link to the process's environment: cargo prints a line of it, cut where it is too long.
+/// What cargo prints of a manifest or a lockfile that it can't read goes through the mask too.
 #[cfg(unix)]
 #[tokio::test]
-async fn a_manifest_that_links_to_the_environment_shows_no_token() {
+async fn a_manifest_that_cargo_cant_read_shows_no_token() {
     for linked in ["Cargo.toml", "Cargo.lock"] {
-        let world = world("muztazh-environ").await;
+        let world = world("muztazh-unreadable").await;
         let environ = if cfg!(target_os = "linux") {
             PathBuf::from("/proc/self/environ")
         } else {
@@ -310,10 +310,7 @@ async fn a_token_that_isnt_good_is_a_setup_error_and_falls_back() {
 #[tokio::test]
 async fn without_a_token_the_job_does_as_mek_says() {
     let down = |setup| Some(Answer::Down { why: "no answer".to_owned(), setup });
-    for (given, says) in [
-        (down(false), "MUZTAZH IS DOWN: no answer"),
-        (down(true), "MUZTAZH ISN'T SET UP RIGHT"),
-    ] {
+    for (given, says) in [(down(false), "MUZTAZH IS DOWN: no answer"), (down(true), "MUZTAZH ISN'T SET UP RIGHT")] {
         let world = world("muztazh-no-token").await;
         *lock(&world.muztazh.given) = given;
         let (through, done, log) = world.fetch(env!("CARGO")).await;

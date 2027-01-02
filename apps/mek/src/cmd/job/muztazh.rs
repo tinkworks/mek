@@ -1,13 +1,12 @@
 //! A job's crates through muztazh (`mek_machines::muztazh`, docs/machines.md, "Crates through muztazh"): a `cargo fetch` of
 //! its own before `prepare`, which then finds every crate there.
 //!
-//! cargo has the token in its environment, and the repository may be hostile. So:
+//! cargo has the token, and the repository isn't trusted with it. So:
 //!
 //! - Only on a clean machine, where no earlier job could write to cargo or its home ([`not_here`]).
 //! - Before anything of the repository's ran, in an empty folder that the job can't write to ([`Cargo::new`]): cargo reads no
 //!   configuration of the repository's there, nor rustup its toolchain file. mek reads that one, and names the toolchain.
-//! - All that cargo prints goes through [`Mask`] before it is logged, kept or judged: a manifest that is a link to
-//!   `/proc/self/environ` makes cargo print its environment.
+//! - All that cargo prints goes through [`Mask`] before it is logged, kept or judged.
 //! - Whether crates.io may stand in is what muztazh answers mek ([`Cargo::judge`]), not what cargo prints.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -212,7 +211,7 @@ struct Toolchain {
 }
 
 /// The toolchain the nearest toolchain file names, from `dir`, a job's `workspace`, up to its source's root; `None` without
-/// one, for the image's own. No error has a word of the file: as this program's user, a link could lead to its secrets.
+/// one, for the image's own. No error has a word of the file.
 fn toolchain(dir: &Path, workspace: &str) -> anyhow::Result<Option<Toolchain>> {
     let up = Path::new(workspace).components().count();
     let root = dir.ancestors().nth(up).context("the workspace isn't in the source")?;
@@ -567,7 +566,7 @@ fn addresses(said: &str, base: &str) -> Vec<String> {
 /// How much of a token's secret part a line may have without being masked.
 const PIECE: usize = 8;
 
-/// Takes a token out of lines. cargo cuts a long line, at either end, so it isn't enough to look for the whole token.
+/// Takes a token, or a part of one, out of lines.
 struct Mask {
     /// Every [`PIECE`] bytes of the token's secret part.
     pieces: BTreeSet<Vec<u8>>,
