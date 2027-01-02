@@ -1,18 +1,28 @@
-//! Postgres [`Store`], over `mek-db`'s pool (migrations `000041_issues` and `000055_issue_home`). An import moves its
+//! Postgres [`Store`], over `mek-db`'s pool (migrations `000041_issues`, `000055_issue_home` and `000056_issue_own`). An import moves its
 //! repository's row of `mek_issue_sync` from where it asked, and writes its issues in the same transaction: of two at
 //! once, the second waits for that row, finds it moved and writes nothing. An import and a change of
 //! `follows_github` take the repository's advisory lock first, so no import writes after a repository stopped.
+//!
+//! A change of mek's own fields takes that lock too, and writes the issue, the fields it replaced, the links mek set
+//! and the action log's entry in one transaction. The blockers are kept twice for one release: in `own`, which the
+//! version before reads, and in `mek_issue_link`, which this one reads.
 
-use crate::{Ask, Cursor, Entry, MAX_PAGE, Own, Page, Scope, Store, StoreError, Synced};
+use crate::{
+    Ask, Cursor, Entry, MAX_PAGE, Own, Page, Scope, Store, StoreError, Synced, Written, changed, logged, replaced, replaced_by, target,
+};
 use mek_core::cache::BoxFut;
+use mek_core::clock::SharedClock;
 use mek_db::pg::Pool;
-use mek_db::pg::tokio_postgres::{GenericClient, Row, Transaction};
+use mek_db::pg::tokio_postgres::{GenericClient, IsolationLevel, Row, Transaction};
+use mek_settings::action::{self, Action, Principal};
+use std::collections::BTreeMap;
 
 /// The first key of the advisory lock a repository's writes hold, apart from the other crates'.
 const LOCK: i32 = 1_505_733_268;
 
 pub struct PgStore {
     pool: Pool,
+    clock: SharedClock,
 }
 
 fn store(e: impl std::fmt::Display) -> StoreError {
@@ -48,9 +58,82 @@ fn entry(row: &Row) -> Result<Entry, StoreError> {
     })
 }
 
+/// Reads the blockers of `entries` from the links mek set: read after the issues, so a revision is never newer than
+/// its blockers, and a write with it is refused rather than losing one.
+async fn linked(client: &impl GenericClient, owner: &str, name: &str, entries: &mut [Entry]) -> Result<(), StoreError> {
+    let numbers = entries.iter().map(|e| big(e.issue.number)).collect::<Result<Vec<_>, _>>()?;
+    let (Some(low), Some(high)) = (numbers.iter().min(), numbers.iter().max()) else { return Ok(()) };
+    let sql = "SELECT number, other_repository, other_number FROM mek_issue_link \
+               WHERE tenant = $1 AND repository = $2 AND series = 'gh' AND number >= $3 AND number <= $4 \
+               AND kind = 'blocked_by' AND set_by = 'mek' ORDER BY number, position";
+    let rows = client.query(sql, &[&owner, &name, low, high]).await.map_err(store)?;
+    let mut blockers: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+    for row in &rows {
+        let count = |column: &str| u64::try_from(row.get::<_, i64>(column)).map_err(store);
+        let (other, number): (String, _) = (row.get("other_repository"), count("other_number")?);
+        let text = if other == name { format!("#{number}") } else { format!("{owner}/{other}#{number}") };
+        blockers.entry(count("number")?).or_default().push(text);
+    }
+    for entry in entries {
+        entry.own.blocked_by = blockers.remove(&entry.issue.number).unwrap_or_default();
+    }
+    Ok(())
+}
+
+/// The fields of an issue and their revision, inside the caller's transaction.
+async fn fields(tx: &Transaction<'_>, owner: &str, name: &str, number: i64) -> Result<(String, u64), StoreError> {
+    let sql = "SELECT own, own_revision FROM mek_issue WHERE tenant = $1 AND repository = $2 AND number = $3";
+    let row = tx.query_opt(sql, &[&owner, &name, &number]).await.map_err(store)?.ok_or(StoreError::Missing)?;
+    Ok((row.get("own"), u64::try_from(row.get::<_, i64>("own_revision")).map_err(store)?))
+}
+
+/// Replaces the fields `was` at `revision` with `own`, keeping `was`, inside the caller's transaction; the new
+/// revision.
+async fn replace(
+    tx: &Transaction<'_>,
+    (owner, name, number): (&str, &str, i64),
+    (was, revision): (&str, u64),
+    own: &Own,
+) -> Result<u64, StoreError> {
+    let next = revision.checked_add(1).ok_or(StoreError::Moved)?;
+    tx.execute(
+        "INSERT INTO mek_issue_own_history (tenant, repository, series, number, revision, own) \
+         VALUES ($1, $2, 'gh', $3, $4, $5)",
+        &[&owner, &name, &number, &big(revision)?, &was],
+    )
+    .await
+    .map_err(store)?;
+    let text = serde_json::to_string(own).map_err(store)?;
+    tx.execute(
+        "UPDATE mek_issue SET own = $4, own_revision = $5 WHERE tenant = $1 AND repository = $2 AND number = $3",
+        &[&owner, &name, &number, &text, &big(next)?],
+    )
+    .await
+    .map_err(store)?;
+    tx.execute(
+        "DELETE FROM mek_issue_link WHERE tenant = $1 AND repository = $2 AND series = 'gh' AND number = $3 \
+         AND kind = 'blocked_by' AND set_by = 'mek'",
+        &[&owner, &name, &number],
+    )
+    .await
+    .map_err(store)?;
+    for (position, (other, other_number)) in (0_i32..).zip(own.links(name)) {
+        tx.execute(
+            "INSERT INTO mek_issue_link \
+             (tenant, repository, series, number, kind, set_by, other_repository, other_series, other_number, position) \
+             VALUES ($1, $2, 'gh', $3, 'blocked_by', 'mek', $4, 'gh', $5, $6)",
+            &[&owner, &name, &number, &other, &big(other_number)?, &position],
+        )
+        .await
+        .map_err(store)?;
+    }
+    Ok(next)
+}
+
 impl PgStore {
-    pub fn new(pool: Pool) -> Self {
-        PgStore { pool }
+    /// `clock` stamps the action log's entries.
+    pub fn new(pool: Pool, clock: SharedClock) -> Self {
+        PgStore { pool, clock }
     }
 }
 
@@ -167,7 +250,9 @@ impl Store for PgStore {
             );
             let client = self.pool.get().await.map_err(store)?;
             let rows = client.query(&sql, &[&owner, &name, &before, &limit]).await.map_err(store)?;
-            rows.iter().map(entry).collect()
+            let mut entries = rows.iter().map(entry).collect::<Result<Vec<_>, _>>()?;
+            linked(&**client, owner, name, &mut entries).await?;
+            Ok(entries)
         })
     }
 
@@ -177,32 +262,65 @@ impl Store for PgStore {
             let Ok(number) = i64::try_from(number) else { return Ok(None) };
             let client = self.pool.get().await.map_err(store)?;
             let sql = "SELECT github, own, own_revision FROM mek_issue WHERE tenant = $1 AND repository = $2 AND number = $3";
-            client.query_opt(sql, &[&owner, &name, &number]).await.map_err(store)?.as_ref().map(entry).transpose()
+            let row = client.query_opt(sql, &[&owner, &name, &number]).await.map_err(store)?;
+            let Some(mut found) = row.as_ref().map(entry).transpose()? else { return Ok(None) };
+            linked(&**client, owner, name, std::slice::from_mut(&mut found)).await?;
+            Ok(Some(found))
         })
     }
 
-    fn set_own<'a>(&'a self, scope: &'a Scope, number: u64, revision: u64, own: &'a Own) -> BoxFut<'a, Result<u64, StoreError>> {
+    fn set_own<'a>(
+        &'a self,
+        scope: &'a Scope,
+        number: u64,
+        revision: u64,
+        own: &'a Own,
+        who: &'a Principal,
+    ) -> BoxFut<'a, Result<Written, StoreError>> {
         Box::pin(async move {
-            own.check()?;
+            let own = own.kept(scope, number)?;
             let (owner, name) = names(scope)?;
-            let Ok(number) = i64::try_from(number) else { return Err(StoreError::Missing) };
-            let Ok(revision) = i64::try_from(revision) else { return Err(StoreError::Moved) };
-            let own = serde_json::to_string(own).map_err(store)?;
-            let client = self.pool.get().await.map_err(store)?;
-            let changed = client
-                .query_opt(
-                    "UPDATE mek_issue SET own = $5, own_revision = own_revision + 1 \
-                     WHERE tenant = $1 AND repository = $2 AND number = $3 AND own_revision = $4 RETURNING own_revision",
-                    &[&owner, &name, &number, &revision, &own],
-                )
-                .await
-                .map_err(store)?;
-            if let Some(row) = changed {
-                return u64::try_from(row.get::<_, i64>(0)).map_err(store);
+            let Ok(key) = i64::try_from(number) else { return Err(StoreError::Missing) };
+            let mut client = self.pool.get().await.map_err(store)?;
+            let tx = client.build_transaction().isolation_level(IsolationLevel::ReadCommitted).start().await.map_err(store)?;
+            hold(&tx, scope).await?;
+            let (was, now) = fields(&tx, owner, name, key).await?;
+            if now != revision {
+                return Err(StoreError::Moved);
             }
-            let sql = "SELECT 1 FROM mek_issue WHERE tenant = $1 AND repository = $2 AND number = $3";
-            let there = client.query_opt(sql, &[&owner, &name, &number]).await.map_err(store)?;
-            Err(if there.is_some() { StoreError::Moved } else { StoreError::Missing })
+            let next = replace(&tx, (owner, name, key), (&was, now), &own).await?;
+            let action = changed(who, scope, number, revision)?;
+            let entry = action::append_issue_in(&*tx, self.clock.as_ref(), &action).await.map_err(logged)?;
+            tx.commit().await.map_err(store)?;
+            Ok(Written { revision: next, entry: entry.id })
+        })
+    }
+
+    fn undo_own<'a>(&'a self, scope: &'a Scope, number: u64, id: u64, who: &'a Principal) -> BoxFut<'a, Result<Written, StoreError>> {
+        Box::pin(async move {
+            let (owner, name) = names(scope)?;
+            let Ok(key) = i64::try_from(number) else { return Err(StoreError::Missing) };
+            if i64::try_from(id).is_err() {
+                return Err(StoreError::NoChange);
+            }
+            let mut client = self.pool.get().await.map_err(store)?;
+            let tx = client.build_transaction().isolation_level(IsolationLevel::ReadCommitted).start().await.map_err(store)?;
+            hold(&tx, scope).await?;
+            let (was, revision) = fields(&tx, owner, name, key).await?;
+            let done = action::get_issue_in(&*tx, id).await.map_err(store)?.ok_or(StoreError::NoChange)?;
+            let before = replaced_by(&done, &target(scope, number)).ok_or(StoreError::NoChange)?;
+            if before.checked_add(1) != Some(revision) {
+                return Err(StoreError::Moved);
+            }
+            let sql = "SELECT own FROM mek_issue_own_history \
+                       WHERE tenant = $1 AND repository = $2 AND series = 'gh' AND number = $3 AND revision = $4";
+            let row = tx.query_opt(sql, &[&owner, &name, &key, &big(before)?]).await.map_err(store)?;
+            let own: Own = serde_json::from_str(row.ok_or(StoreError::NoChange)?.get("own")).map_err(store)?;
+            let next = replace(&tx, (owner, name, key), (&was, revision), &own).await?;
+            let undo = Action::undo(who.clone(), &done, &replaced(revision)).map_err(store)?;
+            let entry = action::append_issue_in(&*tx, self.clock.as_ref(), &undo).await.map_err(logged)?;
+            tx.commit().await.map_err(store)?;
+            Ok(Written { revision: next, entry: entry.id })
         })
     }
 }

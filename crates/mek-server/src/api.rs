@@ -193,6 +193,8 @@ fn write_routes(app: Router<AppState>) -> Router<AppState> {
         .route("/api/app/repositories/{owner}/{repo}/pulls/{number}/merge", post(merge))
         .route("/api/app/repositories/{owner}/{repo}/pulls/{number}/land", post(land))
         .route("/api/app/repositories/{owner}/{repo}/pulls/{number}/state", post(set_state))
+        .route("/api/app/repositories/{owner}/{repo}/issues/{number}/own", post(crate::issues_api::write::set))
+        .route("/api/app/repositories/{owner}/{repo}/issues/{number}/own/{entry}/undo", post(crate::issues_api::write::undo))
 }
 
 /// Adds the account pages and routes: behind Access, and not at all without it, unless they are open.
@@ -329,6 +331,8 @@ fn compression() -> CompressionLayer<impl Predicate> {
 /// - `POST /api/app/repositories/{owner}/{repo}/pulls/{number}/comments`, `/reviews`, `/threads/{comment}/replies`,
 ///   `/line-comments`, `/merge`, `/land` and `/state` do that on GitHub with the person's own token, only for a configured
 ///   repository and only from mek's own page (`act::write`)
+/// - `POST /api/app/repositories/{owner}/{repo}/issues/{number}/own` and `.../own/{entry}/undo` change mek's own
+///   fields of an issue and undo that, in the action log, for the same and never for an agent (`issues_api::write`)
 ///
 /// With Cloudflare Access configured (`MEK_ACCESS_*`), `/`, `/app/`, `/admin/`, `/limits/`, `/runs/` and `/api/app/` answer only a request
 /// carrying an admin's valid Access token, and 403 any other, the Fly address included (`access`). So do the

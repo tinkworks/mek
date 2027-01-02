@@ -9,23 +9,23 @@ use mek_github::fake::{CLIENT_ID, CLIENT_SECRET, FakeGithub, USER};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-pub(super) const ORIGIN: &str = "https://mek.example";
+pub(crate) const ORIGIN: &str = "https://mek.example";
 
-pub(super) struct Served {
-    pub(super) app: Router,
-    pub(super) github: Arc<FakeGithub>,
-    pub(super) clock: Arc<Fake>,
+pub(crate) struct Served {
+    pub(crate) app: Router,
+    pub(crate) github: Arc<FakeGithub>,
+    pub(crate) clock: Arc<Fake>,
 }
 
-pub(super) struct Answer {
-    pub(super) status: StatusCode,
-    pub(super) headers: HeaderMap,
-    pub(super) body: Value,
+pub(crate) struct Answer {
+    pub(crate) status: StatusCode,
+    pub(crate) headers: HeaderMap,
+    pub(crate) body: Value,
 }
 
 impl Answer {
     /// The `name=value` of the cookie set, and the whole `Set-Cookie`.
-    pub(super) fn cookie(&self, name: &str) -> Option<(String, String)> {
+    pub(crate) fn cookie(&self, name: &str) -> Option<(String, String)> {
         self.headers.get_all(header::SET_COOKIE).iter().filter_map(|v| v.to_str().ok()).find_map(|whole| {
             let pair = whole.split(';').next()?;
             (pair.split_once('=')?.0 == name).then(|| (pair.to_owned(), whole.to_owned()))
@@ -33,7 +33,7 @@ impl Answer {
     }
 }
 
-pub(super) fn config(github: &Arc<FakeGithub>, clock: &Arc<Fake>) -> Config {
+pub(crate) fn config(github: &Arc<FakeGithub>, clock: &Arc<Fake>) -> Config {
     let person = Person::new(github.clone(), mek_github::person::API, CLIENT_ID.to_owned(), CLIENT_SECRET.to_owned());
     let act = ActApi::new(person, CLIENT_SECRET, ORIGIN, clock.clone()).expect("an https address");
     Config {
@@ -57,7 +57,7 @@ fn served() -> Served {
 }
 
 /// Sends a request with `access`'s token and the headers given.
-pub(super) async fn send(app: &Router, method: &str, path: &str, access: Option<&str>, headers: &[(&str, &str)], body: &str) -> Answer {
+pub(crate) async fn send(app: &Router, method: &str, path: &str, access: Option<&str>, headers: &[(&str, &str)], body: &str) -> Answer {
     let mut req = Request::builder().method(method).uri(path);
     if let Some(access) = access {
         req = req.header(crate::access::HEADER, access);
@@ -82,7 +82,7 @@ fn of<'a>(url: &'a str, name: &str) -> &'a str {
 }
 
 /// Starts a sign-in: the flow cookie, the `state`, and the code GitHub would send back.
-pub(super) async fn started(served: &Served, access: &str) -> (String, String, String) {
+pub(crate) async fn started(served: &Served, access: &str) -> (String, String, String) {
     let answer = send(&served.app, "GET", wire::GITHUB_SIGN_IN, Some(access), &[], "").await;
     assert_eq!(answer.status, StatusCode::SEE_OTHER);
     let to = answer.headers[header::LOCATION].to_str().expect("a URL").to_owned();
@@ -105,14 +105,14 @@ async fn finish(served: &Served, access: Option<&str>, flow: &str, query: &str) 
 }
 
 /// Signs `access`'s admin in to GitHub: the session cookie.
-pub(super) async fn signed_in(served: &Served, access: &str) -> String {
+pub(crate) async fn signed_in(served: &Served, access: &str) -> String {
     let (flow, state, code) = started(served, access).await;
     let answer = finish(served, Some(access), &flow, &format!("code={code}&state={state}")).await;
     assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.body);
     answer.cookie(SESSION).expect("a session").0
 }
 
-pub(super) fn own_page(cookie: &str) -> [(&str, &str); 4] {
+pub(crate) fn own_page(cookie: &str) -> [(&str, &str); 4] {
     [("cookie", cookie), ("content-type", "application/json"), ("origin", ORIGIN), (wire::ACTION_HEADER, wire::ACTION_HEADER_VALUE)]
 }
 

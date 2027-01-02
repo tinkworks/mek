@@ -3947,8 +3947,8 @@ async fn settings_on_test_backend() {
 /// imports asked at one place, one is kept.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn issues_on_test_backend() {
-    async fn run(store: Arc<dyn mek_issues::Store>) {
-        mek_issues::conformance::run(&*store).await;
+    async fn run(store: Arc<dyn mek_issues::Store>, actions: &dyn mek_settings::action::Store) {
+        mek_issues::conformance::run(&*store, actions).await;
         let here = mek_issues::Scope::repository("acme", "race").expect("a repository");
         let imports: Vec<_> = (1..=8)
             .map(|number| {
@@ -3968,15 +3968,53 @@ async fn issues_on_test_backend() {
         let ask = mek_issues::Ask { limit: 10, ..mek_issues::Ask::default() };
         assert_eq!((kept, store.list(&here, ask).await.expect("list").len()), (1, 1));
     }
-    run(Arc::new(mek_issues::MemStore::new())).await;
+    let clock = Arc::new(mek_core::clock::Fake::at_unix(1_800_000_000));
+    let actions = Arc::new(mek_settings::action::MemStore::new(clock.clone()));
+    run(Arc::new(mek_issues::MemStore::new(actions.clone())), &*actions).await;
     #[cfg(feature = "postgres")]
     {
         let db = test_database().await;
         if let Some(db) = &db {
             test_migrator(Some(db)).up_all().await.expect("migrations");
-            run(Arc::new(mek_issues::PgStore::new(mek_db::pg::pool(db.url(), 8).expect("pool")))).await;
+            let pool = mek_db::pg::pool(db.url(), 8).expect("pool");
+            let actions = mek_settings::action::PgStore::new(pool.clone(), clock.clone());
+            run(Arc::new(mek_issues::PgStore::new(pool.clone(), clock)), &actions).await;
+            issue_links_and_own_are_both_written(&pool).await;
         }
     }
+}
+
+/// For one release the blockers are in `own`, which the version before reads, and in `mek_issue_link`; a link GitHub
+/// set is neither touched by a write of mek's fields nor by an import.
+#[cfg(feature = "postgres")]
+async fn issue_links_and_own_are_both_written(pool: &mek_db::pg::Pool) {
+    use mek_issues::Store as _;
+
+    let clock = Arc::new(mek_core::clock::Fake::at_unix(1_800_000_000));
+    let store = mek_issues::PgStore::new(pool.clone(), clock);
+    let here = mek_issues::Scope::repository("acme", "links").expect("a repository");
+    let issue = mek_issues::Issue { number: 1, state: "open".into(), ..mek_issues::Issue::default() };
+    let page = mek_issues::Page { issues: vec![(issue, 5)], next: mek_issues::Cursor::since(5), complete: true };
+    assert!(store.import(&here, mek_issues::Cursor::default(), &page).await.expect("import"));
+    let client = pool.get().await.expect("a connection");
+    let github = "INSERT INTO mek_issue_link (tenant, repository, series, number, kind, set_by, other_repository, other_series, \
+                  other_number) VALUES ('acme', 'links', 'gh', 1, 'blocked_by', 'github', 'links', 'gh', 7)";
+    client.execute(github, &[]).await.expect("GitHub's link");
+    let who = mek_settings::action::Principal::person(mek_settings::action::Name::new("sam").expect("a name"));
+    let own = mek_issues::Own { blocked_by: vec!["#2".into(), "acme/other#9".into()], ..mek_issues::Own::default() };
+    store.set_own(&here, 1, 0, &own, &who).await.expect("written");
+    assert!(store.import(&here, page.next, &page).await.expect("import"));
+    let row = client.query_one("SELECT own FROM mek_issue WHERE tenant = 'acme' AND repository = 'links'", &[]).await.expect("own");
+    let kept: mek_issues::Own = serde_json::from_str(row.get(0)).expect("the shape the version before reads");
+    assert_eq!(kept, own);
+    let sql = "SELECT set_by, other_repository, other_number FROM mek_issue_link WHERE tenant = 'acme' AND repository = 'links' \
+               ORDER BY set_by, position";
+    let rows = client.query(sql, &[]).await.expect("links");
+    let links: Vec<(String, String, i64)> = rows.iter().map(|r| (r.get(0), r.get(1), r.get(2))).collect();
+    let link = |by: &str, repository: &str, number: i64| (by.to_owned(), repository.to_owned(), number);
+    assert_eq!(links, [link("github", "links", 7), link("mek", "links", 2), link("mek", "other", 9)]);
+    let read = store.one(&here, 1).await.expect("read").expect("kept");
+    assert_eq!(read.own, own, "GitHub's link isn't one of mek's fields");
 }
 
 /// A `grotz` name stored without an owner, by hand or through a migration down and up, is not free for another tenant

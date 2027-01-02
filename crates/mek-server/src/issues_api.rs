@@ -1,6 +1,7 @@
 //! `GET /api/app/repositories/{owner}/{repo}/issues` and `.../issues/{number}`: a configured repository's issues, from
 //! mek's store (`mek_issues`), for the app (`mek_ux::wire`). Behind the same gate as `read_api`: the routes exist only
-//! with Cloudflare Access and the GitHub App, and each handler asks for the admin.
+//! with Cloudflare Access and the GitHub App, and each handler asks for the admin. Writes of mek's own fields are
+//! the module `write`.
 //!
 //! A read first brings the store up to date with GitHub, at most once a minute and for 5 seconds; nothing runs
 //! on a timer, so an idle mek asks neither GitHub nor the database. When GitHub can't be read, what is kept is
@@ -8,6 +9,8 @@
 //!
 //! An issue's text is a stranger's: it is passed on as data, and nothing here acts on it.
 #![deny(clippy::arithmetic_side_effects)]
+
+pub(crate) mod write;
 
 use crate::pulls_api::{number, read, reads, refuse, why};
 use crate::read_api::{SignedIn, no_store};
@@ -214,6 +217,7 @@ mod tests {
     use mek_core::clock::Fake;
     use mek_github::fake::FakeGithub;
     use mek_issues::{Decision, MemStore, Own};
+    use mek_settings::action::{Name, Principal};
     use serde::de::DeserializeOwned;
     use serde_json::{Value, json};
     use tower::ServiceExt;
@@ -233,7 +237,8 @@ mod tests {
         let github = Arc::new(FakeGithub::new(&pem, clock.clone()));
         let settings = FakeGithub::settings(&pem, "https://api.github.com");
         let (receiver, _) = mek_github::start(settings, github.clone(), clock.clone(), mek_client::TokioSleeper);
-        let store = Arc::new(MemStore::new());
+        let actions = Arc::new(mek_settings::action::MemStore::new(clock.clone()));
+        let store = Arc::new(MemStore::new(actions));
         let config = Config {
             access: with_access.then(|| Arc::new(access(Fake::at_unix(NOW)).0)),
             github: with_app.then_some(receiver),
@@ -331,7 +336,8 @@ mod tests {
             route: Some("a person".into()),
             decisions: vec![Decision { question: "Which?".into(), answer: None }],
         };
-        served.store.set_own(&scope, 1, 0, &own).await.expect("mek's fields");
+        let sam = Principal::person(Name::new("sam").expect("a name"));
+        served.store.set_own(&scope, 1, 0, &own, &sam).await.expect("mek's fields");
 
         served.has(1, 9, json!({"title": "renamed", "body": script}));
         let asked = served.github.requests();

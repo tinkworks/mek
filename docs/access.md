@@ -98,6 +98,8 @@ sent to GitHub once with the person's token (wire types in `crates/mek-ux/src/wi
 - A write mek gets no answer to is not sent again: the answer is `outcome_unknown`, within the request's deadline.
 - Merges, closes and reopens are written in the action log, under the person's login, as `pull.merge`,
   `pull.close` and `pull.reopen` (a stack's layer that is moved first, as `pull.retarget`), and with `.unknown` after it when GitHub didn't say. mek can't undo them itself.
+- The same admin may change mek's own fields of an issue ([issues.md](issues.md#who-may-do-what)). That is written in
+  mek's store, not on GitHub, and is in the action log under the same login, as `issue.fields`, with an undo.
 
 | Variable | What | If unset |
 | --- | --- | --- |
