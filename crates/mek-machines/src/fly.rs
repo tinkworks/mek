@@ -159,8 +159,9 @@ const SETTLE_PAUSE: Duration = Duration::from_secs(1);
 const SETTLE_LIMIT: Duration = Duration::from_secs(30);
 /// How long the sweep waits for a machine it stopped: well under the 30 s `mek serve` gives a call to Fly.
 const END_WAIT_SECS: u32 = 20;
-/// How long a prewarm waits for a spare to have pulled the image and stopped: under the same 30 s. Past it the spare is free
-/// all the same, and a job that finds it running takes another machine.
+/// How long a prewarm waits for a spare to have pulled the image and stopped: under the same 30 s. Past it, as when a pull
+/// takes longer, the spare is free all the same. A job that finds one just made still running may wait its share of
+/// [`BUSY_WAIT_SECS`] for it before it takes another machine.
 const PREWARM_WAIT_SECS: u32 = 25;
 
 /// The most spare machines mek keeps: a choice, about three runs of simee's pipeline with no slot free.
@@ -901,9 +902,9 @@ impl<H: Http> FlyProvider<H> {
             return Ok(a);
         }
         let wait = format!("/{id}/wait?state=stopped&timeout={timeout_secs}&instance_id={}", m.instance_id);
-        // No answer to the wait started nothing: the start's 412 stands.
-        match self.call(Method::GET, &wait, None).await {
-            Ok(w) if w.status == 200 => {}
+        // No answer to the wait started nothing: the start's 412 stands. So it does once nobody wants the job.
+        match while_wanted(self.call(Method::GET, &wait, None)).await {
+            Ok(Ok(w)) if w.status == 200 => {}
             _ => return Ok(a),
         }
         self.call(Method::POST, &start, None).await
@@ -923,9 +924,9 @@ impl<H: Http> FlyProvider<H> {
     /// with no snapshots (what it holds is a cache). Refused when Fly's is of another size than the plan's `gb`, which
     /// the reconcile at start replaces ([`FlyProvider::reconcile`]), or when a new one would pass the cap.
     async fn slot_volume(&self, name: &str, gb: u32, size: Size) -> Result<String, ProviderError> {
-        let wanted = slots::volume(name);
+        let named = slots::volume(name);
         let list = self.volumes().await?;
-        if let Some(v) = list.iter().find(|v| v.name == wanted) {
+        if let Some(v) = list.iter().find(|v| v.name == named) {
             if v.size_gb != gb {
                 tracing::warn!(slot = name, volume = %v.id, size_gb = v.size_gb, plan_gb = gb, "the slot's volume isn't the plan's size: no job on it until mek's next start replaces it");
                 // So a job that must have a slot takes another rather than this one again (`Provider::start`).
@@ -951,7 +952,7 @@ impl<H: Http> FlyProvider<H> {
         }
         let compute = guest(size).ok_or_else(|| ProviderError::Refused(format!("no Fly size {}", size.name)))?;
         let body = json!({
-            "name": wanted,
+            "name": named,
             "region": self.template.region,
             "size_gb": gb,
             "encrypted": true,
@@ -959,6 +960,7 @@ impl<H: Http> FlyProvider<H> {
             "auto_backup_enabled": false,
             "compute": compute,
         });
+        wanted()?;
         let a = self.send(Method::POST, "volumes", Some(body)).await?;
         match a.status {
             200 | 201 => Ok(parse::<Volume>(&a.body)?.id),
@@ -1943,7 +1945,11 @@ mod tests {
             }
             answer(
                 200,
-                if method == Method::GET { spare(n, if left.is_zero() { "stopped" } else { "stopping" }, "old") } else { json!({}) },
+                if method == Method::GET {
+                    spare(n, if left.is_zero() { "stopped" } else { "stopping" }, "old")
+                } else {
+                    json!({ "id": format!("4d891de2f6658{n}"), "instance_id": "01HUPD" })
+                },
             )
         }
     }
@@ -2021,6 +2027,26 @@ mod tests {
         });
         assert!(matches!(started, Err(ProviderError::Refused(_))), "{started:?}");
         assert_eq!(lock(&fly.sent).iter().filter(|(_, url)| url.ends_with("/start")).count(), 1);
+    }
+
+    /// The same after an update, as each reused machine's first start after a deploy has.
+    #[tokio::test(start_paused = true)]
+    async fn a_job_nobody_wants_is_not_started_once_an_update_is_applied() {
+        let (fly, p) = Stops::provider(&[0], Some(Duration::from_secs(12)));
+        let (tell, told) = tokio::sync::watch::channel(false);
+        let began = tokio::time::Instant::now();
+        let first = job();
+        let start = crate::provider::UNWANTED.scope(told, p.start(&first));
+        let (started, ()) = tokio::join!(start, async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            tell.send_replace(true);
+        });
+        assert!(matches!(started, Err(ProviderError::Refused(_))), "{started:?}");
+        assert_eq!(began.elapsed(), Duration::from_secs(3), "at once");
+        let sent = lock(&fly.sent).clone();
+        assert!(sent.iter().any(|(_, url)| url.contains("/wait?")), "it waited for the update: {sent:?}");
+        assert_eq!(sent.iter().filter(|(_, url)| url.ends_with("/start")).count(), 1);
+        assert_eq!(fly.creates(), 0);
     }
 
     /// At Fly's machine limit a spare that stops too late for the first wait is taken as it stops, not after the next ask.
@@ -2695,7 +2721,7 @@ mod tests {
     /// Neither a slot's nor a spare's first machine is made for a job whose run has ended, and no volume either.
     #[tokio::test]
     async fn a_job_nobody_wants_makes_no_first_machine_of_a_slot_or_a_spare() {
-        for (slot, ends, calls) in [(false, 1, 1), (true, 1, 1), (true, 3, 3)] {
+        for (slot, ends, calls) in [(false, 1, 1), (true, 1, 1), (true, 2, 2), (true, 3, 3)] {
             let (tell, told) = tokio::sync::watch::channel(false);
             let fly = Arc::new(EndsAt { ends, tell, sent: Mutex::default() });
             let (_, clock, p) = provider();
