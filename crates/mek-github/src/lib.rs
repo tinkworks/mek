@@ -53,6 +53,7 @@ mod red_main;
 mod release;
 pub mod release_check;
 mod rerun;
+pub mod rules;
 mod rune_lint;
 mod scrub;
 mod settings;

@@ -1010,7 +1010,7 @@ names in it, each query of the run stores, with the wait for a pooled connection
 (`github.token`, with `kept` if GitHub wasn't asked), the run's commits brought into the mirror (`git.run_mirror`) and waits. They have numbers as attributes, never a token, a name or a
 text. What is about no run (main's Actions runs, the mirrors, the sweep, re-runs, the start) has traces of its own: in the
 metrics, and as a tree in the debug log. `mek_jobs_claim_wait_seconds{kind=...}` is how long a background job was due before
-a runner claimed it. `mek_parses_total{outcome=...}` counts the parses of `nagz()` and `a11yLint()`, and
+a runner claimed it. `mek_parses_total{outcome=...}` counts the parses of `nagz()` and `a11yLint()` and the processes of `repoRules()`, and
 `mek_parse_cpu_seconds{outcome=...}` has their processor time: `judged`, `refused`, past a limit (`size`, `work`, `wait`),
 `stopped` or `busy` (its turn didn't come). A trace has at most 1,500 calls; the root's `calls_left_out` says how many more there were.
 `mek_span_seconds{name=...}` has each span, and the table `mek_run_trace` the trace of each
