@@ -490,9 +490,15 @@ fn verdict(report: Result<Report, String>) -> Verdict {
 /// The findings as Markdown in which none of them can be anything but text: each is one line in a code
 /// block, where GitHub makes no link, mention, image or HTML, and no finding can end the block.
 pub(crate) fn findings(sections: &[(&str, &[String])]) -> String {
+    let all: Vec<_> = sections.iter().map(|&(heading, lines)| (heading, lines, 0)).collect();
+    findings_and_more(&all)
+}
+
+/// [`findings`], where each section may have more lines than it was given: the number is counted in its "And n more".
+pub(crate) fn findings_and_more(sections: &[(&str, &[String], usize)]) -> String {
     let mut room = MAX_FINDINGS;
     let mut out = String::new();
-    for (heading, lines) in sections.iter().filter(|(_, lines)| !lines.is_empty()) {
+    for (heading, lines, left_out) in sections.iter().filter(|(_, lines, _)| !lines.is_empty()) {
         let mut shown = Vec::new();
         for line in *lines {
             let line = plain(line);
@@ -500,7 +506,7 @@ pub(crate) fn findings(sections: &[(&str, &[String])]) -> String {
             room = left;
             shown.push(line);
         }
-        let hidden = lines.len().saturating_sub(shown.len());
+        let hidden = lines.len().saturating_sub(shown.len()).saturating_add(*left_out);
         let text = shown.join("\n");
         let fence = "`".repeat(longest_run(&text, '`').max(2).saturating_add(1));
         out.push_str(&format!("**{heading}**\n\n{fence}\n{text}\n{fence}\n\n"));

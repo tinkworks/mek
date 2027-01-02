@@ -66,7 +66,7 @@ const SOURCE_RULES: &str = mek_runs::MACHINE_RULES;
 
 /// The repo-rules that `repoRules()` links, one of its inputs: another one may judge the same files differently, and
 /// mek's own version is the same across deploys.
-pub(crate) const REPO_RULES: &str = "0.5.3";
+pub(crate) const REPO_RULES: &str = "0.6.0";
 
 /// The one-unit that `plan({ reach: true })` answers with, one of that job's inputs: the version the workspace pins
 /// (`Cargo.lock` has it; a test compares them).

@@ -6,7 +6,7 @@
 //! environment.
 
 use crate::api::{File, InstallationApi, Sha};
-use crate::lock::findings;
+use crate::lock::{findings, findings_and_more};
 use crate::parser::{Limits, Running, Stopped, Unjudged, heard, receive, receive_within, said, send, send_json, with_process, wrong};
 use crate::pipeline::{
     Context, MAX_API_READS, MAX_MIRROR_FILES, MAX_REPO_FILES, MAX_REPO_TEXT, MAX_TEXT, RulesFile, unanswered as no_answer,
@@ -37,6 +37,9 @@ const NAMING_PATIENCE: Duration = Duration::from_secs(20);
 
 /// The longest message from the process: an answer's value and summary, and a path, are shorter (`mek_runs::Answer`).
 const MAX_SAID: u64 = 2 << 20;
+
+/// The most bytes of notes in a job's value, which holds 64 KiB in all (`mek_runs::Answer`). The rest are counted.
+const MAX_NOTES_VALUE: usize = 32 << 10;
 
 /// The most text that one call reads from GitHub's API. It is kept while the call lasts.
 const MAX_API_TEXT: usize = 32 << 20;
@@ -190,10 +193,12 @@ fn judge(question: &Question, fetch: &mut Fetch<'_>) -> Result<Answer, mek_runs:
     if let Err(why) = repo_toml::check(&question.rules) {
         return failed("Couldn't check", &[format!("mek doesn't read `repo-rules.toml`: {why}")]);
     }
-    let rules = match Rules::parse(&question.rules) {
+    let mut rules = match Rules::parse(&question.rules) {
         Ok(rules) => rules,
         Err(error) => return failed("Rules can't be parsed", &[format!("{error:#}")]),
     };
+    // As the command line without `--external`: mek visits no other site, so their links aren't kept.
+    rules.only_count_links();
     let scope = match rules.scope(&[]) {
         Ok(scope) => scope,
         Err(error) => return failed("Rules can't be checked", &[format!("{error:#}")]),
@@ -224,17 +229,39 @@ fn judge(question: &Question, fetch: &mut Fetch<'_>) -> Result<Answer, mek_runs:
         Ok(checked) => checked,
         Err(error) => return failed("Rules can't be checked", &[readable(&format!("{error:#}"))]),
     };
+    report(&checked)
+}
+
+/// The answer for what was checked. Of very many problems or notes repo-rules keeps only the first, and counts the rest.
+fn report(checked: &repo_rules::Checked) -> Result<Answer, mek_runs::Error> {
     let problems: Vec<String> = checked.problems.iter().map(|problem| readable(&problem.to_string())).collect();
-    let notes = checked.notes;
-    if problems.is_empty() {
-        let value = json!({"ok": true, "conclusion": "success", "title": "Rules hold", "notes": notes});
-        let summary = if notes.is_empty() { "Every rule in `repo-rules.toml` holds.".to_owned() } else { findings(&[("Notes", &notes)]) };
-        Answer::new(Outcome::Passed, value, &summary)
+    let (notes, notes_left_out) = (&checked.notes, checked.notes_left_out);
+    let count = problems.len().saturating_add(checked.problems_left_out);
+    let (outcome, ok, conclusion, title) = if count == 0 {
+        (Outcome::Passed, true, "success", "Rules hold".to_owned())
     } else {
-        let title = format!("{} problem{}", problems.len(), if problems.len() == 1 { "" } else { "s" });
-        let value = json!({"ok": false, "conclusion": "failure", "title": title, "notes": notes});
-        Answer::new(Outcome::Failed, value, &findings(&[("Problems", &problems), ("Notes", &notes)]))
+        (Outcome::Failed, false, "failure", format!("{count} problem{}", if count == 1 { "" } else { "s" }))
+    };
+    let mut room = MAX_NOTES_VALUE;
+    let kept: Vec<&String> = notes
+        .iter()
+        .take_while(|note| {
+            let left = room.checked_sub(Value::from(note.as_str()).to_string().len().saturating_add(1));
+            room = left.unwrap_or(0);
+            left.is_some()
+        })
+        .collect();
+    let mut value = json!({"ok": ok, "conclusion": conclusion, "title": title, "notes": kept});
+    let dropped = notes.len().saturating_sub(kept.len()).saturating_add(notes_left_out);
+    if dropped > 0 {
+        value["notesLeftOut"] = dropped.into();
     }
+    let summary = if count == 0 && notes.is_empty() {
+        "Every rule in `repo-rules.toml` holds.".to_owned()
+    } else {
+        findings_and_more(&[("Problems", &problems, checked.problems_left_out), ("Notes", notes, notes_left_out)])
+    };
+    Answer::new(outcome, value, &summary)
 }
 
 /// repo-rules' check. It follows symbolic links as the command line does, by the merge's tree.
@@ -263,6 +290,8 @@ fn check(
         Ok(text)
     };
     let mut at_base = |path: &str| ask(ReadFrom::Base, path).map_err(anyhow::Error::msg);
+    // mek has no list of what differs from the base, so a `may = "not-grow"` rule can't be checked, and fails.
+    let mut changes = |_: &dyn Fn(&str) -> bool| Err(anyhow::anyhow!("mek can't check `may = \"not-grow\"` yet"));
     let tree = links_followed(entries, links, |link| ask(ReadFrom::Target, link));
     // As the command line: a link to a folder is no file, and no `files` pattern reads it.
     let (mut files, mut notes) = (Vec::with_capacity(paths.len()), Vec::new());
@@ -273,8 +302,9 @@ fn check(
             files.push(path);
         }
     }
-    let mut checked = rules.check(&[], &files, &tree, &mut read, Some(repo_rules::Base { rev: base, read: &mut at_base }))?;
-    checked.notes.splice(0..0, notes);
+    let mut checked =
+        rules.check(&[], &files, &tree, &mut read, Some(repo_rules::Base { rev: base, read: &mut at_base, changes: &mut changes }))?;
+    checked.notes_before(notes);
     Ok(checked)
 }
 
@@ -709,6 +739,40 @@ mod tests {
             names.set(shown.split('/').count());
         }
         (found, reads.get(), names.get())
+    }
+
+    fn judged(rules: &str, text: &str) -> Answer {
+        let listing = "frepo-rules.toml\0fsrc/a.rs\0".to_owned();
+        let question = Question { rules: rules.into(), listing, base: "base".to_owned(), mirrored: false };
+        judge(&question, &mut |_, _| Ok(Some(text.to_owned()))).expect("an answer")
+    }
+
+    #[test]
+    fn problems_that_were_left_out_are_counted() {
+        let rules = "[[forbid]]\nid = \"calls\"\nwhy = \"no\"\nfiles = [\"src/**\"]\npattern = 'x'\n";
+        let answer = judged(rules, &"x\n".repeat(100_003));
+        assert_eq!((answer.outcome, &answer.value["title"]), (Outcome::Failed, &json!("100003 problems")), "{}", answer.summary);
+        let shown = answer.summary.lines().filter(|line| line.contains("[calls]")).count();
+        assert!(answer.summary.contains(&format!("And {} more.", 100_003 - shown)), "{shown} shown");
+    }
+
+    #[test]
+    fn notes_over_the_values_room_are_counted() {
+        let mut checked = repo_rules::Checked::default();
+        for n in 0..2_000 {
+            checked.note(&format!("{n} {}", "y".repeat(100)));
+        }
+        let answer = report(&checked).expect("an answer");
+        let kept = answer.value["notes"].as_array().expect("notes").len();
+        assert_eq!((answer.outcome, &answer.value["notesLeftOut"]), (Outcome::Passed, &json!(2_000 - kept)));
+    }
+
+    #[test]
+    fn a_rule_that_may_not_grow_cannot_be_checked() {
+        let rules = "[[forbid]]\nid = \"calls\"\nwhy = \"no\"\nfiles = [\"src/**\"]\npattern = 'x'\nmay = \"not-grow\"\n";
+        let answer = judged(rules, "fine\n");
+        assert_eq!(answer.outcome, Outcome::Failed);
+        assert!(answer.summary.contains("mek can't check"), "{}", answer.summary);
     }
 
     #[test]
