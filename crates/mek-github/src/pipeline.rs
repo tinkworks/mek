@@ -3255,6 +3255,38 @@ fn entries_and_links(listed: Vec<TreeEntry>) -> (Vec<(String, repo_rules::Entry)
     (entries, links)
 }
 
+/// The longest target of a symbolic link that mek follows, in bytes: the longest path Linux takes.
+const MAX_TARGET: usize = 4096;
+/// The most names in one target.
+const MAX_TARGET_NAMES: usize = 64;
+/// The most symbolic links that the rules of one call may come to.
+const MAX_RULE_LINKS: usize = 10_000;
+/// Stands for a target over [`MAX_TARGET`] or [`MAX_TARGET_NAMES`]. No file has this name, so the link leads nowhere, and
+/// repo-rules shows it as the target.
+const TARGET_TOO_LONG: &str = "(a target too long to follow)";
+
+/// The tree that repo-rules follows links by. `read` gives a target by its blob's id, and is asked for each link once,
+/// when a rule comes to it.
+fn links_followed<'a>(
+    entries: Vec<(String, repo_rules::Entry)>,
+    links: &'a BTreeMap<String, String>,
+    mut read: impl FnMut(&str) -> Result<Option<String>, String> + 'a,
+) -> repo_rules::Tree<'a> {
+    let mut followed = 0usize;
+    repo_rules::Tree::new(entries).asking(move |path| {
+        // The link there, or one below: a folder that holds only links is a folder too.
+        let below = format!("{path}/");
+        let first_below = || links.range(below.clone()..).next().filter(|(link, _)| link.starts_with(&below));
+        let Some((link, id)) = links.get_key_value(path).or_else(first_below) else { return Ok(Vec::new()) };
+        followed = followed.saturating_add(1);
+        anyhow::ensure!(followed <= MAX_RULE_LINKS, "the rules come to over {MAX_RULE_LINKS} symbolic links, more than mek follows");
+        let target = read(id).map_err(anyhow::Error::msg)?.ok_or_else(|| anyhow::anyhow!("no target of the symbolic link {link}"))?;
+        let long = target.len() > MAX_TARGET || target.split('/').count() > MAX_TARGET_NAMES;
+        let target = if long { TARGET_TOO_LONG.to_owned() } else { target };
+        Ok(vec![(link.clone(), repo_rules::Entry::Symlink(target))])
+    })
+}
+
 /// Runs repo-rules' check on a blocking thread, whose synchronous reads this worker — async, holding
 /// GitHub's token — answers one by one over a channel, with the sizes bounded. The thread is one
 /// `spawn_blocking`, so the check itself needs no thread of its own per file and no runtime is nested
@@ -3300,17 +3332,9 @@ async fn repo_check(
         let base = repo_rules::Base { rev: &base_rev, read: &mut at_base };
         let (entries, links) = entries_and_links(listed);
         let mut link_cache = BTreeMap::new();
-        let tree = repo_rules::Tree::new(entries).asking(|path| {
-            // The link there, or one below: a folder that holds only links is a folder too.
-            let below = format!("{path}/");
-            let first_below = || links.range(below.clone()..).next().filter(|(link, _)| link.starts_with(&below));
-            let Some((link, id)) = links.get_key_value(path).or_else(first_below) else { return Ok(Vec::new()) };
-            let target = match mirrored.blob(id) {
-                Some(found) => found,
-                None => fetch_cached(&sender, &mut link_cache, ReadFrom::Blob, id),
-            };
-            let target = target.map_err(anyhow::Error::msg)?.ok_or_else(|| anyhow::anyhow!("no target of the symbolic link {link}"))?;
-            Ok(vec![(link.clone(), repo_rules::Entry::Symlink(target))])
+        let tree = links_followed(entries, &links, |id| match mirrored.target(id) {
+            Some(found) => found,
+            None => fetch_cached(&sender, &mut link_cache, ReadFrom::Blob, id),
         });
         // As the command line: a link to a folder is no file, and no `files` pattern reads it.
         let (mut files, mut notes) = (Vec::with_capacity(paths.len()), Vec::new());
@@ -3342,7 +3366,7 @@ async fn repo_check(
         let file = match fetch.from {
             ReadFrom::Merge => github.file(what, merge, &fetch.path, MAX_TEXT).await,
             ReadFrom::Base => github.file(what, base, &fetch.path, MAX_TEXT).await,
-            ReadFrom::Blob => github.blob(what, &fetch.path, MAX_TEXT).await,
+            ReadFrom::Blob => github.blob(what, &fetch.path, MAX_TARGET).await,
         };
         let result = match file {
             Ok(File::Bytes(bytes)) => {
@@ -3354,6 +3378,7 @@ async fn repo_check(
                 }
             }
             Ok(File::Missing) => Ok(None),
+            Ok(File::TooLarge) if fetch.from == ReadFrom::Blob => Ok(Some(TARGET_TOO_LONG.to_owned())),
             Ok(File::TooLarge) => Err(format!("`{}` is over {} KiB, the most mek reads of it.", fetch.path, MAX_TEXT >> 10)),
             Err(error) => Err(unread.get_or_insert_with(|| error.to_string()).clone()),
         };
@@ -3382,10 +3407,12 @@ impl Mirrored {
         self.text(path, self.mirror.as_ref()?.read(rev, path, MAX_TEXT))
     }
 
-    /// The blob with this id, as [`Mirrored::read`].
-    fn blob(&self, id: &str) -> Option<Result<Option<String>, String>> {
-        let blob = self.mirror.as_ref()?.blobs(&[id], MAX_TEXT);
-        self.text(id, blob.map(|blobs| blobs.into_iter().next().unwrap_or(mek_git::Blob::Missing)))
+    /// The target of the symbolic link whose blob has this id, as [`Mirrored::read`].
+    fn target(&self, id: &str) -> Option<Result<Option<String>, String>> {
+        match self.mirror.as_ref()?.blobs(&[id], MAX_TARGET).map(|blobs| blobs.into_iter().next()) {
+            Ok(Some(mek_git::Blob::TooLarge(_))) => Some(Ok(Some(TARGET_TOO_LONG.to_owned()))),
+            blob => self.text(id, blob.map(|blob| blob.unwrap_or(mek_git::Blob::Missing))),
+        }
     }
 
     fn text(&self, path: &str, read: Result<mek_git::Blob, mek_git::Error>) -> Option<Result<Option<String>, String>> {
@@ -3454,6 +3481,78 @@ fn pool_for(repository: &str, function: &str, arguments: &Value) -> Option<Pool>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every link leads to `loops`, whose target is `target`: what each of `links` links says, how many targets were
+    /// read, and the most names that the tree got in one.
+    fn many_to_one(links: usize, target: &str) -> (Vec<Result<repo_rules::Found, String>>, usize, usize) {
+        let mut listed: BTreeMap<String, String> = (0..links).map(|n| (format!("l{n}"), "to".to_owned())).collect();
+        listed.insert("loops".to_owned(), "long".to_owned());
+        let (reads, names) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+        let tree = links_followed(Vec::new(), &listed, |id| {
+            reads.update(|n: usize| n.saturating_add(1));
+            Ok(Some(if id == "to" { "loops".to_owned() } else { target.to_owned() }))
+        });
+        let found = (0..links).map(|n| tree.resolve(&format!("l{n}")).map_err(|e| e.to_string())).collect();
+        if let Ok(repo_rules::Found::Loop(shown)) = tree.resolve("loops") {
+            names.set(shown.split('/').count());
+        }
+        (found, reads.get(), names.get())
+    }
+
+    #[test]
+    fn a_links_target_has_a_longest_length_and_a_most_names() {
+        let loops = |names: usize| format!("loops{}", "/x".repeat(names - 1));
+        let (found, _, names) = many_to_one(1, &loops(MAX_TARGET_NAMES));
+        assert!(matches!(&found[0], Ok(repo_rules::Found::Loop(_))), "{found:?}");
+        assert_eq!(names, MAX_TARGET_NAMES);
+        for long in [loops(MAX_TARGET_NAMES + 1), loops(1 << 20), "y".repeat(MAX_TARGET + 1)] {
+            let (found, _, names) = many_to_one(1, &long);
+            let says = format!("loops -> {TARGET_TOO_LONG}");
+            assert_eq!((&found[0], names), (&Ok(repo_rules::Found::Missing(Some(says))), 0));
+        }
+    }
+
+    /// From the mirror, a target over the limit isn't read whole. A target is a blob like a file's, so files stand for links.
+    #[test]
+    fn a_target_from_the_mirror_has_the_same_longest_length() {
+        let scratch = mek_testkit::Scratch::new("link-target");
+        let source = scratch.join("remote");
+        std::fs::create_dir(&source).expect("dir");
+        let git = |args: &[&str]| {
+            #[expect(clippy::disallowed_methods, reason = "a real repository for the mirror to fetch")]
+            let mut command = std::process::Command::new("git");
+            command.arg("-C").arg(&source).args(["-c", "user.name=t", "-c", "user.email=t@example.com"]).args(args);
+            let output = command.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").output().expect("git");
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+        git(&["init", "--quiet", "--initial-branch=main"]);
+        let (most, over) = ("y".repeat(MAX_TARGET), "y".repeat(MAX_TARGET + 1));
+        std::fs::write(source.join("most"), &most).expect("write");
+        std::fs::write(source.join("over"), over).expect("write");
+        git(&["add", "."]);
+        git(&["commit", "--quiet", "-m", "two targets"]);
+        let store = mek_git::Store::new(scratch.join("mirror"));
+        let name = mek_git::Name::parse(crate::fake::REPOSITORY).expect("a name");
+        store.fetch(&mek_core::clock::System, &name, source.to_str().expect("UTF-8"), None).expect("mirror");
+        let mirror = Some(crate::mirrored::Mirror::new(Arc::new(store), name));
+        let mirrored = Mirrored { mirror, total: std::cell::Cell::new(0) };
+        assert_eq!(mirrored.target(&git(&["rev-parse", "HEAD:most"])), Some(Ok(Some(most))));
+        assert_eq!(mirrored.target(&git(&["rev-parse", "HEAD:over"])), Some(Ok(Some(TARGET_TOO_LONG.to_owned()))));
+    }
+
+    /// Each link is read once, and no more links than the limit.
+    #[test]
+    fn a_link_is_read_once_and_no_more_links_than_the_limit() {
+        let target = format!("loops{}", "/x".repeat(MAX_TARGET_NAMES - 1));
+        let (found, reads, names) = many_to_one(200, &target);
+        assert!(found.iter().all(|found| matches!(found, Ok(repo_rules::Found::Loop(_)))), "{found:?}");
+        assert_eq!((reads, names), (201, MAX_TARGET_NAMES));
+
+        let (found, reads, _) = many_to_one(MAX_RULE_LINKS + 50, "gone");
+        assert_eq!(reads, MAX_RULE_LINKS);
+        assert!(found.last().is_some_and(|found| found.as_ref().is_err_and(|why| why.contains("symbolic links"))), "{:?}", found.last());
+    }
 
     /// An earlier `nagz()` answer is reused only for the same nagz, options, files, links and submodules, files in
     /// `target/` among them; a file it never reads isn't.

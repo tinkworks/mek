@@ -3744,6 +3744,8 @@ async fn repo_rules_follow_symbolic_links() {
         ("../other/code.txt", "fine\n", "success", "src/folder is a symlink to a folder"),
         ("../other/code.txt", "forbidden_call\n", "failure", "src/a.rs"),
         ("../gone", "fine\n", "failure", "leads nowhere"),
+        (&format!("a.rs{}", "/x".repeat(3_000)), "fine\n", "failure", "src/a.rs -> (a target too long to follow)"),
+        (&format!("a.rs{}", "/x".repeat(63)), "fine\n", "failure", "a loop of symlinks"),
     ] {
         let app = pipeline_app("await repoRules();", &lockfile("three"));
         app.github.file_at(&sha(9), "repo-rules.toml", rules);
