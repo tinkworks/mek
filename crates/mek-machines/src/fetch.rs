@@ -192,12 +192,15 @@ pub struct Fetch {
     /// Bazel's remote cache, which `mek job` serves the command through a socket in its home ([`crate::grotz`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_cache: Option<crate::grotz::RemoteCache>,
+    /// Dependencies that main compiled ([`crate::built`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub built: Option<crate::built::Built>,
 }
 
 impl Fetch {
     /// Whether there is nothing to do.
     pub fn is_empty(&self) -> bool {
-        self.downloads.is_empty() && self.cache.is_none() && self.remote_cache.is_none()
+        self.downloads.is_empty() && self.cache.is_none() && self.remote_cache.is_none() && self.built.is_none()
     }
 }
 
@@ -472,7 +475,7 @@ pub fn key(files: &BTreeMap<String, Vec<u8>>, downloads: &[Download], prepare: &
     hex(ctx.finish().as_ref())
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 

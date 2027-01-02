@@ -26,6 +26,7 @@
 
 pub mod board;
 pub mod bookings;
+pub mod built;
 pub mod decide;
 pub mod dispatch;
 pub mod fake;

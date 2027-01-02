@@ -2000,7 +2000,7 @@ async fn mek_job_fetches_saves_its_cache_and_restores_it_next_time() {
             clean: false,
             crates: false,
         }),
-        remote_cache: None,
+        ..Fetch::default()
     };
     let spec = |id: &str| mek_machines::job::Spec {
         fetch: fetch.clone(),
@@ -2078,7 +2078,7 @@ async fn mek_job_fetches_afresh_when_it_writes_mains_level_whatever_a_slot_kept(
                 clean,
                 crates: false,
             }),
-            remote_cache: None,
+            ..Fetch::default()
         },
         prepare: if clean {
             vec![vec![
