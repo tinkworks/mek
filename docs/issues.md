@@ -94,7 +94,7 @@ Each row starts with `tenant` and `repository`, and a write holds the repository
 | --- | --- | --- |
 | `mek_issue` (built) | GitHub issue | the issue in GitHub's shape, state, when it changed; new: `revision`, `accepted`, and `outside` and `imported`, both empty until it is edited in mek |
 | `mek_native_issue` | issue of mek's own | the same columns as `mek_issue`, its author's mek account, and `outside` |
-| `mek_issue_home` | repository | the next number, for issues and CRs alike, `follows_github`, when that stopped, when its issues close |
+| `mek_issue_home` (built) | repository | the next number, for issues and CRs alike, `follows_github`, when that stopped, when its issues close |
 | `mek_issue_comment` | comment | number, author, body, times, `revision`, `accepted`; `outside`; if imported, GitHub's id, `author_association` and `imported`, and `outside` is empty until it is edited in mek |
 | `mek_issue_text` | replaced title or body | the text before an edit, by revision, with its `outside` and `accepted` |
 | `mek_issue_link` | link | `parent` or `blocked_by`, the other issue, in any repository of the tenant, and whether GitHub or mek set it |
@@ -285,6 +285,8 @@ per-repository readers, every route is for admins signed in through Cloudflare A
   import and its two routes.
 - Requests: sending, limits, keeping them for good, the maintainers' route, and deleting and restoring
   ([requests.md](requests.md)).
+- `mek_issue_home`, and an import that leaves alone a repository that stopped following GitHub (migration
+  `000055_issue_home`). No server can stop one yet.
 - Agents' claims and events (`crates/mek-agents`, migration `000038_agents`).
 
 ## Next
@@ -310,7 +312,9 @@ One pull request each, in this order. Each works without the ones after it.
    the `/repos/…` routes, which are GitHub's own shape; the numbers in JSON (`--json`, the app's API, a review's
    `pull`); what mek writes to GitHub, where `#12` is GitHub's; the action log's `owner/name#12`; and the commands
    that aren't built.
-4. `mek_issue_home`, and an import that leaves alone a repository that stopped following. Deployed before step 9.
+4. (Built, migration `000055_issue_home`.) `mek_issue_home`, and an import that leaves alone a repository that stopped
+   following. It has to be deployed before step 9. The store can stop a repository and follow it again, for its tests:
+   nothing in the server does either, and the numbers and the closing rule aren't read yet.
 5. Writes to mek's own fields (blockers, route, decisions), with links in their table.
 6. Working out who is outside, and accepting, in the routes, and `mek issue list` and `view` in the CLI and MCP.
 7. Comments, labels, milestones, sub-issues and GitHub's blocked-by in the import and the store. Milestones are then
