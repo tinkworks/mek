@@ -1,10 +1,8 @@
 //! `a11yLint()`: from the webhook to the check, with the files from a real mirror.
 
 use super::rerun::Planned;
-use super::{App, app, lockfile, pipeline_app};
+use super::{App, app, lockfile, pipeline_app, until};
 use crate::turns::{PARSING, PATIENCE};
-use mek_core::clock::System;
-use mek_core::wait::{Budget, until_blocking};
 use std::time::Duration;
 
 const PROGRAM: &str = "await a11yLint({ root: 'app' });";
@@ -88,14 +86,6 @@ async fn a_forks_files_are_not_judged() {
     let (_, conclusion, said) = app.started(JOB);
     assert_eq!(conclusion, "neutral", "{said}");
     assert!(said.contains("fork") && !said.contains("unnamed-control"), "{said}");
-}
-
-/// Waits on the real clock until `check` holds. The paused clock stands still meanwhile, as tokio doesn't move it while a
-/// blocking task runs.
-#[expect(clippy::disallowed_methods, reason = "the event may come from another thread, with nothing to signal it")]
-async fn until(what: &'static str, mut check: impl FnMut() -> bool + Send + 'static) {
-    let wait = move || until_blocking(&System, std::thread::sleep, what, Budget::TEST, || check().then_some(()));
-    tokio::task::spawn_blocking(wait).await.expect("no panic").expect(what);
 }
 
 /// Both functions wait for their turn while another repository has it, `nagz()` in its second attempt too, and the run goes
