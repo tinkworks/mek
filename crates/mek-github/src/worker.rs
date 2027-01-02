@@ -55,6 +55,7 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
     let pulls = Arc::new(crate::pulls::PullReads::new(github.clone(), settings.repositories.clone()));
     let receiver = Receiver {
         secret: settings.webhook_secret,
+        checks: settings.checks,
         repositories: settings.repositories.clone(),
         queue: queue.clone(),
         clock: clock.clone(),
