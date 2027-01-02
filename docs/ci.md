@@ -120,8 +120,9 @@ the dependencies at the same time. If a cache fails, it warns and the job goes o
 Only a push to main saves, after everything passed, and only what ci-setup didn't find:
 
 - **The toolchain**, keyed on `rust-toolchain.toml`.
-- **What Bazel fetches** ([bazel.md](bazel.md)): `~/.cache/bazel-repos/contents` and `MODULE.bazel.lock`, about 700 MB,
-  keyed on `.bazelversion`, `MODULE.bazel`, `Cargo.lock` and Bazel's patches; `bazel.yml` saves it.
+- **What Bazel fetches** ([bazel.md](bazel.md)): `contents` and `content_addressable` in `~/.cache/bazel-repos` and `MODULE.bazel.lock`,
+  about 430 MB, keyed on `.bazelversion`, `MODULE.bazel`, `Cargo.lock`, every `Cargo.toml` and Bazel's patches; and
+  rules_rust's second toolchain, `~/.cache/bazel-host-rust`, 276 MB, keyed on the first two. `bazel.yml` saves both.
 - **The dependencies**, keyed on `rust-toolchain.toml`, `Cargo.lock`, every `Cargo.toml` and
   `.cargo/config.toml`. When one of them changes, but not the toolchain, a run starts from the nearest entry,
   and main saves a new one, for each of the two jobs (the first half of `rust`). mek's own crates are cleaned out first: they change with every merge.
