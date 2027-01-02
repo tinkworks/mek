@@ -12,7 +12,7 @@
 //! - `GET /api/repos/{owner}/{repo}/requests` lists them, newest first (`?limit=`, at most 100, and `?before=ID`
 //!   for the next page), to a person with `maintain` or `admin` in the tenant. An agent's token is refused
 //!   whatever its grant.
-//! - Deleting hides, and can always be undone: [`delete`].
+//! - Deleting hides, and can always be undone: the module `delete`.
 //!
 //! This crate is the only one that can read the store, and `mek-cli`, which makes every command and MCP
 //! tool, does not depend on it; the e2e suite checks that no operation names the route and that no
