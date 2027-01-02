@@ -19,8 +19,7 @@ pub(super) fn run() -> i32 {
     if has_all(&home, &commits(&lock)) {
         return 0;
     }
-    // The variable is this child's alone: a manifest may then name unstable features, which the check itself must refuse.
-    let ran = process("cargo").args(["fetch", "--locked", "-Zgit=shallow-deps"]).env("RUSTC_BOOTSTRAP", "1").status();
+    let ran = fetch().status();
     let fetched = ran.is_ok_and(|status| status.success());
     if !fetched {
         println!("mek tool shallow-fetch: no shallow clones, the ordinary fetch clones them whole");
@@ -29,6 +28,16 @@ pub(super) fn run() -> i32 {
         println!("mek tool shallow-fetch: {e}");
     }
     0
+}
+
+/// The fetch without history. A download under 1 MB/s for 10 s is dropped and tried again, as in the ordinary fetch's
+/// second try (`mek_github::commands`), whose last one has no limit.
+fn fetch() -> std::process::Command {
+    let mut cargo = process("cargo");
+    cargo.args(["fetch", "--locked", "-Zgit=shallow-deps"]);
+    // The variable is this child's alone: a manifest may then name unstable features, which the check itself must refuse.
+    cargo.env("RUSTC_BOOTSTRAP", "1").env("CARGO_HTTP_LOW_SPEED_LIMIT", "1000000").env("CARGO_HTTP_TIMEOUT", "10");
+    cargo
 }
 
 /// Where this cargo keeps what it fetched.
@@ -97,6 +106,15 @@ mod tests {
             std::fs::create_dir_all(scratch.path().join(dir)).expect("a directory");
         }
         scratch
+    }
+
+    /// Main's one job would otherwise wait on a slow connection for as long as it crawls.
+    #[test]
+    fn a_crawling_download_is_dropped() {
+        let fetch = fetch();
+        for (name, value) in [("CARGO_HTTP_LOW_SPEED_LIMIT", "1000000"), ("CARGO_HTTP_TIMEOUT", "10")] {
+            assert!(fetch.get_envs().any(|(n, v)| n == name && v == Some(value.as_ref())), "{name}");
+        }
     }
 
     #[test]
