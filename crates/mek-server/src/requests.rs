@@ -7,7 +7,8 @@
 //!   token: its size capped before and while it is read, its text cleaned of what could act on a terminal
 //!   or hide from a reader, rate-limited per client and for everyone at once, refused if erk finds a
 //!   secret in it, and kept only for a repository mek serves (in `MEK_GITHUB_REPOSITORIES`, its tenant
-//!   named in `MEK_API_TOKENS`), for [`KEEP_FOR_MS`]. It answers 202 and nothing else, served or not.
+//!   named in `MEK_API_TOKENS`), for good: nothing expires. It answers 202 and nothing else when it is kept,
+//!   and the same for a repository mek doesn't serve, where nothing is kept.
 //! - `GET /api/repos/{owner}/{repo}/requests` lists them, newest first (`?limit=`, at most 100), to a person
 //!   with `maintain` or `admin` in the tenant. An agent's token is refused whatever its grant.
 //!
@@ -56,13 +57,13 @@ pub const MAX_BODY: usize = 4000;
 const MAX_JSON: usize = 64 << 10;
 const _: () = assert!(MAX_JSON >= (MAX_TITLE + MAX_BODY) * 12 + 64);
 
-/// How many unexpired requests one repository keeps. Past it, a new one is refused until the oldest expire.
+/// How many requests one repository keeps. Past it, a new one is refused: none is dropped.
 pub const MAX_KEPT: usize = 1000;
 
-/// How many unexpired requests one tenant keeps, over all its repositories.
+/// How many requests one tenant keeps, over all its repositories.
 pub const MAX_TENANT: usize = 3000;
 
-/// How many unexpired requests a store keeps per repository and per tenant. A server keeps
+/// How many requests a store keeps per repository and per tenant. A server keeps
 /// [`Caps::SERVER`]; a test may set smaller ones, so that filling a store to its caps stays quick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Caps {
@@ -75,10 +76,9 @@ impl Caps {
     pub const SERVER: Caps = Caps { per_repository: MAX_KEPT, per_tenant: MAX_TENANT };
 }
 
-/// How long a request is kept: 30 days. The owner's open decision (docs/requests.md); until then this.
-/// Expired requests are dropped when the tenant's next request is kept, never on a timer, and no read
-/// or count sees them before.
-pub const KEEP_FOR_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+/// How long a request counts towards the share of who sent it: 30 days. The request itself doesn't expire
+/// (docs/requests.md).
+pub const SHARE_FOR_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
 /// The most requests one read returns.
 pub const MAX_LIST: usize = 100;
@@ -87,8 +87,8 @@ pub const MAX_LIST: usize = 100;
 const RATE: f64 = 2.0;
 const BURST: u32 = 20;
 
-/// One client (an IPv4 address, an IPv6 /64): a request every 30 seconds, five at once, and 20 unexpired
-/// requests kept per repository.
+/// One client (an IPv4 address, an IPv6 /64): a request every 30 seconds, five at once, and 20 requests
+/// kept per repository in [`SHARE_FOR_MS`].
 const CLIENT: Tier = Tier { rate: 1.0 / 30.0, burst: 5, keep: 20 };
 #[cfg(test)]
 const CLIENT_BURST: u32 = CLIENT.burst;
@@ -96,15 +96,15 @@ const CLIENT_BURST: u32 = CLIENT.burst;
 const CLIENT_KEEP: usize = CLIENT.keep;
 
 /// One network (an IPv4 /24, an IPv6 /48): a request every 10 seconds, 15 at once, and 100 kept per
-/// repository.
+/// repository in [`SHARE_FOR_MS`].
 const NETWORK: Tier = Tier { rate: 1.0 / 10.0, burst: 15, keep: 100 };
 
 /// How many keys (clients and networks) the limiter remembers at once.
 const MAX_CLIENTS: usize = 4096;
 
-/// The oldest `at_ms` still kept at `now_ms`.
-pub fn kept_since(now_ms: u64) -> u64 {
-    now_ms.saturating_sub(KEEP_FOR_MS)
+/// The oldest `at_ms` that still counts towards a share at `now_ms`.
+fn shared_since(now_ms: u64) -> u64 {
+    now_ms.saturating_sub(SHARE_FOR_MS)
 }
 
 /// A request, as it is kept: its text already cleaned.
@@ -191,16 +191,15 @@ pub enum StoreError {
 
 /// Where strangers' requests are kept, apart from everything else.
 pub trait Requests: Send + Sync {
-    /// Drops the tenant's requests expired at `request.at_ms` ([`KEEP_FOR_MS`]), then keeps `request`,
-    /// unless its repository or its tenant keeps as many as [`Requests::caps`] allows already. Answers its id.
+    /// Keeps `request`, unless its repository or its tenant keeps as many as [`Requests::caps`] allows already. None
+    /// is dropped to make room. Answers its id.
     fn add<'a>(&'a self, request: &'a NewRequest) -> BoxFut<'a, Result<u64, StoreError>>;
 
     /// The caps [`Requests::add`] keeps to.
     fn caps(&self) -> Caps;
 
-    /// The newest `limit` requests (at most [`MAX_LIST`]) of `scope`, a repository, unexpired at
-    /// `now_ms`, newest first.
-    fn list<'a>(&'a self, scope: &'a Scope, limit: usize, now_ms: u64) -> BoxFut<'a, Result<Vec<Request>, StoreError>>;
+    /// The newest `limit` requests (at most [`MAX_LIST`]) of `scope`, a repository, newest first.
+    fn list<'a>(&'a self, scope: &'a Scope, limit: usize) -> BoxFut<'a, Result<Vec<Request>, StoreError>>;
 }
 
 /// [`Requests`] in memory, for tests and a server without a database: lost at a restart.
@@ -240,15 +239,9 @@ impl Requests for MemRequests {
     fn add<'a>(&'a self, request: &'a NewRequest) -> BoxFut<'a, Result<u64, StoreError>> {
         Box::pin(async move {
             let mut state = self.state.lock().expect("requests lock");
-            let since = kept_since(request.at_ms);
             let key = row_key(&request.scope);
-            let tenant = key.0.clone();
-            let mut in_tenant = 0usize;
-            for ((_, _), kept) in state.kept.range_mut((tenant.clone(), String::new())..).take_while(|((t, _), _)| *t == tenant) {
-                kept.retain(|r| r.at_ms >= since);
-                in_tenant = in_tenant.saturating_add(kept.len());
-            }
-            state.kept.retain(|_, kept| !kept.is_empty());
+            let of_tenant = state.kept.range((key.0.clone(), String::new())..).take_while(|((t, _), _)| *t == key.0);
+            let in_tenant = of_tenant.fold(0usize, |n, (_, kept)| n.saturating_add(kept.len()));
             let in_repository = state.kept.get(&key).map_or(0, Vec::len);
             if in_repository >= self.caps.per_repository || in_tenant >= self.caps.per_tenant {
                 return Err(StoreError::Full);
@@ -264,12 +257,11 @@ impl Requests for MemRequests {
         self.caps
     }
 
-    fn list<'a>(&'a self, scope: &'a Scope, limit: usize, now_ms: u64) -> BoxFut<'a, Result<Vec<Request>, StoreError>> {
+    fn list<'a>(&'a self, scope: &'a Scope, limit: usize) -> BoxFut<'a, Result<Vec<Request>, StoreError>> {
         Box::pin(async move {
             let state = self.state.lock().expect("requests lock");
-            let since = kept_since(now_ms);
             let kept = state.kept.get(&row_key(scope)).map_or(&[][..], Vec::as_slice);
-            Ok(kept.iter().rev().filter(|r| r.at_ms >= since).take(limit.min(MAX_LIST)).cloned().collect())
+            Ok(kept.iter().rev().take(limit.min(MAX_LIST)).cloned().collect())
         })
     }
 }
@@ -278,7 +270,7 @@ impl Requests for MemRequests {
 /// its own; together they expect an empty store.
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance {
-    use super::{Caps, KEEP_FOR_MS, MAX_LIST, NewRequest, Request, Requests, StoreError};
+    use super::{Caps, MAX_LIST, NewRequest, Request, Requests, StoreError};
 
     /// Caps small enough that filling a store to them is quick on any database, and still above
     /// [`MAX_LIST`], so that a full repository shows a read is capped.
@@ -296,8 +288,8 @@ pub mod conformance {
     /// Every part of the contract, one after the other.
     pub async fn run(store: &dyn Requests) {
         kept_per_repository_newest_first(store).await;
-        capped_per_repository_then_per_tenant_until_they_expire(store).await;
-        expired_requests_are_not_read(store).await;
+        capped_per_repository_then_per_tenant(store).await;
+        a_request_does_not_expire(store).await;
     }
 
     /// Requests are kept per repository and read back newest first as they were kept.
@@ -305,28 +297,28 @@ pub mod conformance {
         let widgets = repository("Acme", "Widgets");
         let gadgets = repository("acme", "gadgets");
         let other = repository("other", "widgets");
-        assert_eq!(store.list(&widgets, MAX_LIST, 20).await.expect("list"), Vec::<Request>::new());
+        assert_eq!(store.list(&widgets, MAX_LIST).await.expect("list"), Vec::<Request>::new());
 
         let first = store.add(&new(&widgets, "first", 10)).await.expect("add");
         let second = store.add(&new(&widgets, "second", 11)).await.expect("add");
         let elsewhere = store.add(&new(&other, "elsewhere", 12)).await.expect("add");
         assert!(first < second && second < elsewhere, "ids increase: {first}, {second}, {elsewhere}");
 
-        let read = store.list(&repository("acme", "widgets"), MAX_LIST, 20).await.expect("list");
+        let read = store.list(&repository("acme", "widgets"), MAX_LIST).await.expect("list");
         let titles: Vec<&str> = read.iter().map(|r| r.title.as_str()).collect();
         assert_eq!(titles, ["second", "first"]);
         assert_eq!(
             read[1],
             Request { id: first, at_ms: 10, scope: widgets.clone(), title: "first".into(), body: "the body\nof it".into() }
         );
-        assert_eq!(store.list(&widgets, 1, 20).await.expect("list").len(), 1);
-        assert_eq!(store.list(&gadgets, MAX_LIST, 20).await.expect("list"), Vec::<Request>::new());
-        assert_eq!(store.list(&other, MAX_LIST, 20).await.expect("list")[0].id, elsewhere);
+        assert_eq!(store.list(&widgets, 1).await.expect("list").len(), 1);
+        assert_eq!(store.list(&gadgets, MAX_LIST).await.expect("list"), Vec::<Request>::new());
+        assert_eq!(store.list(&other, MAX_LIST).await.expect("list")[0].id, elsewhere);
     }
 
     /// A repository is refused past its cap and a tenant past its own ([`Requests::caps`]), each leaving the
-    /// others alone; once the requests expire ([`KEEP_FOR_MS`]) they count no more, and both take requests again.
-    pub async fn capped_per_repository_then_per_tenant_until_they_expire(store: &dyn Requests) {
+    /// others alone. Both stay full however old the requests get, and none is dropped to make room.
+    pub async fn capped_per_repository_then_per_tenant(store: &dyn Requests) {
         let Caps { per_repository: max_kept, per_tenant: max_tenant } = store.caps();
         assert!(max_kept > MAX_LIST && max_tenant > max_kept, "caps the contract can check: {:?}", store.caps());
         let full = repository("capped", "r0");
@@ -334,7 +326,7 @@ pub mod conformance {
             store.add(&new(&full, "again", 0)).await.expect("add");
         }
         assert_eq!(store.add(&new(&full, "one more", 0)).await, Err(StoreError::Full), "the repository is full");
-        assert_eq!(store.list(&full, usize::MAX, 0).await.expect("list").len(), MAX_LIST, "a read is capped");
+        assert_eq!(store.list(&full, usize::MAX).await.expect("list").len(), MAX_LIST, "a read is capped");
         store.add(&new(&repository("capped", "r1"), "elsewhere", 0)).await.expect("another repository takes it");
 
         // The rest of the tenant's cap, over more repositories, then one more anywhere is refused.
@@ -355,26 +347,21 @@ pub mod conformance {
         assert_eq!(store.add(&new(&fresh, "over the tenant", 2)).await, Err(StoreError::Full), "the tenant is full");
         store.add(&new(&repository("uncapped", "r0"), "another tenant", 2)).await.expect("another tenant takes it");
 
-        // Everything above was kept at 1 ms or before; at KEEP_FOR_MS + 2 all of it has expired.
-        let later = KEEP_FOR_MS.saturating_add(2);
-        store.add(&new(&fresh, "after a while", later)).await.expect("the tenant takes requests again");
-        store.add(&new(&full, "after a while", later)).await.expect("so does the full repository");
-        let read = store.list(&full, MAX_LIST, later).await.expect("list");
-        assert_eq!(read.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(), ["after a while"]);
-        // Dropped, not only hidden: a read from before sees only the new one too.
-        assert_eq!(store.list(&full, MAX_LIST, 0).await.expect("list").len(), 1);
+        // A hundred years on, both are as full as before.
+        let later = 100 * 365 * 24 * 60 * 60 * 1000;
+        assert_eq!(store.add(&new(&fresh, "much later", later)).await, Err(StoreError::Full), "the tenant is still full");
+        assert_eq!(store.add(&new(&full, "much later", later)).await, Err(StoreError::Full), "so is the repository");
+        let read = store.list(&full, MAX_LIST).await.expect("list");
+        assert!(read.len() == MAX_LIST && read.iter().all(|r| r.title == "again"), "nothing made room");
     }
 
-    /// A read leaves out what has expired, though nothing has dropped it yet.
-    pub async fn expired_requests_are_not_read(store: &dyn Requests) {
+    /// A request stays when its tenant's next one comes, however much later.
+    pub async fn a_request_does_not_expire(store: &dyn Requests) {
         let aging = repository("aging", "r");
         store.add(&new(&aging, "old", 5)).await.expect("add");
-        store.add(&new(&aging, "new", 6)).await.expect("add");
-        let at = |ms: u64| KEEP_FOR_MS.saturating_add(ms);
-        assert_eq!(store.list(&aging, MAX_LIST, at(5)).await.expect("list").len(), 2, "kept exactly KEEP_FOR_MS");
-        let read = store.list(&aging, MAX_LIST, at(6)).await.expect("list");
-        assert_eq!(read.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(), ["new"]);
-        assert_eq!(store.list(&aging, MAX_LIST, at(7)).await.expect("list"), Vec::<Request>::new());
+        store.add(&new(&aging, "new", 100 * 365 * 24 * 60 * 60 * 1000)).await.expect("add");
+        let read = store.list(&aging, MAX_LIST).await.expect("list");
+        assert_eq!(read.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(), ["new", "old"]);
     }
 }
 
@@ -467,7 +454,7 @@ fn refuse(status: StatusCode, code: &'static str, message: impl Into<String>) ->
 
 fn store_failed(e: &StoreError) -> Response {
     match e {
-        StoreError::Full => refuse(StatusCode::TOO_MANY_REQUESTS, "full", "this repository takes no more requests for now"),
+        StoreError::Full => refuse(StatusCode::TOO_MANY_REQUESTS, "full", "there is no room for more requests here. Yours wasn't kept"),
         StoreError::Store(_) => {
             tracing::error!(error = %e, "the requests store failed");
             refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "the requests store failed; try again")
@@ -495,14 +482,15 @@ fn now_ms(s: &AppState) -> u64 {
 /// `POST /api/repos/{owner}/{repo}/requests`: anyone. In order, the cheap checks first: the declared size
 /// (413), the names (400), the read (413), the shape (400), the text (400); then the limiters of the client,
 /// its network and everyone (429), erk (422, or 503 when it can't scan); then whether mek serves the
-/// repository and whether the client and its network are under their share of it (202, nothing kept, if
-/// not); only then the store (202; 429 when the repository or tenant is full).
+/// repository (202, nothing kept, if not) and whether the client and its network are under their share of it
+/// (429); only then the store (202; 429 when the repository or tenant is full).
 ///
 /// So a malformed body, a limited client or a repository mek doesn't serve never reaches the database
 /// (docs/hosting.md, "How often it asks the database"). A malformed body spends no token: it costs a
 /// parse of at most [`MAX_JSON`] bytes and nothing else, and a stranger who gets its shape wrong can
-/// still send it right. Everything after the names answers alike for a repository mek serves and one it
-/// doesn't, so the route doesn't tell which repositories those are.
+/// still send it right. Up to there a repository mek serves and one it doesn't are answered
+/// alike. The last two refusals come only from one it serves, which a patient stranger can tell by them: accepted,
+/// so that who writes to a repository mek serves learns that a request wasn't kept (docs/requests.md).
 pub(crate) async fn submit(State(s): State<AppState>, Path((owner, repo)): Path<(String, String)>, request: HttpRequest) -> Response {
     let Some(api) = &s.0.requests else { return ApiError::not_found().into_response() };
     let (parts, body) = request.into_parts();
@@ -546,15 +534,17 @@ pub(crate) async fn submit(State(s): State<AppState>, Path((owner, repo)): Path<
         }
     }
     if !api.serves(&request.scope) {
-        // The same answer as a kept one: the route doesn't say which repositories mek serves.
+        // The same answer as a kept one (docs/requests.md).
         tracing::debug!(scope = %request.scope, "a stranger's request to a repository mek doesn't serve was dropped");
         return received();
     }
     if !api.clients.keep(client, &request.scope, request.at_ms) {
-        // The client or its network has its share of this repository kept already. Answered like a kept
-        // one too, so this says nothing a repository mek doesn't serve wouldn't.
-        tracing::debug!(scope = %request.scope, "a stranger's request past its client's share was dropped");
-        return received();
+        tracing::debug!(scope = %request.scope, "a stranger's request past its client's share was refused");
+        return refuse(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many",
+            "this repository has had too many requests from your address or network. This one wasn't kept: try again in some weeks",
+        );
     }
     match api.store.add(&request).await {
         Ok(id) => {
@@ -605,7 +595,7 @@ pub(crate) async fn list(
             _ => return refuse(StatusCode::BAD_REQUEST, "bad_query", "the only parameter is `limit`"),
         }
     }
-    match api.store.list(&scope, limit, now_ms(&s)).await {
+    match api.store.list(&scope, limit).await {
         Ok(requests) => {
             let requests: Vec<JsonValue> =
                 requests.iter().map(|r| json!({ "id": r.id, "at_ms": r.at_ms, "title": r.title, "body": r.body })).collect();
@@ -665,8 +655,8 @@ mod tests {
             self.inner.caps()
         }
 
-        fn list<'a>(&'a self, scope: &'a Scope, limit: usize, now_ms: u64) -> BoxFut<'a, Result<Vec<Request>, StoreError>> {
-            self.inner.list(scope, limit, now_ms)
+        fn list<'a>(&'a self, scope: &'a Scope, limit: usize) -> BoxFut<'a, Result<Vec<Request>, StoreError>> {
+            self.inner.list(scope, limit)
         }
     }
 
@@ -715,7 +705,7 @@ mod tests {
     }
 
     async fn kept(store: &Counted, owner: &str, repo: &str) -> Vec<Request> {
-        store.list(&Scope::repository(owner, repo).expect("ok"), MAX_LIST, 1_000_000).await.expect("list")
+        store.list(&Scope::repository(owner, repo).expect("ok"), MAX_LIST).await.expect("list")
     }
 
     const PATH: &str = "/api/repos/acme/widgets/requests";
@@ -727,22 +717,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn memory_caps_a_repository_and_a_tenant_until_their_requests_expire() {
+    async fn memory_caps_a_repository_and_a_tenant() {
         // At the server's caps, and at the small ones the database run uses.
-        conformance::capped_per_repository_then_per_tenant_until_they_expire(&MemRequests::new()).await;
-        conformance::capped_per_repository_then_per_tenant_until_they_expire(&MemRequests::with_caps(conformance::SMALL)).await;
+        conformance::capped_per_repository_then_per_tenant(&MemRequests::new()).await;
+        conformance::capped_per_repository_then_per_tenant(&MemRequests::with_caps(conformance::SMALL)).await;
     }
 
+    /// Both refusals of a well-formed request say that it wasn't kept, and why.
     #[tokio::test]
-    async fn memory_reads_no_expired_request() {
-        conformance::expired_requests_are_not_read(&MemRequests::new()).await;
+    async fn a_request_that_is_not_kept_says_so() {
+        let clock = Arc::new(mek_core::clock::Fake::at_unix(1_000));
+        let store = Arc::new(MemRequests::with_caps(Caps { per_repository: 1, per_tenant: 30 }));
+        let api = RequestsApi::new(tokens(), store, clock.clone()).for_repositories(["acme/widgets", "acme/gadgets"]);
+        let app = crate::router(AppState::new(Config { requests: Some(api), clock: clock.clone(), ..Config::default() }));
+        assert_eq!(call(&app, "POST", PATH, None, GOOD).await.0, StatusCode::ACCEPTED);
+        for n in 0..CLIENT_KEEP.saturating_add(5) {
+            clock.advance(std::time::Duration::from_secs(60));
+            let (status, body) = call(&app, "POST", PATH, None, GOOD).await;
+            assert_eq!((status, &body["error"]["code"]), (StatusCode::TOO_MANY_REQUESTS, &json!("full")), "{n}: a refusal spends no share");
+            assert!(body["error"]["message"].as_str().is_some_and(|m| m.contains("wasn't kept")), "{body}");
+        }
+
+        let clock = Arc::new(mek_core::clock::Fake::at_unix(1_000));
+        let api = RequestsApi::new(tokens(), Arc::new(MemRequests::new()), clock.clone()).for_repositories(["acme/widgets"]);
+        let app = crate::router(AppState::new(Config { requests: Some(api), clock: clock.clone(), ..Config::default() }));
+        for _ in 0..CLIENT_KEEP {
+            assert_eq!(call(&app, "POST", PATH, None, GOOD).await.0, StatusCode::ACCEPTED);
+            clock.advance(std::time::Duration::from_secs(60));
+        }
+        let (status, body) = call(&app, "POST", PATH, None, GOOD).await;
+        assert_eq!((status, &body["error"]["code"]), (StatusCode::TOO_MANY_REQUESTS, &json!("too_many")), "{body}");
+        assert!(body["error"]["message"].as_str().is_some_and(|m| m.contains("wasn't kept")), "{body}");
     }
 
     #[test]
-    fn requests_are_kept_thirty_days() {
-        assert_eq!(KEEP_FOR_MS, 2_592_000_000);
-        assert_eq!(kept_since(KEEP_FOR_MS.saturating_add(9)), 9);
-        assert_eq!(kept_since(5), 0, "no underflow");
+    fn a_share_is_over_thirty_days() {
+        assert_eq!(SHARE_FOR_MS, 2_592_000_000);
+        assert_eq!(shared_since(SHARE_FOR_MS.saturating_add(9)), 9);
+        assert_eq!(shared_since(5), 0, "no underflow");
     }
 
     #[tokio::test]
@@ -859,7 +871,8 @@ mod tests {
         let api = RequestsApi::new(tokens(), store.clone(), clock.clone()).for_repositories(["acme/widgets"]);
         let app = crate::router(AppState::new(Config { requests: Some(api), clock: clock.clone(), ..Config::default() }));
         for n in 0..CLIENT_KEEP.saturating_add(5) {
-            assert_eq!(post_from(&app, "192.0.2.1", &[], PATH, GOOD).await, StatusCode::ACCEPTED, "{n}: answered alike");
+            let expected = if n < CLIENT_KEEP { StatusCode::ACCEPTED } else { StatusCode::TOO_MANY_REQUESTS };
+            assert_eq!(post_from(&app, "192.0.2.1", &[], PATH, GOOD).await, expected, "{n}: it is told when it isn't kept");
             clock.advance(std::time::Duration::from_secs(60));
         }
         assert_eq!(store.adds(), CLIENT_KEEP, "past its share, nothing reaches the store");
