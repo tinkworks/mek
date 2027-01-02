@@ -991,6 +991,12 @@ impl<S: Sleeper> Worker<S> {
         Some(times.ended_ms?.saturating_sub(times.started_ms?))
     }
 
+    /// The compiled dependencies of one run, when main keeps `repository`'s.
+    fn built_deps_of(&self, repository: &Repository) -> Option<crate::built_deps::BuiltDeps> {
+        let named = self.built_deps.contains(&repository.to_string().to_ascii_lowercase());
+        named.then(|| crate::built_deps::BuiltDeps::new(self.built_known.clone()))
+    }
+
     /// The run of these files: this mek runs the program unless the run has ended or a later mek has it.
     /// `None` for the timing when the run had already ended and wasn't run here: then its timing was
     /// recorded when it first ended, or can't be measured. Last, why it read from GitHub's API although mek keeps
@@ -1087,10 +1093,7 @@ impl<S: Sleeper> Worker<S> {
                 .crate_cache
                 .contains(&job.repository.to_string().to_ascii_lowercase())
                 .then(|| crate::crate_cache::Crates::new(self.crates_tried.clone())),
-            built_deps: self
-                .built_deps
-                .contains(&job.repository.to_string().to_ascii_lowercase())
-                .then(|| crate::built_deps::BuiltDeps::new(self.built_known.clone())),
+            built_deps: self.built_deps_of(&job.repository),
             grotz: self.grotz.clone(),
             nagz: self.nagz.clone(),
             presence: self.presence.clone().unwrap_or_else(|| Arc::new(crate::archive::HttpPresence(self.github.http.clone()))),
