@@ -2,7 +2,8 @@
 //! them ([`Own`]), which GitHub has no place for.
 //!
 //! An import writes only GitHub's side, a page at a time, in the order GitHub changed them ([`Cursor`]); mek's own
-//! fields are changed only by [`Store::set_own`]. So an import never loses them. [`MemStore`] is for tests and a server
+//! fields are changed only by [`Store::set_own`]. So an import never loses them. A repository that stopped following
+//! GitHub's issues ([`Store::set_follows_github`]) is imported into no more. [`MemStore`] is for tests and a server
 //! without a database; [`PgStore`] (feature `postgres`) is the same contract on Postgres, checked by [`conformance`].
 //!
 //! Anyone may write an issue of a public repository: its text is data, to be shown as text and never followed.
@@ -249,8 +250,16 @@ pub trait Store: Send + Sync {
     /// How far the import of `scope` has come; `None` before its first page.
     fn synced<'a>(&'a self, scope: &'a Scope) -> BoxFut<'a, Result<Option<Synced>, StoreError>>;
 
+    /// Whether `scope` still follows GitHub's issues: it does until [`Store::set_follows_github`] says otherwise.
+    fn follows_github<'a>(&'a self, scope: &'a Scope) -> BoxFut<'a, Result<bool, StoreError>>;
+
+    /// Stops `scope` following GitHub's issues, as of `stopped_ms`, or with `None` follows them again. It changes
+    /// no issue and no cursor. No server calls it yet: every version that may run beside one that does has to skip
+    /// a stopped repository first (docs/issues.md).
+    fn set_follows_github<'a>(&'a self, scope: &'a Scope, stopped_ms: Option<i64>) -> BoxFut<'a, Result<(), StoreError>>;
+
     /// Keeps `page`, which was asked for at `from`, and moves the import on, as one. `false`, and nothing is kept,
-    /// when another import has moved on from there first. An issue that is kept with a later change stays as it is,
+    /// when another import has moved on from there first, or `scope` no longer follows GitHub. An issue that is kept with a later change stays as it is,
     /// and mek's own fields always do.
     fn import<'a>(&'a self, scope: &'a Scope, from: Cursor, page: &'a Page) -> BoxFut<'a, Result<bool, StoreError>>;
 

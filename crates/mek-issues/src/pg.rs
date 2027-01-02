@@ -1,11 +1,15 @@
-//! Postgres [`Store`], over `mek-db`'s pool (migration `000041_issues`). An import moves its repository's row of
-//! `mek_issue_sync` from where it asked, and writes its issues in the same transaction: of two at once, the second
-//! waits for that row, finds it moved and writes nothing.
+//! Postgres [`Store`], over `mek-db`'s pool (migrations `000041_issues` and `000055_issue_home`). An import moves its
+//! repository's row of `mek_issue_sync` from where it asked, and writes its issues in the same transaction: of two at
+//! once, the second waits for that row, finds it moved and writes nothing. An import and a change of
+//! `follows_github` take the repository's advisory lock first, so no import writes after a repository stopped.
 
 use crate::{Ask, Cursor, Entry, MAX_PAGE, Own, Page, Scope, Store, StoreError, Synced};
 use mek_core::cache::BoxFut;
 use mek_db::pg::Pool;
-use mek_db::pg::tokio_postgres::Row;
+use mek_db::pg::tokio_postgres::{GenericClient, Row, Transaction};
+
+/// The first key of the advisory lock a repository's writes hold, apart from the other crates'.
+const LOCK: i32 = 1_505_733_268;
 
 pub struct PgStore {
     pool: Pool,
@@ -22,6 +26,18 @@ fn big(n: u64) -> Result<i64, StoreError> {
 /// The owner and name of `scope`.
 fn names(scope: &Scope) -> Result<(&str, &str), StoreError> {
     Ok((scope.tenant_name(), scope.repository_name().ok_or_else(|| store("the scope is no repository"))?))
+}
+
+async fn hold(tx: &Transaction<'_>, scope: &Scope) -> Result<(), StoreError> {
+    tx.execute("SELECT pg_advisory_xact_lock($1, hashtext($2))", &[&LOCK, &scope.to_string()]).await.map_err(store)?;
+    Ok(())
+}
+
+/// Whether the repository follows GitHub's issues: it does without a row.
+async fn follows(client: &impl GenericClient, owner: &str, name: &str) -> Result<bool, StoreError> {
+    let sql = "SELECT follows_github FROM mek_issue_home WHERE tenant = $1 AND repository = $2";
+    let row = client.query_opt(sql, &[&owner, &name]).await.map_err(store)?;
+    Ok(row.is_none_or(|row| row.get("follows_github")))
 }
 
 fn entry(row: &Row) -> Result<Entry, StoreError> {
@@ -51,11 +67,41 @@ impl Store for PgStore {
         })
     }
 
+    fn follows_github<'a>(&'a self, scope: &'a Scope) -> BoxFut<'a, Result<bool, StoreError>> {
+        Box::pin(async move {
+            let (owner, name) = names(scope)?;
+            let client = self.pool.get().await.map_err(store)?;
+            follows(&**client, owner, name).await
+        })
+    }
+
+    fn set_follows_github<'a>(&'a self, scope: &'a Scope, stopped_ms: Option<i64>) -> BoxFut<'a, Result<(), StoreError>> {
+        Box::pin(async move {
+            let (owner, name) = names(scope)?;
+            let mut client = self.pool.get().await.map_err(store)?;
+            let tx = client.transaction().await.map_err(store)?;
+            hold(&tx, scope).await?;
+            tx.execute(
+                "INSERT INTO mek_issue_home (tenant, repository, follows_github, stopped_ms) VALUES ($1, $2, $3, $4) \
+                 ON CONFLICT (tenant, repository) DO UPDATE \
+                 SET follows_github = EXCLUDED.follows_github, stopped_ms = EXCLUDED.stopped_ms",
+                &[&owner, &name, &stopped_ms.is_none(), &stopped_ms],
+            )
+            .await
+            .map_err(store)?;
+            tx.commit().await.map_err(store)
+        })
+    }
+
     fn import<'a>(&'a self, scope: &'a Scope, from: Cursor, page: &'a Page) -> BoxFut<'a, Result<bool, StoreError>> {
         Box::pin(async move {
             let (owner, name) = names(scope)?;
             let mut client = self.pool.get().await.map_err(store)?;
             let tx = client.transaction().await.map_err(store)?;
+            hold(&tx, scope).await?;
+            if !follows(&*tx, owner, name).await? {
+                return Ok(false);
+            }
             let start = Cursor::default();
             tx.execute(
                 "INSERT INTO mek_issue_sync (tenant, repository, since_ms, skip, anchor, complete) VALUES ($1, $2, $3, $4, $5, FALSE) \
