@@ -1517,34 +1517,33 @@ fn repo_rules_has_a_size_and_a_time_limit() {
     let long = format!("[[forbid]]\nid = \"no\"\nwhy = \"{}\"\nfiles = [\"*.md\"]\npattern = \"x\"\n", "w".repeat(4 << 10));
     let looping = format!("l{}", "/y".repeat(63));
     let (small, short) = (Limits { mib: 64, ..LIMITS }, Limits { work: Duration::from_millis(60), ..LIMITS });
-    // Under what the problems that repo-rules keeps take, which is at most 16 MiB of text, and once more to report them.
-    let tiny = Limits { mib: 16, ..LIMITS };
     let paths: Vec<String> = (0..20_000).map(|n| format!("{n}.md")).collect();
     // Long reasons: repo-rules keeps only the first problems and counts the rest, which stays within the memory.
     let mut give = |_: &str| "x\nx\nx\nx\n".to_owned();
     let many = rules_by(&mek_bin(), small, &long, &paths, &[], &mut give).expect("an answer");
     assert_eq!((many.outcome, many.value["title"].as_str()), (mek_runs::Outcome::Failed, Some("80000 problems")), "{}", many.summary);
-    let cases = [
-        // Long targets.
-        (links, "[a](l) [b](l) [c](l) [d](l)\n".to_owned(), "y".repeat(4_000), tiny, "more than 16 MiB"),
-        // Links that lead back to themselves.
-        (links, "[a](l)\n".repeat(50), looping, short, "more than 0.06 s of processor time"),
-    ];
-    for (rules, text, target, limits, says) in cases {
-        let links: &[(&str, String)] = if target.is_empty() { &[] } else { &[("l", target)] };
-        let mut given = 0;
-        let mut give = |_: &str| {
-            given += 1;
-            text.clone()
-        };
-        let within = rules_by(&mek_bin(), LIMITS, rules, &paths[..1], links, &mut give).expect("an answer");
-        assert_eq!(within.outcome, mek_runs::Outcome::Failed);
-        let count = text.matches(['x', '[']).count();
-        assert_eq!(within.value["title"], format!("{count} problems"), "{}", within.summary);
-        let why = rules_by(&mek_bin(), limits, rules, &paths, links, &mut give).expect_err("past a limit");
-        assert!((3..20_000).contains(&given), "{given} files given: {why:?}");
-        assert!(matches!(&why, Unjudged::Files(why) if why.contains(says)), "{why:?}");
-    }
+    // Many long values: an `agree` keeps up to 64 MiB of them, which with the process is over its memory.
+    let values = "[[agree]]\nid = \"v\"\nwhy = \"w\"\nat = [{ file = \"*.md\", pattern = '^(y+)$' }]\n";
+    let mut given = 0;
+    let mut give = |_: &str| {
+        given += 1;
+        format!("{}\n", "y".repeat(4_000)).repeat(4)
+    };
+    let why = rules_by(&mek_bin(), small, values, &paths, &[], &mut give).expect_err("past a limit");
+    assert!((3..20_000).contains(&given), "{given} files given: {why:?}");
+    assert!(matches!(&why, Unjudged::Files(why) if why.contains("more than 64 MiB")), "{why:?}");
+    // Links that lead back to themselves.
+    let (text, target) = ("[a](l)\n".repeat(50), [("l", looping)]);
+    let mut given = 0;
+    let mut give = |_: &str| {
+        given += 1;
+        text.clone()
+    };
+    let within = rules_by(&mek_bin(), LIMITS, links, &paths[..1], &target, &mut give).expect("an answer");
+    assert_eq!((within.outcome, within.value["title"].as_str()), (mek_runs::Outcome::Failed, Some("50 problems")), "{}", within.summary);
+    let why = rules_by(&mek_bin(), short, links, &paths, &target, &mut give).expect_err("past a limit");
+    assert!((3..20_000).contains(&given), "{given} files given: {why:?}");
+    assert!(matches!(&why, Unjudged::Files(why) if why.contains("more than 0.06 s of processor time")), "{why:?}");
 }
 
 /// The scan of the sources answers within its limits, and past one it says which.
