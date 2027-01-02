@@ -672,7 +672,7 @@ What each rule is for: the repository may be hostile, and a token reads every cr
 
 **crates.io stands in** only when muztazh can't be reached, or answers 401 or a 5xx whose text doesn't have `muztazh-held:`. `mek job` asks muztazh itself to
 know: what cargo prints is the repository's to shape. The log says so in capitals, and a 401 as a setup error. Every other failure fails the
-job: a held version with its name, when it may pass and what to do; "no matching version" with the remark that one may be held.
+job, a token that mek gave out already included: a held version with its name, when it may pass and what to do; "no matching version" with the remark that one may be held.
 
 **With the crate cache**, the index is in the name of the copy, as cargo 1.101.0 names three directories by it: crates.io's are
 `index.crates.io-1949cf8c6b5b557f` under `registry/index`, `registry/cache` and `registry/src`, another index's have its host and another hash (seen

@@ -37,9 +37,9 @@ whether it changes anything, and becomes a command and an MCP tool.
 | `mek run why RUN` | `run_why` | only why it is red: the first failed job, its step and the first error, in at most 10 KB | 1 |
 | `mek run wait RUN [--timeout]` | `run_wait` | the same, when it has finished | 1 |
 | `mek run log JOB [--tail]` | `run_log` | one job's log | 1 |
-| `mek pr checks NUMBER` | `pr_checks` | every check on the newest commit, and one verdict | 1 |
-| `mek pr stack NUMBER` | `pr_stack` | the stack it is in, bottom first, each layer's verdict against the branch it lands on ([stacks.md](stacks.md)) | 2 |
-| `mek pr land NUMBER` | `pr_land` | changes: lands the stack up to it, bottom first, all or nothing, with no push and no check run again; main runs once, on the top layer (docs/stacks.md) | 2 |
+| `mek pr checks gh-N` | `pr_checks` | every check on the newest commit, and one verdict | 1 |
+| `mek pr stack gh-N` | `pr_stack` | the stack it is in, bottom first, each layer's verdict against the branch it lands on ([stacks.md](stacks.md)) | 2 |
+| `mek pr land gh-N` | `pr_land` | changes: lands the stack up to it, bottom first, all or nothing, with no push and no check run again; main runs once, on the top layer (docs/stacks.md) | 2 |
 | `mek mcp` | | all of these as tools | 1 |
 
 **Every action in the app is one of these, and every one of these is in the app** (owner, 2026-12-17).
@@ -168,7 +168,7 @@ The jobs that answer the same on every system (`format`, `goFormat`, `shellLint`
 mek's: `mek check` runs those the pipeline calls for on this one, before the push.
 
 ```text
-$ mek check --pr 12
+$ mek check --pr gh-12
 Checking 3 changed files on origin/main 1a2b3c4d; 1 untracked file left out
   reused   shellLint  passed on the same files 12m ago
   passed   textLint  0.4s
@@ -181,7 +181,7 @@ not formatted: app
 
 Left to mek: lint, test.
 1 failed, 1 passed, 1 reused in 2.3s.
-Sent 2 answers for #12: for a push of these files, while origin/main is at 1a2b3c4d.
+Sent 2 answers for gh-12: for a push of these files, while origin/main is at 1a2b3c4d.
 ```
 
 - **What it checks:** the tracked files, committed or not, merged with the remote's default branch as last fetched (`--base`
@@ -199,7 +199,7 @@ Sent 2 answers for #12: for a push of these files, while origin/main is at 1a2b3
   `MEK_DAEMON_TOKEN`. mek takes one only under [its rules](design.md#answers-from-the-owners-machine): that pull
   request, a listed key, `trust` set to `local`, and the same inputs. `format` and `textLint` read every file, so any
   commit to main changes theirs: `git fetch` first.
-- **Which pull request:** `--pr N`, or `--pr` alone for the open one of the branch that HEAD is pushed to (`@{push}`, else its
+- **Which pull request:** `--pr gh-N` (or `--pr N`), or `--pr` alone for the open one of the branch that HEAD is pushed to (`@{push}`, else its
   own name), found on GitHub with the token `mek pr` uses and shown with its title before anything runs. Where the pushes go to
   another repository, such as a fork, or git doesn't say where, it asks for the number.
 - **What it asks first,** with `--pr`: mek, whether it lists the key, the repository's `trust` and `packages` settings, and
@@ -211,6 +211,9 @@ Sent 2 answers for #12: for a push of these files, while origin/main is at 1a2b3
   each pull request in 14 days (2027-01-01, `git log` of main against each `refs/pull/N/head`'s commit time; simee 1,357,
   erk 72, mek 328), none merged in the 2 minutes before it for 65%, 96% and 79%, and in the 15 minutes before for 17%, 74%
   and 34%. So fetch, check and push in one go.
+- **When mek disagrees:** mek runs each job again itself after it took your pass. If it fails there, `mek` on the pull request
+  turns red and names your key, and your next passes for the same files don't count until mek's own run passes
+  ([the rules](design.md#answers-from-the-owners-machine)).
 - **What it reuses:** its own signed passes on the same inputs, kept in the git directory (`mek-check`, 200 at most);
   `--fresh` runs all again.
 - **Exit codes:** 0 when all passed; 1 when one failed; 2 when nothing could be checked, such as without a pipeline, on a

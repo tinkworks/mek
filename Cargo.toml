@@ -72,6 +72,8 @@ rmcp = { version = "3.13", default-features = false, features = ["server"] }
 thiserror = "2"
 # Repository files in TOML (mek-github). Parsing only: nothing here writes TOML.
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
+# Its tokens, for the limits on a repository's TOML (mek-github): `toml` reads with the same.
+toml_parser = { version = "1.1.7", default-features = false }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "time", "sync", "signal"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }

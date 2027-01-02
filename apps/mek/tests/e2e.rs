@@ -1330,6 +1330,7 @@ fn readme_route_table_matches_the_routers() {
         routes("fn issue_routes(", "public"),
         routes("fn act_routes(", "public"),
         routes("fn github_routes(", "public"),
+        routes("fn request_routes(", "public"),
         routes("fn settings_routes(", "public"),
         routes("fn write_routes(", "public"),
         routes("fn agent_routes(", "public"),
@@ -1540,6 +1541,18 @@ fn repo_rules_has_a_size_and_a_time_limit() {
         assert!((3..20_000).contains(&given), "{given} files given: {why:?}");
         assert!(matches!(&why, Unjudged::Files(why) if why.contains(says)), "{why:?}");
     }
+}
+
+/// The scan of the sources answers within its limits, and past one it says which.
+#[test]
+fn a_scan_of_the_sources_has_a_time_limit() {
+    use mek_github::parser::{Limits, Unjudged};
+    use mek_github::sources::{LIMITS, platforms_by};
+    let text = "#[cfg(target_os = \"macos\")]\nfn f() {}\n".repeat(500);
+    assert_eq!(platforms_by(&mek_bin(), LIMITS, &text, (1, 1)).expect("an answer"), 1);
+    let short = Limits { work: Duration::from_millis(60), ..LIMITS };
+    let why = platforms_by(&mek_bin(), short, &text, (200, 20)).expect_err("past the limit");
+    assert!(matches!(&why, Unjudged::Files(why) if why.contains("more than 0.06 s of processor time")), "{why:?}");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3364,39 +3377,39 @@ async fn checks_the_pull_of_the_branch(s: &mek_testkit::Scratch, server: &str, b
     };
     git(&work, &["remote", "add", "origin", &url("o/r")]);
     let (code, said) = find(&[]);
-    assert!(code == Some(0) && said.contains("For #7: From main\n") && said.contains("Sent 1 answer for #7"), "{said}");
+    assert!(code == Some(0) && said.contains("For gh-7: From main\n") && said.contains("Sent 1 answer for gh-7"), "{said}");
 
     // A branch made from another's follows it, and is pushed under its own name.
     git(&work, &["update-ref", "refs/remotes/origin/part-1", "HEAD"]);
     git(&work, &["checkout", "-q", "-b", "part-2", "origin/part-1"]);
     let (code, said) = find(&[]);
-    assert!(code == Some(2) && said.contains("part-2 has no open pull request in o/r") && !said.contains("#8"), "{said}");
+    assert!(code == Some(2) && said.contains("part-2 has no open pull request in o/r") && !said.contains("gh-8"), "{said}");
 
     // One that goes to another branch than the files were merged with.
     git(&work, &["checkout", "-q", "-b", "part-1", "origin/part-1"]);
     let (code, said) = find(&[]);
     assert!(
-        code == Some(3) && said.contains("#8 goes to part-0, and these files are merged with origin/main") && !said.contains("passed"),
+        code == Some(3) && said.contains("gh-8 goes to part-0, and these files are merged with origin/main") && !said.contains("passed"),
         "{said}"
     );
     git(&work, &["update-ref", "refs/remotes/origin/part-0", base]);
     git(&work, &["commit", "-q", "--allow-empty", "-m", "main moved"]);
     git(&work, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
-    // A receipt is for one pull request: those sent for #7 don't do.
+    // A receipt is for one pull request: those sent for gh-7 don't do.
     let (code, said) = find(&["--base", "origin/part-0", "--fresh"]);
-    assert!(code == Some(0) && said.contains("Sent 1 answer for #8"), "{said}");
+    assert!(code == Some(0) && said.contains("Sent 1 answer for gh-8"), "{said}");
     git(&work, &["update-ref", "refs/remotes/origin/main", base]);
 
     // One that goes to a branch without a pull request: mek runs nothing for it.
     git(&work, &["update-ref", "refs/remotes/origin/dev", base]);
     git(&work, &["checkout", "-q", "-b", "lone"]);
     let (code, said) = find(&["--base", "origin/dev"]);
-    assert!(code == Some(3) && said.contains("#4 goes to dev, which is neither") && !said.contains("Sent"), "{said}");
+    assert!(code == Some(3) && said.contains("gh-4 goes to dev, which is neither") && !said.contains("Sent"), "{said}");
 
-    // `gh pr checkout` of a fork's: it follows the pull request's ref, or the fork by its URL. #9 is somebody else's.
+    // `gh pr checkout` of a fork's: it follows the pull request's ref, or the fork by its URL. gh-9 is somebody else's.
     let elsewhere = |want: &str| {
         let (code, said) = find(&[]);
-        assert!(code == Some(2) && said.contains(want) && said.contains("--pr N") && !said.contains("#9"), "{said}");
+        assert!(code == Some(2) && said.contains(want) && said.contains("--pr gh-N") && !said.contains("gh-9"), "{said}");
     };
     git(&work, &["checkout", "-q", "-b", "patch-1"]);
     git(&work, &["config", "branch.patch-1.remote", "origin"]);
@@ -3485,14 +3498,14 @@ async fn mek_check_sends_what_passed_and_reuses_it() {
 
     // Answers that wouldn't count: mek is asked first, and no job runs.
     let (code, said) = check(&s, &["--pr", "7", "--server", &server]);
-    assert!(code == Some(3) && said.contains("Nothing run: an answer for #7 wouldn't count, as the repository's `trust`"), "{said}");
+    assert!(code == Some(3) && said.contains("Nothing run: an answer for gh-7 wouldn't count, as the repository's `trust`"), "{said}");
     assert!(!said.contains("passed"), "{said}");
     set(mek_settings::Key::Trust, "local").await;
     // The inputs are those of jobs that see these packages.
     set(mek_settings::Key::Packages, "nasm").await;
     let (code, said) = check(&s, &["--pr", "7", "--server", &server]);
     assert_eq!(code, Some(0), "{said}");
-    assert!(said.contains("2 passed in") && said.contains("Sent 2 answers for #7"), "{said}");
+    assert!(said.contains("2 passed in") && said.contains("Sent 2 answers for gh-7"), "{said}");
 
     // The server has them: a job with the same inputs takes one, and only in that pull request.
     let store = mek_git::Store::new(s.join("git"));
@@ -5230,6 +5243,21 @@ async fn grotz_assign_says_what_it_needs_and_not_the_shared_name() {
     assert!(!ok && said.contains("--shared") && !said.contains("sekrit"), "{said}");
 }
 
+/// `mek requests` needs the server's database, and only the two exceptions that remove a request.
+#[tokio::test]
+async fn requests_commands_say_what_they_need() {
+    let run = async |args: &[&str]| {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_mek"));
+        command.arg("requests").args(args).env_remove("DATABASE_URL").env_remove("DATABASE_URL_DIRECT");
+        let out = command.output().await.expect("mek runs");
+        (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    };
+    let (ok, said) = run(&["deleted", "acme/widgets"]).await;
+    assert!(!ok && said.contains("DATABASE_URL"), "{said}");
+    let (ok, said) = run(&["remove", "acme/widgets", "1", "--why", "ownership-transfer"]).await;
+    assert!(!ok && said.contains("legal-takedown"), "{said}");
+}
+
 /// Errors of the command line name the cause and the next step, and no answer is made up.
 #[tokio::test]
 async fn command_line_errors_say_what_to_do() {
@@ -6014,7 +6042,9 @@ async fn mek_serve_signs_anyone_in_only_with_accounts_open() {
 /// The requests store contract runs in memory always, and on Postgres when a test database is set.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stranger_requests_on_test_backend() {
-    mek_server::requests::conformance::run(&mek_server::requests::MemRequests::new()).await;
+    let clock = Arc::new(mek_core::clock::Fake::at_unix(1_000));
+    let memory = mek_server::requests::MemRequests::new(clock.clone());
+    mek_server::requests::conformance::run(&memory, memory.actions(), &clock).await;
     #[cfg(feature = "postgres")]
     {
         let db = test_database().await;
@@ -6027,7 +6057,9 @@ async fn stranger_requests_on_test_backend() {
             // Small caps: filling a tenant to the server's 3,000 took 27 s on pgmem (#357). Memory, above
             // and in mek-server's unit tests, checks the server's own caps.
             let small = mek_server::requests::conformance::SMALL;
-            mek_server::requests::conformance::run(&mek_server::requests::PgRequests::with_caps(pool, small)).await;
+            let log = mek_settings::action::PgStore::new(pool.clone(), clock.clone());
+            let store = mek_server::requests::PgRequests::with_caps(pool, clock.clone(), small);
+            mek_server::requests::conformance::run(&store, &log, &clock).await;
         }
     }
 }
@@ -6037,11 +6069,11 @@ async fn stranger_requests_on_test_backend() {
 #[cfg(feature = "postgres")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_version_before_deletes_no_request_on_test_backend() {
-    use mek_server::requests::{NewRequest, PgRequests, Requests as _};
+    use mek_server::requests::{NewRequest, Page, PgRequests, Requests as _};
     let Some(db) = test_database().await else { return };
     test_migrator(Some(&db)).up_all().await.expect("migrations");
     let pool = mek_db::pg::pool(db.url(), 2).expect("pool");
-    let store = PgRequests::new(pool.clone());
+    let store = PgRequests::new(pool.clone(), Arc::new(mek_core::clock::System));
     let scope = mek_settings::store::Scope::repository("rolled-back", "r").expect("scope");
     for (title, at_ms) in [("old", 5), ("new", 9)] {
         store.add(&NewRequest::new(scope.clone(), title, "", at_ms).expect("a request")).await.expect("add");
@@ -6055,7 +6087,7 @@ async fn the_version_before_deletes_no_request_on_test_backend() {
         .await
         .expect("it keeps the next one");
     tx.commit().await.expect("commit");
-    let titles = async || store.list(&scope, 10).await.expect("list").into_iter().map(|r| r.title).collect::<Vec<_>>();
+    let titles = async || store.list(&scope, Page::first(10)).await.expect("list").into_iter().map(|r| r.title).collect::<Vec<_>>();
     assert_eq!(titles().await, ["its", "new", "old"]);
 
     let tx = c.transaction().await.expect("begin");
@@ -6064,6 +6096,19 @@ async fn the_version_before_deletes_no_request_on_test_backend() {
     tx.commit().await.expect("commit");
     assert_eq!(titles().await, ["its", "new"]);
     assert_eq!(c.execute(old, &[&"rolled-back", &99i64]).await.expect("no error"), 0, "the setting ended with its transaction");
+
+    // The version before migration 52 shows a deleted request and counts it: nothing of it is lost (docs/requests.md).
+    let who = mek_server::requests::Who { name: mek_settings::action::Name::new("max").expect("a name"), admin: true };
+    let all = mek_server::requests::Which::All;
+    let counted = store.count(&scope, &all).await.expect("count");
+    store.delete(&scope, &all, &counted, &who, 1).await.expect("delete");
+    assert_eq!(titles().await, Vec::<String>::new());
+    let list = "SELECT title FROM mek_stranger_request WHERE tenant = $1 AND repository = $2 ORDER BY id DESC LIMIT $3";
+    let rows = c.query(list, &[&"rolled-back", &"r", &10i64]).await.expect("its list");
+    assert_eq!(rows.iter().map(|r| r.get::<_, String>(0)).collect::<Vec<_>>(), ["its", "new"]);
+    let count = "SELECT count(*), count(*) FILTER (WHERE repository = $2) FROM mek_stranger_request WHERE tenant = $1";
+    let row = c.query_one(count, &[&"rolled-back", &"r"]).await.expect("its count");
+    assert_eq!((row.get::<_, i64>(0), row.get::<_, i64>(1)), (2, 2));
 }
 
 /// Box runs kept for the next mek (mek#387): in memory and on Postgres.
@@ -6161,8 +6206,12 @@ async fn no_agent_token_gets_a_strangers_request_from_any_route() {
     let state = AppState::new(Config {
         settings: Some(mek_server::settings::SettingsApi::new(tokens.clone(), Arc::new(mek_settings::store::MemStore::new()))),
         requests: Some(
-            mek_server::requests::RequestsApi::new(tokens.clone(), Arc::new(mek_server::requests::MemRequests::new()), clock.clone())
-                .for_repositories(["acme/widgets"]),
+            mek_server::requests::RequestsApi::new(
+                tokens.clone(),
+                Arc::new(mek_server::requests::MemRequests::new(clock.clone())),
+                clock.clone(),
+            )
+            .for_repositories(["acme/widgets"]),
         ),
         checks: Some(mek_server::checks::ChecksApi::new(tokens, checks_store(None, &clock).await)),
         clock,
@@ -6187,6 +6236,17 @@ async fn no_agent_token_gets_a_strangers_request_from_any_route() {
         let (code, body) = send("GET", "/api/repos/acme/widgets/requests", Some(format!("Bearer {token}")), "").await;
         assert_eq!(code, 403, "{body}");
     }
+    // A second one, deleted: it is in the store too, and the walk below asks for it as well.
+    assert_eq!(send("POST", "/api/repos/acme/widgets/requests", None, &sent.to_string()).await.0, 202);
+    let maintainer = || Some(format!("Bearer {MAINTAINER}"));
+    let (_, asked) = send("POST", "/api/repos/acme/widgets/requests/delete", maintainer(), r#"{"ids":[2]}"#).await;
+    let confirm = serde_json::from_str::<serde_json::Value>(&asked).expect("json")["confirm"].clone();
+    let confirmed = serde_json::json!({ "ids": [2], "confirm": confirm }).to_string();
+    let (code, done) = send("POST", "/api/repos/acme/widgets/requests/delete", maintainer(), &confirmed).await;
+    assert_eq!(code, 200, "{done}");
+    let entry = serde_json::from_str::<serde_json::Value>(&done).expect("json")["entry"].to_string();
+    let (_, deleted) = send("GET", "/api/repos/acme/widgets/requests/deleted", maintainer(), "").await;
+    assert!(deleted.contains(STRANGER_MARK), "who deleted it still reads it: {deleted}");
 
     let commit = "c".repeat(40);
     let hash = "d".repeat(64);
@@ -6198,6 +6258,7 @@ async fn no_agent_token_gets_a_strangers_request_from_any_route() {
             .replace("{owner}", "acme")
             .replace("{repo}", "widgets")
             .replace("{key}", "trust")
+            .replace("/deletions/{id}", &format!("/deletions/{entry}"))
             .replace("{ref}", &commit)
             .replace("{hash}", &hash)
             .replace("{index}", "0")
@@ -6214,6 +6275,8 @@ async fn no_agent_token_gets_a_strangers_request_from_any_route() {
         }
     }
     assert!(asked >= 6 * 15, "the walk asked every route: {asked}");
+    let (_, still) = send("GET", "/api/repos/acme/widgets/requests/deleted", maintainer(), "").await;
+    assert_eq!(still, deleted, "no agent restored it");
     srv.shutdown().await;
 }
 

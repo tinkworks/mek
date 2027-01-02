@@ -641,10 +641,8 @@ impl Mek {
                 Ok(r) => r,
                 Err(e) => return Ok(Err(anyhow::Error::from(e))),
             };
-            if r.status == StatusCode::GONE {
-                let why = "mek gave this job's token out already, or has none for it".to_owned();
-                return Ok(Ok(mek_machines::muztazh::Answer::Down { why, setup: false }));
-            }
+            // No outage of muztazh's, so no reason for crates.io: this machine can't run the job.
+            anyhow::ensure!(r.status != StatusCode::GONE, "mek gave this job's token for muztazh out already, or has none for it");
             if not_yet(r.status) {
                 return Ok(Err(anyhow::anyhow!("mek answered {} for the crates' token", r.status)));
             }

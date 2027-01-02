@@ -11,6 +11,7 @@ use crate::parser::{Limits, Running, Stopped, Unjudged, heard, receive, receive_
 use crate::pipeline::{
     Context, MAX_API_READS, MAX_MIRROR_FILES, MAX_REPO_FILES, MAX_REPO_TEXT, MAX_TEXT, RulesFile, unanswered as no_answer,
 };
+use crate::repo_toml;
 use crate::turns::{BUSY, PATIENCE, RULES, with_run};
 use mek_runs::{Answer, Kind, Outcome};
 use repo_rules::{Entry, Found, Rules};
@@ -118,12 +119,13 @@ fn agree_files(text: &str) -> Option<HashSet<String>> {
         #[serde(default)]
         agree: Vec<Agree>,
     }
-    let rules: Rules = toml::from_str(text).ok()?;
+    let rules: Rules = repo_toml::parse(text).ok()?;
     Some(rules.agree.into_iter().flat_map(|agree| agree.at.into_iter().map(|at| at.file)).collect())
 }
 
 /// For each entry, whether the check's answer depends on it (`Context::repo_inputs`); `None` for rules that can't be read.
 fn reads(question: &Question) -> Option<Vec<bool>> {
+    repo_toml::check(&question.rules).ok()?;
     let rules = Rules::parse(&question.rules).ok()?;
     let scope = rules.scope(&[]).ok()?;
     let agree = agree_files(&question.rules)?;
@@ -180,6 +182,9 @@ fn readable(text: &str) -> String {
 
 /// The job's answer. `fetch` is asked for each file as repo-rules comes to it.
 fn judge(question: &Question, fetch: &mut Fetch<'_>) -> Result<Answer, mek_runs::Error> {
+    if let Err(why) = repo_toml::check(&question.rules) {
+        return failed("Couldn't check", &[format!("mek doesn't read `repo-rules.toml`: {why}")]);
+    }
     let rules = match Rules::parse(&question.rules) {
         Ok(rules) => rules,
         Err(error) => return failed("Rules can't be parsed", &[format!("{error:#}")]),
@@ -244,7 +249,14 @@ fn check(
         }
         (fetch.borrow_mut())(from, path)
     };
-    let mut read = |path: &str| ask(ReadFrom::Merge, path).map_err(anyhow::Error::msg)?.ok_or_else(|| anyhow::anyhow!("no {path}"));
+    let mut read = |path: &str| {
+        let text = ask(ReadFrom::Merge, path).map_err(anyhow::Error::msg)?.ok_or_else(|| anyhow::anyhow!("no {path}"))?;
+        // A boundary rule parses the manifest.
+        if path.ends_with("Cargo.toml") {
+            repo_toml::check(&text).map_err(|why| anyhow::anyhow!("mek doesn't read {path}: {why}"))?;
+        }
+        Ok(text)
+    };
     let mut at_base = |path: &str| ask(ReadFrom::Base, path).map_err(anyhow::Error::msg);
     let tree = links_followed(entries, links, |link| ask(ReadFrom::Target, link));
     // As the command line: a link to a folder is no file, and no `files` pattern reads it.
@@ -345,9 +357,10 @@ fn judge_by(program: &Path, limits: Limits, running: &Running, question: &Questi
     with_process((program, limits, running), |from, out, sent| answer(question, fetch, sent, from, out))
 }
 
-/// Does `work`, which starts a process with what it is given, in the turn of `repository`'s call. The process ends with the
-/// run, and the turn when the call's time is over, also when `work` is at a read that doesn't end.
-async fn in_turn<T: Send + 'static>(
+/// Does `work`, which starts a process with `limits` and what it is given, in the turn of `repository`'s call. The process
+/// ends with the run, and the turn when the call's time is over, also when `work` is at a read that doesn't end.
+pub(crate) async fn in_turn<T: Send + 'static>(
+    limits: Limits,
     repository: String,
     first: bool,
     patience: Duration,
@@ -360,10 +373,10 @@ async fn in_turn<T: Send + 'static>(
         // Dropped before the turn is, so that no two processes run.
         let _ends = running.ends_with_run();
         let done = tokio::task::spawn_blocking(move || work(&running));
-        if let Ok(done) = tokio::time::timeout(LIMITS.wait.saturating_add(SLACK), done).await {
+        if let Ok(done) = tokio::time::timeout(limits.wait.saturating_add(SLACK), done).await {
             done.map_err(|_| stopped)
         } else {
-            tracing::warn!(repository, "a read for repoRules() didn't end: its call goes on without it");
+            tracing::warn!(repository, "a read for a process didn't end: its call goes on without it");
             Err("mek couldn't read the files in time")
         }
     };
@@ -432,7 +445,7 @@ impl Mirrored {
 
     /// The target of the symbolic link whose blob has this id, as [`Mirrored::read`].
     fn target(&mut self, id: &str) -> Option<Result<Option<String>, String>> {
-        match self.mirror.as_ref()?.blobs(&[id], MAX_TARGET).map(|blobs| blobs.into_iter().next()) {
+        match self.mirror.as_ref()?.blobs(&[id], MAX_TARGET, MAX_TARGET).map(|blobs| blobs.into_iter().next()) {
             Ok(Some(mek_git::Blob::TooLarge(_))) => Some(Ok(Some(TARGET_TOO_LONG.to_owned()))),
             blob => self.text(id, blob.map(|blob| blob.unwrap_or(mek_git::Blob::Missing))),
         }
@@ -509,7 +522,7 @@ impl Context<'_> {
             Some(program) => reads_by(program, LIMITS, running, &question),
             None => Ok(reads(&question)),
         };
-        let done = in_turn(self.github.repository_name(), self.goes_first(), NAMING_PATIENCE, work).await;
+        let done = in_turn(LIMITS, self.github.repository_name(), self.goes_first(), NAMING_PATIENCE, work).await;
         done.ok()?.ok()?.filter(|read| read.len() == entries.len())
     }
 
@@ -526,8 +539,13 @@ impl Context<'_> {
             }
             RulesFile::TooLarge => {
                 return failed(
-                    "Too large to check",
-                    format!("`repo-rules.toml` is over {} KiB, the most mek reads of it.", MAX_TEXT >> 10),
+                    "Couldn't check",
+                    format!(
+                        "`repo-rules.toml` is over what mek reads of it: {} KiB, with at most {} keys and brackets inside each other, and {} keys, values and signs in all.",
+                        repo_toml::MAX_BYTES >> 10,
+                        repo_toml::MAX_LEVELS,
+                        repo_toml::MAX_SIZE.tokens
+                    ),
                 );
             }
             RulesFile::Text(text) => text,
@@ -547,7 +565,7 @@ impl Context<'_> {
                 None => judge(&question, fetch).map_err(|error| Unjudged::Files(error.to_string())),
             }
         };
-        let mut checking = std::pin::pin!(in_turn(self.github.repository_name(), self.goes_first(), PATIENCE, work));
+        let mut checking = std::pin::pin!(in_turn(LIMITS, self.github.repository_name(), self.goes_first(), PATIENCE, work));
         let mut api = FromApi { github: self.github, base: self.base, merge: self.merge, total: 0, calls: 0, unread: None };
         let done = loop {
             tokio::select! {
@@ -761,10 +779,10 @@ mod tests {
             });
             let _ = ended.send(done.is_ok());
         };
-        let run = tokio::spawn(in_turn("o/dropped".to_owned(), true, PATIENCE, work));
+        let run = tokio::spawn(in_turn(LIMITS, "o/dropped".to_owned(), true, PATIENCE, work));
         is_started.recv().await.expect("it runs");
         run.abort();
         assert_eq!(is_ended.recv().await, Some(true), "what it writes has an end");
-        in_turn("o/next".to_owned(), true, PATIENCE, |_: &Running| ()).await.expect("its turn");
+        in_turn(LIMITS, "o/next".to_owned(), true, PATIENCE, |_: &Running| ()).await.expect("its turn");
     }
 }

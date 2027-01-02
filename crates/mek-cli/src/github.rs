@@ -321,7 +321,7 @@ impl GitHub {
         let [pull] = found.as_slice() else {
             let count = if found.is_empty() { "no" } else { "more than one" };
             let branch = Text::line(branch);
-            return Err(Error::Usage(format!("{} has {count} open pull request in {repo}: name one with --pr N", branch.as_str())));
+            return Err(Error::Usage(format!("{} has {count} open pull request in {repo}: name one with --pr gh-N", branch.as_str())));
         };
         let (main, mut on) = (&pull.base.repo.default_branch, pull.base.name.clone());
         // The rule of mek's worker (`layer_below`), with its limit.
@@ -356,7 +356,7 @@ impl GitHub {
         let full = first.base.repo.full_name.clone();
         let own = |pull: &StackPull| pull.head.repo.as_ref().is_some_and(|r| r.full_name.eq_ignore_ascii_case(&full));
         if first.state != "open" || !own(&first) {
-            return Err(Error::Usage(format!("#{number} isn't an open pull request from a branch of {repo}")));
+            return Err(Error::Usage(format!("gh-{number} isn't an open pull request from a branch of {repo}")));
         }
         let mut below = Vec::new();
         let mut at = first.base.name.clone();
@@ -371,12 +371,12 @@ impl GitHub {
             let (Some(pull), None) = (found.next(), found.next()) else {
                 let text = Text::line(&at);
                 return Err(Error::Usage(format!(
-                    "#{number} is in a stack on {}, which no one open pull request has as its branch",
+                    "gh-{number} is in a stack on {}, which no one open pull request has as its branch",
                     text.as_str()
                 )));
             };
             if pull.number == first.number || below.iter().any(|p: &StackPull| p.number == pull.number) {
-                return Err(Error::Usage(format!("#{number}'s branches go round in a circle")));
+                return Err(Error::Usage(format!("gh-{number}'s branches go round in a circle")));
             }
             at.clone_from(&pull.base.name);
             below.push(pull);

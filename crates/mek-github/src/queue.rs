@@ -4,13 +4,19 @@ use crate::group::queues::{Candidate, MergeQueue};
 use crate::rerun::RerunJob;
 use crate::settings::Repository;
 use mek_core::clock::lock;
-use mek_runs::{Commit, RunConclusion, RunStatus};
+use mek_runs::{Commit, RunConclusion, RunId, RunStatus};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
 /// More than this many waiting deliveries are refused, and GitHub shows those deliveries as failed.
 pub(crate) const MAX_WAITING: usize = 300;
+
+/// The most runs of one repository whose local answers are checked at once. They are apart from the repository's share of
+/// places.
+///
+/// [`MAX_WAITING`] of them may wait beside the deliveries: they never take a delivery's place there either.
+const MAX_LOCAL: usize = 2;
 
 /// What to look at. Nothing here says what it looked like when GitHub sent the event.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,6 +58,9 @@ pub(crate) enum Kind {
     /// A worktree's files that aren't pushed (#45). Two are the same when they are of one worktree, and the newer one
     /// takes the place of one that waits.
     Unpushed(crate::unpushed::UnpushedJob),
+    /// The local answers that this run took are to be checked, or were contradicted (#431). Nobody waits for it, so it goes
+    /// after everything else ([`Queue::take_except`]).
+    Local(RunId),
 }
 
 /// What a merge queue wants judged, checked with GitHub before anything is: the delivery is a hint.
@@ -78,6 +87,7 @@ impl PartialEq for Kind {
             (Kind::Mirror, Kind::Mirror) | (Kind::Push, Kind::Push) => true,
             (Kind::Rerun(a), Kind::Rerun(b)) => a == b,
             (Kind::Unpushed(a), Kind::Unpushed(b)) => a.worktree == b.worktree,
+            (Kind::Local(a), Kind::Local(b)) => a == b,
             _ => false,
         }
     }
@@ -125,7 +135,8 @@ impl Queue {
                 *older = job;
             }
         } else {
-            if waiting.jobs.len() >= MAX_WAITING {
+            let local = |job: &Job| matches!(job.kind, Kind::Local(_));
+            if waiting.jobs.iter().filter(|other| local(other) == local(&job)).count() >= MAX_WAITING {
                 return false;
             }
             waiting.jobs.push_back(job);
@@ -143,11 +154,18 @@ impl Queue {
 
     /// The first job that isn't the same as one in `busy`, which stays waiting: the worker looks at a pull
     /// request once at a time, and at different ones at once. A job whose repository has `for_one` in `busy` already
-    /// stays waiting too, and doesn't hold up the ones behind it. With `closing`, an empty queue closes.
+    /// stays waiting too, and doesn't hold up the ones behind it. A check of local answers is taken only when nothing else can
+    /// be, and at most [`MAX_LOCAL`] for a repository. With `closing`, an empty queue closes.
     pub(crate) fn take_except(&self, closing: bool, busy: &[Job], for_one: usize) -> Option<Job> {
         let mut waiting = lock(&self.waiting);
-        let full = |job: &Job| busy.iter().filter(|b| b.repository == job.repository).count() >= for_one;
-        let next = waiting.jobs.iter().position(|job| !busy.contains(job) && !full(job));
+        let local = |job: &Job| matches!(job.kind, Kind::Local(_));
+        let full = |job: &Job| {
+            let same = busy.iter().filter(|b| b.repository == job.repository && local(b) == local(job)).count();
+            same >= if local(job) { MAX_LOCAL } else { for_one }
+        };
+        let free = |job: &Job| !busy.contains(job) && !full(job);
+        let first = waiting.jobs.iter().position(|job| !local(job) && free(job));
+        let next = first.or_else(|| waiting.jobs.iter().position(free));
         let job = next.and_then(|at| waiting.jobs.remove(at));
         waiting.closed |= closing && waiting.jobs.is_empty() && busy.is_empty();
         job
@@ -211,6 +229,41 @@ mod tests {
         assert_eq!(queue.take_except(false, &busy, 2), Some(pull("octo/busy", 3)), "once one has ended");
     }
 
+    /// A check of local answers waits behind every push, whenever it came, takes none of their places, and is one of a few.
+    #[test]
+    fn local_answers_are_checked_when_nothing_else_waits() {
+        let repository = crate::fake::repository();
+        let of = |kind| Job { repository: repository.clone(), kind, installation: 1 };
+        let pull = |number| of(Kind::Pull(PullJob { number, push_time: None, receipt: 0 }));
+        let queue = Queue::default();
+        for job in [of(Kind::Local(1)), of(Kind::Local(2)), of(Kind::Local(3)), pull(1), pull(2), pull(3)] {
+            assert!(queue.push(job));
+        }
+        assert!(queue.push(of(Kind::Local(3))) && queue.len() == 6, "one look at a run is enough");
+        let mut busy: Vec<Job> = Vec::new();
+        while let Some(job) = queue.take_except(false, &busy, 2) {
+            busy.push(job);
+        }
+        assert_eq!(busy, [pull(1), pull(2), of(Kind::Local(1)), of(Kind::Local(2))]);
+        busy.remove(0);
+        assert_eq!(queue.take_except(false, &busy, 2), Some(pull(3)), "the checks take none of the pushes' places");
+    }
+
+    /// However many checks of local answers wait, a delivery is taken as before.
+    #[test]
+    fn waiting_checks_of_local_answers_cost_no_delivery() {
+        let of = |kind| Job { repository: crate::fake::repository(), kind, installation: 1 };
+        let pull = |number| of(Kind::Pull(PullJob { number, push_time: None, receipt: 0 }));
+        let max = u64::try_from(MAX_WAITING).expect("small");
+        let queue = Queue::default();
+        for run in 0..i64::try_from(max).expect("small") {
+            assert!(queue.push(of(Kind::Local(run))));
+        }
+        assert!(!queue.push(of(Kind::Local(-1))), "they have a limit of their own");
+        assert!((0..max).all(|number| queue.push(pull(number))));
+        assert!(!queue.push(pull(max)), "the deliveries' limit is as it was");
+    }
+
     /// Model (tear-pbt): whatever the order of events and work, each accepted event is followed by a
     /// look at its pull request or run, none waits twice, and the queue stays within its limit.
     mod model {
@@ -259,6 +312,7 @@ mod tests {
                 Kind::Push => (4, 0),
                 Kind::Rerun(_) => (5, 0),
                 Kind::Unpushed(_) => (6, 0),
+                Kind::Local(run) => (7, run.unsigned_abs()),
             }
         }
 

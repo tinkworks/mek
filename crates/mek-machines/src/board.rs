@@ -155,7 +155,8 @@ impl Board {
     }
 
     /// Job `id`'s token for muztazh, or why it has none, for its machine. Given once: what runs on the machine after the
-    /// fetch gets none, whatever it learned. `None` then, and for a job whose crates don't come through muztazh.
+    /// fetch gets none, whatever it learned. `None` then, for a job whose crates don't come through muztazh, and when asking
+    /// broke off.
     pub async fn crates_answer(&self, id: &str) -> Option<Answer> {
         let coming = {
             let mut jobs = lock(&self.jobs);
@@ -166,7 +167,7 @@ impl Board {
                 Crates::NotAsked => self.asking(&e.spec),
             }
         }?;
-        Some(coming.await.unwrap_or_else(|_| Answer::Down { why: "mek's own question to it broke off".to_owned(), setup: false }))
+        coming.await.inspect_err(|error| tracing::error!(id, %error, "asking muztazh for a job's token broke off")).ok()
     }
 
     /// Posts `spec` for a machine to take, replacing a job with the same id.

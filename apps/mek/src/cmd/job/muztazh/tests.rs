@@ -313,7 +313,6 @@ async fn without_a_token_the_job_does_as_mek_says() {
     for (given, says) in [
         (down(false), "MUZTAZH IS DOWN: no answer"),
         (down(true), "MUZTAZH ISN'T SET UP RIGHT"),
-        (None, "gave this job's token out already"),
     ] {
         let world = world("muztazh-no-token").await;
         *lock(&world.muztazh.given) = given;
@@ -322,6 +321,12 @@ async fn without_a_token_the_job_does_as_mek_says() {
         assert!(through.fell_back && log.contains(says), "{log}");
         assert!(lock(&world.muztazh.asked).is_empty());
     }
+    // Given out already: that is no outage of muztazh's.
+    let spent = self::world("muztazh-spent").await;
+    *lock(&spent.muztazh.given) = None;
+    let (through, done, _) = spent.fetch(env!("CARGO")).await;
+    let why = done.expect_err("no token");
+    assert!(!through.fell_back && !fails_the_check(&why) && why.to_string().contains("out already"), "{why:#}");
     let world = world("muztazh-refused").await;
     *lock(&world.muztazh.given) = Some(Answer::Refused { why: "no line for octo/repo".to_owned() });
     let why = world.fetch(env!("CARGO")).await.1.expect_err("refused");
@@ -338,6 +343,27 @@ async fn cargo_is_stopped_when_muztazh_is_gone() {
     let (through, done, log) = world.fetch(&world.failing("warning: spurious network error (3 tries remaining)\n", "exec sleep 600")).await;
     done.expect("crates.io stands in");
     assert!(through.fell_back && log.contains("MUZTAZH IS DOWN: it doesn't answer"), "{log}");
+}
+
+/// A version that cargo was told is held stays held when muztazh is gone right after, and when another address is down.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_outage_doesnt_hide_a_held_version() {
+    let held = "muztazh-held: tiny 1.0.0 waits";
+    let mut gone = world("muztazh-held-gone").await;
+    let free = std::net::TcpListener::bind("127.0.0.1:0").expect("bind").local_addr().expect("an address");
+    gone.crates = Crates::at(&format!("http://{free}"), "octo/repo");
+    let says = format!("warning: spurious network error (3 tries remaining): {held}\n");
+    let (through, done, log) = gone.fetch(&gone.failing(&says, "exec sleep 600")).await;
+    assert!(!through.fell_back && is_sure(&done.expect_err("held")), "{log}");
+
+    let world = world("muztazh-held-beside").await;
+    world.muztazh.put("files/tiny/1.0.0", 502, held);
+    world.muztazh.put("files/other/1.0.0", 503, "");
+    let base = world.crates.base().expect("a base");
+    let says = format!("failed: `{base}files/tiny/1.0.0`, `{base}files/other/1.0.0`");
+    let (through, done, log) = world.fetch(&world.failing(&says, "exit 101")).await;
+    assert!(!through.fell_back && is_sure(&done.expect_err("held")), "{log}");
 }
 
 /// Gives `n` bytes at a time.

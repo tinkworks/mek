@@ -8,7 +8,7 @@
 //!   configuration of the repository's there, nor rustup its toolchain file. mek reads that one, and names the toolchain.
 //! - All that cargo prints goes through [`Mask`] before it is logged, kept or judged: a manifest that is a link to
 //!   `/proc/self/environ` makes cargo print its environment.
-//! - Whether crates.io may stand in is what muztazh answers mek ([`Cargo::look`]), not what cargo prints.
+//! - Whether crates.io may stand in is what muztazh answers mek ([`Cargo::judge`]), not what cargo prints.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -31,7 +31,7 @@ const TOKEN_ENV: &str = "CARGO_REGISTRIES_MUZTAZH_TOKEN";
 /// The tries with the network, as `commands::FETCH` has them: first one that drops a slow download, then one without that limit.
 const TRIES: [&[(&str, &str)]; 2] = [&[("CARGO_HTTP_LOW_SPEED_LIMIT", "1000000"), ("CARGO_HTTP_TIMEOUT", "10")], &[]];
 
-/// How long muztazh may take to answer [`Cargo::look`]. It waits up to 15 s itself for who published a version.
+/// How long muztazh may take to answer [`Cargo::judge`]. It waits up to 15 s itself for who published a version.
 const LOOK: Duration = Duration::from_secs(20);
 
 /// The most of cargo's output that is looked at once it failed: its end.
@@ -141,7 +141,12 @@ impl Through {
                 if passed {
                     break;
                 }
-                let found = if let Some(down) = ran.down { Look::Down(down) } else { cargo.judge(&ran.said, &token).await };
+                // A held version counts even when muztazh stopped answering after it said so.
+                let found = match (refusal(&ran.said), ran.down) {
+                    (Some(no), _) => Look::No(no),
+                    (None, Some(down)) => Look::Down(down),
+                    (None, None) => cargo.judge(&ran.said, &token).await,
+                };
                 match found {
                     Look::Fine => {}
                     Look::Down(why) => {
@@ -474,26 +479,24 @@ impl<'a> Cargo<'a> {
         }
     }
 
-    async fn look(&self, url: &str, token: &str) -> Look {
-        match self.ask(url, token).await {
-            Ok((status, text)) => answered(status, &text),
-            Err(why) => Look::Down(why),
-        }
-    }
-
-    /// Why a fetch failed that printed `said`: what muztazh answers mek for the addresses in it.
+    /// Why a fetch failed that printed `said`: what muztazh answers mek for the addresses in it. A refusal by any of them wins
+    /// over an outage.
     async fn judge(&self, said: &str, token: &str) -> Look {
-        if let Some(no) = refusal(said) {
-            return Look::No(no);
-        }
         let config = format!("{}index/config.json", self.base);
+        let mut worst = Look::Fine;
         for url in std::iter::once(config).chain(addresses(said, self.base)) {
-            match self.look(&url, token).await {
-                Look::Fine => {}
-                found => return found,
+            let found = match self.ask(&url, token).await {
+                Ok((status, text)) => answered(status, &text),
+                // Nor would it answer for the others.
+                Err(why) => return Look::Down(why),
+            };
+            match found {
+                Look::No(why) => return Look::No(why),
+                found if worst == Look::Fine => worst = found,
+                _ => {}
             }
         }
-        Look::Fine
+        worst
     }
 }
 

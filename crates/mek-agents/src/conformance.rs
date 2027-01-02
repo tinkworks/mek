@@ -47,6 +47,29 @@ pub async fn run(store: &dyn Store) {
     events_are_read_in_order_by_page_and_filter(store).await;
     the_oldest_events_go_past_the_caps_and_no_id_comes_back(store).await;
     a_page_has_so_many_bytes(store).await;
+    a_claim_kept_as_gh_n_is_still_found(store).await;
+}
+
+/// The version before this one kept `gh-42` as it was asked. That is GitHub's issue 42 all the same.
+pub async fn a_claim_kept_as_gh_n_is_still_found(store: &dyn Store) {
+    let here = repository("before");
+    let (fixer, other, on) = (agent("fixer", "alice"), agent("other", "bob"), subject("gh-42"));
+    let mut old = new(&here, "red-main", &fixer, 0);
+    old.subject = Subject("gh-42".into());
+    let claim = store.take(&old).await.expect("taken");
+    for name in ["gh-42", "issue-42"] {
+        let held = store.take(&new(&here, name, &other, 1)).await;
+        assert_eq!(held, Err(StoreError::Held(Box::new(claim.clone()))), "{name}");
+    }
+    let renewed = store.renew(&here, &on, claim.id, &fixer, 2, 20 * MINUTE).await.expect("renewed");
+    assert_eq!(renewed, Claim { until_ms: 20 * MINUTE, ..claim.clone() });
+    assert_eq!(store.claims(&here, 3).await.expect("claims"), [renewed]);
+    assert_eq!(store.release(&here, &on, claim.id, &fixer, false, 3).await.expect("released").id, claim.id);
+    let next = store.take(&new(&here, "gh-42", &other, 4)).await.expect("free");
+    assert_eq!(next.subject, "issue-42");
+    let page = store.events(&here, &Ask { about: Some("issue-42".into()), ..all() }).await.expect("events");
+    let said: Vec<_> = page.events.iter().map(|e| (e.kind.as_str(), e.about.as_str())).collect();
+    assert_eq!(said, [("claim.taken", "gh-42"), ("claim.released", "gh-42"), ("claim.taken", "issue-42")]);
 }
 
 pub async fn one_holder_at_a_time_until_it_lapses(store: &dyn Store) {
