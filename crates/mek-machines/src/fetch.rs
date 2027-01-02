@@ -194,6 +194,9 @@ pub struct Fetch {
     /// Bazel's remote cache, which `mek job` serves the command through a socket in its home ([`crate::grotz`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_cache: Option<crate::grotz::RemoteCache>,
+    /// The workspace's crates come through muztazh, on a clean machine ([`crate::muztazh`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub muztazh: Option<crate::muztazh::Crates>,
     /// Dependencies that main compiled ([`crate::built`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub built: Option<crate::built::Built>,
@@ -202,7 +205,7 @@ pub struct Fetch {
 impl Fetch {
     /// Whether there is nothing to do.
     pub fn is_empty(&self) -> bool {
-        self.downloads.is_empty() && self.cache.is_none() && self.remote_cache.is_none() && self.built.is_none()
+        self.downloads.is_empty() && self.cache.is_none() && self.remote_cache.is_none() && self.built.is_none() && self.muztazh.is_none()
     }
 }
 
@@ -323,8 +326,11 @@ pub const CRATE_PATHS: [&str; 3] = [".cargo/git/db", ".cargo/registry/cache", ".
 /// What cargo downloaded for the `Cargo.lock` of `workspace` of `repository`: main's newest, under one name, so that a job
 /// with another `Cargo.lock` finds it too and downloads the difference. Main's own run (`main`) writes it and reads nothing:
 /// what it keeps is what it downloaded, and no copy grows from the one before. Every other job has URLs that read, alone.
-pub fn crates(bucket: &Bucket, repository: &str, workspace: &str, main: bool, now: Duration, life: Duration) -> Cache {
-    let name = digest::digest(&digest::SHA256, format!("mek crates {FORMAT}\n{workspace:?}\n").as_bytes());
+/// `index`: they came from there and not from crates.io ([`crate::muztazh::Crates`]). Cargo names its directories by the
+/// index, so what came from one is of no use to a job that fetches from the other.
+pub fn crates(bucket: &Bucket, repository: &str, workspace: &str, index: Option<&str>, main: bool, now: Duration, life: Duration) -> Cache {
+    let from = index.map_or_else(String::new, |index| format!("{index}\n"));
+    let name = digest::digest(&digest::SHA256, format!("mek crates {FORMAT}\n{workspace:?}\n{from}").as_bytes());
     let key = format!("crates-{}", hex(name.as_ref()));
     let name = object(repository, Level::Main, &key);
     let signed = |method: &str| Object {
@@ -672,7 +678,7 @@ mod tests {
     #[test]
     fn crates_are_written_by_main_alone_and_read_in_their_own_repository() {
         let (now, life) = (Duration::from_secs(1_797_642_000), Duration::from_secs(3600));
-        let of = |repository: &str, workspace: &str, main: bool| crates(&bucket(), repository, workspace, main, now, life);
+        let of = |repository: &str, workspace: &str, main: bool| crates(&bucket(), repository, workspace, None, main, now, life);
         let object = |o: &Object| o.manifest.split('?').next().unwrap_or_default().to_owned();
         let main = of("o/r", "", true);
         let pull = of("o/r", "", false);

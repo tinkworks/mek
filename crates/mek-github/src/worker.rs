@@ -94,6 +94,7 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
         fetch_cache: None,
         crate_cache: std::collections::BTreeSet::new(),
         crates_tried: crate::crate_cache::Tried::default(),
+        muztazh: std::collections::BTreeSet::new(),
         built_deps: std::collections::BTreeSet::new(),
         built_known: Arc::default(),
         presence: None,
@@ -165,6 +166,8 @@ pub struct Worker<S> {
     /// The repositories whose crates and git dependencies are kept there, `owner/name` in lower case.
     crate_cache: std::collections::BTreeSet<String>,
     crates_tried: crate::crate_cache::Tried,
+    /// The repositories whose crates come through muztazh, `owner/name` in lower case.
+    muztazh: std::collections::BTreeSet<String>,
     /// The repositories whose compiled dependencies main keeps there and pull requests try, as `crate_cache` has them.
     built_deps: std::collections::BTreeSet<String>,
     built_known: Arc<crate::built_deps::Known>,
@@ -363,6 +366,14 @@ impl<S: Sleeper> Worker<S> {
     #[must_use]
     pub fn with_crate_cache(mut self, repositories: std::collections::BTreeSet<String>) -> Self {
         self.crate_cache = repositories;
+        self
+    }
+
+    /// Has the jobs of these repositories (`crate_cache::parse`) fetch their crates through muztazh. The board their machines
+    /// ask needs mek's secret for it (`Board::with_muztazh`).
+    #[must_use]
+    pub fn with_muztazh(mut self, repositories: std::collections::BTreeSet<String>) -> Self {
+        self.muztazh = repositories;
         self
     }
 
@@ -1127,6 +1138,7 @@ impl<S: Sleeper> Worker<S> {
             places: self.places.clone(),
             fetch_cache: self.fetch_cache.clone(),
             crates: self.crates_of(job),
+            muztazh: self.muztazh.contains(&job.repository.to_string().to_ascii_lowercase()),
             grotz: self.grotz.clone(),
             built_deps: self.built_deps_of(job),
             nagz: self.nagz.clone(),

@@ -177,6 +177,7 @@ impl<S: Sleeper> Worker<S> {
             places: std::collections::BTreeMap::new(),
             fetch_cache: None,
             crates: None,
+            muztazh: false,
             built_deps: None,
             grotz: None,
             nagz: self.nagz.clone(),

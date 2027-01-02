@@ -44,6 +44,7 @@ mod handoff;
 mod harmless;
 mod incremental;
 mod memory;
+mod muztazh;
 mod overlay;
 mod packages;
 mod parts;
@@ -217,8 +218,10 @@ async fn with_source(
     // process of `job` too.
     t.host.no_job_process().await.context("the source didn't fetch")?;
     let (archive, stop) = (beside::archive(spec, root), beside::Stop::default());
-    // Not before no process of `job` is left: its tar is one.
-    *coming = built::coming(spec, t);
+    // Not before no process of `job` is left: its tar is one. So a fetch through muztazh, which ends them all, comes first.
+    if spec.fetch.muztazh.is_none() {
+        *coming = built::coming(spec, t);
+    }
     let sourcing = async {
         let sourced = source(spec, src, t.host, kind, moved, &mut phases.compare_ms, &stop).await;
         let sourced = with_overlay(sourced, spec, t.mek, t.host, phases).await;
@@ -254,6 +257,7 @@ async fn with_built(
             return (Err(e), None);
         }
     };
+    let coming = coming.or_else(|| spec.fetch.muztazh.as_ref().and_then(|_| built::coming(spec, t)));
     let dir = src.join(&spec.workspace);
     let made = built::made(spec, &src, &dir, t);
     let Some(coming) = coming else {
@@ -319,11 +323,14 @@ fn broken(summary: String, phases: Phases, spec: &Spec, host: &Host) -> Report {
     Report { ending: Ending::Broken, exit: None, summary, phases, parts: None, output_base: output_base(spec, host), compared: false }
 }
 
-/// The report of a job that failed before its command: [`broken`], or a failed one where the files aren't the commit's. Mek
-/// tries a broken job again, and that would end the same.
+/// The report of a job that failed before its command: [`broken`], or a failed one where the files aren't the commit's or
+/// muztazh refused its crates. Mek tries a broken job again, and that would end the same.
 fn unsourced(e: &anyhow::Error, phases: Phases, spec: &Spec, host: &Host) -> Report {
     match e.downcast_ref::<tree::NotTheCommits>() {
         Some(why) => Report { ending: Ending::Failed, compared: true, ..broken(why.to_string(), phases, spec, host) },
+        None if muztazh::fails_the_check(e) => {
+            Report { ending: Ending::Failed, compared: compared(spec), ..broken(format!("{e:#}"), phases, spec, host) }
+        }
         None => broken(format!("{e:#}"), phases, spec, host),
     }
 }
@@ -697,6 +704,43 @@ impl Mek {
         asked.await?
     }
 
+    /// What mek got for this job's crates from muztazh. It says so once.
+    async fn crates_token(&self) -> anyhow::Result<mek_machines::muztazh::Answer> {
+        let url = format!("{}/crates-token", self.base);
+        let asked = across_handover(&mek_core::clock::System, &mek_client::TokioSleeper, async || {
+            let r = match self.http.send(Method::POST, &url, &[(header::AUTHORIZATION, self.auth.clone())], None).await {
+                Ok(r) => r,
+                Err(e) => return Ok(Err(anyhow::Error::from(e))),
+            };
+            // No outage of muztazh's, so no reason for crates.io: this machine can't run the job.
+            anyhow::ensure!(r.status != StatusCode::GONE, "mek gave this job's token for muztazh out already, or has none for it");
+            if not_yet(r.status) {
+                return Ok(Err(anyhow::anyhow!("mek answered {} for the crates' token", r.status)));
+            }
+            anyhow::ensure!(r.status.is_success(), "mek answered {} for the crates' token", r.status);
+            // Not the error's text: it could have a piece of the body.
+            Ok(Ok(r.json().map_err(|_| anyhow::anyhow!("mek's answer with the crates' token can't be read"))?))
+        });
+        asked.await?
+    }
+
+    /// Tells mek that this job needs no token for its crates: it gives none out from then on.
+    async fn no_crates_token(&self) -> anyhow::Result<()> {
+        let url = format!("{}/crates-token", self.base);
+        let told = across_handover(&mek_core::clock::System, &mek_client::TokioSleeper, async || {
+            let r = match self.http.send(Method::DELETE, &url, &[(header::AUTHORIZATION, self.auth.clone())], None).await {
+                Ok(r) => r,
+                Err(e) => return Ok(Err(anyhow::Error::from(e))),
+            };
+            let said = || anyhow::anyhow!("mek answered {} when told that this job needs no token for its crates", r.status);
+            if not_yet(r.status) {
+                return Ok(Err(said()));
+            }
+            if r.status.is_success() { Ok(Ok(())) } else { Err(said()) }
+        });
+        told.await?
+    }
+
     /// Posts a piece of the log. `Ok(false)`: mek doesn't know this job (404), as after a restart that lost it.
     async fn log(&self, piece: Bytes) -> anyhow::Result<bool> {
         let url = format!("{}/log", self.base);
@@ -1038,17 +1082,7 @@ async fn fetch_phase(spec: &Spec, dir: &Path, t: &Tools<'_>, phases: &mut Phases
         handoff::restore(h, t).await?;
         phases.restore_ms = phases.restore_ms.saturating_add(ms(restoring.elapsed()));
     }
-    let prepared = prepare(spec, dir, t.home, t.host, t.mek).await;
-    match prepared {
-        Err(why) if restored.is_some() && cache.is_some_and(|c| c.crates) => {
-            fetching::say(t, format!("mek job: {why:#}\nmek job: once more, without the restored crates\n")).await;
-            // All of cargo's home: what it unpacked from them, and the stamps that say the fetch is done.
-            t.host.end_job_processes();
-            remove_any(&t.home.join(".cargo"))?;
-            prepare(spec, dir, t.home, t.host, t.mek).await?;
-        }
-        prepared => prepared?,
-    }
+    let through = muztazh::ready(spec, dir, restored.is_some() && cache.is_some_and(|c| c.crates), t).await?;
     if let Some(cache) = cache {
         let saving = Instant::now();
         let save = match kept {
@@ -1057,7 +1091,7 @@ async fn fetch_phase(spec: &Spec, dir: &Path, t: &Tools<'_>, phases: &mut Phases
             Some(Kept::Other) => cache.put.as_ref().is_some_and(|level| !fetching::has(level, t)),
             _ => restored.is_none(),
         };
-        if save {
+        if save && through.may_keep() {
             fetching::save(cache, dir, t).await;
         }
         keep(cache, t.home);
@@ -2487,6 +2521,28 @@ mod tests {
         assert_eq!((report.ending, report.exit), (Ending::Failed, None));
         assert_eq!(report.summary, "couldn't check: the files aren't the commit's: a");
         assert_eq!(of(&anyhow::anyhow!("no network")).ending, Ending::Broken);
+    }
+
+    /// A fetch through muztazh ends every process of the job's user, and the `tar` that unpacks a set is one.
+    #[tokio::test]
+    async fn a_job_that_goes_through_muztazh_asks_for_its_compiled_dependencies_after_the_fetch() {
+        let scratch = mek_testkit::Scratch::new("job-built-after");
+        let (src, home) = (scratch.path().join("work/src"), scratch.path().join("work/home"));
+        for dir in [&src, &home] {
+            std::fs::create_dir_all(dir).expect("dirs");
+        }
+        let mut spec: Spec = serde_json::from_value(serde_json::json!({
+            "id": "", "function": "coverage", "workspace": "", "env": {}, "argv": [], "time_limit_secs": 1,
+            "source": { "kind": "tarball", "url": "", "token": "", "commit": "" },
+            "fetch": { "built": { "name": "a", "image": "b", "get": { "manifest": "http://127.0.0.1:1/manifest", "parts": [] } } },
+        }))
+        .expect("a spec");
+        spec.fetch.muztazh = Some(mek_machines::muztazh::Crates::at("http://127.0.0.1:1", "octo/repo"));
+        let (host, mek) = (Host::default(), Mek::new("http://127.0.0.1:1", "j", "t").expect("a client"));
+        let tools = Tools { host: &host, mek: &mek, home: &home, scratch: &scratch.path().join("private") };
+        let (done, made) = with_built(Ok(src), None, &spec, &tools, &mut Phases::default()).await;
+        let why = done.expect_err("no set is there").to_string();
+        assert!(why.contains(mek_machines::built::NO_SET) && made.is_none(), "{why}");
     }
 
     #[test]

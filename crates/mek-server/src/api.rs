@@ -381,6 +381,7 @@ pub fn router(state: AppState) -> Router {
         app = app
             .route("/machine/jobs/{id}", get(crate::machine_jobs::spec))
             .route("/machine/seats/{machine}", get(crate::machine_jobs::seat))
+            .route("/machine/jobs/{id}/crates-token", post(crate::machine_jobs::crates_token).delete(crate::machine_jobs::no_crates_token))
             .route("/machine/jobs/{id}/log", post(crate::machine_jobs::log))
             .route("/machine/jobs/{id}/report", post(crate::machine_jobs::report));
         if state.0.daemon.is_some() {

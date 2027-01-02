@@ -1291,7 +1291,9 @@ fn machine_answer(done: &Done, wrote: Option<Masked>) -> Result<Answer, mek_runs
         }
         Some(machine::Ending::Passed) => (Outcome::Passed, "success", "Passed".to_owned()),
         Some(machine::Ending::Failed) => {
-            (Outcome::Failed, "failure", format!("Failed with exit code {}", done.report.as_ref().and_then(|r| r.exit).unwrap_or(-1)))
+            // None: a signal ended it, or its crates were refused. The summary says which.
+            let exit = report.and_then(|r| r.exit);
+            (Outcome::Failed, "failure", exit.map_or_else(|| "Failed".to_owned(), |code| format!("Failed with exit code {code}")))
         }
         Some(machine::Ending::TimedOut) => (Outcome::Failed, "failure", TIMED_OUT.to_owned()),
         Some(machine::Ending::Broken) => (Outcome::NoAnswer, "neutral", "The machine couldn't run it".to_owned()),
@@ -1596,6 +1598,8 @@ pub(crate) struct Context<'a> {
     pub(crate) fetch_cache: Option<Arc<mek_machines::store::Bucket>>,
     /// What cargo downloads is kept in `fetch_cache` for this repository (`MEK_CRATE_CACHE`); `None`: every job fetches it.
     pub(crate) crates: Option<crate::crate_cache::Crates>,
+    /// The repository's crates come through muztazh (`MEK_MUZTAZH_REPOSITORIES`).
+    pub(crate) muztazh: bool,
     /// Main keeps the dependencies it compiles in `fetch_cache`, and pull requests' jobs try them (`MEK_BUILT_DEPS_TRIAL`).
     pub(crate) built_deps: Option<crate::built_deps::BuiltDeps>,
     /// grotz, `bazel()`'s remote cache (#59); `None`: Bazel jobs build without one.
@@ -2056,6 +2060,7 @@ impl Context<'_> {
             self.fetch_cache_for(&key, &paths, command.limit_secs)
         });
         let cache = cache.or_else(|| self.crates_for(function, arguments, &command));
+        let muztazh = self.through_muztazh(arguments, &command);
         let mut prepare = command.prepare;
         if cache.as_ref().is_some_and(|cache| cache.crates && cache.put.is_some()) {
             commands::keep_shallow(&mut prepare);
@@ -2073,7 +2078,7 @@ impl Context<'_> {
             // The network phase (the toolchain `rust-toolchain.toml` pins, the crates `Cargo.lock` names), then
             // the command with none: `commands` builds both from the call's options.
             prepare,
-            fetch: mek_machines::fetch::Fetch { cache, ..mek_machines::fetch::Fetch::default() },
+            fetch: mek_machines::fetch::Fetch { cache, muztazh, ..mek_machines::fetch::Fetch::default() },
             argv: command.argv,
             env: command.env,
             time_limit_secs: command.limit_secs,
@@ -2115,7 +2120,7 @@ impl Context<'_> {
             let at = spec.argv.iter().position(|a| a == "--").unwrap_or(spec.argv.len());
             spec.argv.splice(at..at, mek_machines::grotz::bazel_flags(remote));
         }
-        spec.fetch = fetch::Fetch { downloads: planned.downloads, cache, remote_cache, built: None };
+        spec.fetch = fetch::Fetch { downloads: planned.downloads, cache, remote_cache, built: None, muztazh: None };
         Ok(spec)
     }
 

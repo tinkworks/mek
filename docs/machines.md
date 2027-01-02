@@ -656,6 +656,67 @@ None of these is worth a second, so none was done:
 
 The log says how long each try of the fetch took and how it ended.
 
+### Crates through muztazh
+
+[muztazh](https://github.com/tinkworks/muztazh) is a registry in front of crates.io that holds back a version that is too new or known to
+be bad ([#704](https://github.com/tinkworks/mek/issues/704)). Off unless `MEK_MUZTAZH_SECRET` is set and `MEK_MUZTAZH_REPOSITORIES` names the
+repository ([hosting.md](hosting.md)). Then a job on a clean machine fetches its crates there (`apps/mek/src/cmd/job/muztazh.rs`), before
+`prepare`, whose own `cargo fetch` finds them all.
+
+**Never** for a fork's change, and never on a warm slot, which keeps cargo and its home
+between jobs. Nor for what fetches more than the crates of the job's own workspace (`sets` with another
+`workspace`, the checks of a `together`) or without a source of its own workspace, `check({ locked: true })`: those go to crates.io as before.
+
+What each rule is for: a token reads every crate muztazh has for 15 minutes, and it is for the fetch alone.
+
+- **mek's server asks** for the token when it starts the machine, with its own secret, and gives it to the machine once (`POST
+  /machine/jobs/{id}/crates-token`). The spec says only that there is one. A job that turns out to need none says so before
+  `prepare` (`DELETE`, the same route), and mek gives none out after that. A job that was already on its machine when
+  posted gets none: one that then asks ends as one the machine couldn't run.
+- **The machine asks mek** only after `cargo fetch --offline` failed: when the restored crates are all there is to get, no token is used.
+- **No token after `prepare` began.** A fetch that fails with restored crates is tried again without them before it. When
+  `prepare` itself fails, a job whose crates came through muztazh ends.
+- **`cargo fetch` runs** before any command of the spec and after every process of the job's user was ended, and again so after it. Its folder
+  is empty and the job's user can't write there, so cargo reads no configuration of the repository's and rustup no toolchain file.
+  `mek job` reads the toolchain file, and names the toolchain. One with a `path` fails the job. The source, its
+  index and the credential provider come by `--config`, the token by cargo's variable for it. None of the spec's variables is set.
+- **The log** never has the token: of all that cargo prints, a line ends where `mzj_` or a part of the token's secret begins.
+- **Afterwards** `CARGO_HOME/config.toml` names the source and its index, without a token, so that the job's commands look for the
+  crates where they are. A repository whose own `.cargo/config.toml` replaces crates.io wins over that.
+
+**crates.io stands in** only when muztazh can't be reached, or answers 401 or a 5xx whose text doesn't have `muztazh-held:`. `mek job` asks muztazh itself to
+know: what cargo prints is the repository's to shape. The log says so in capitals, and a 401 as a setup error. Every other failure fails the
+job, a token that mek gave out already included: a held version with its name, when it may pass and what to do; "no matching version" with the remark that one may be held.
+
+**With the crate cache**, the index is in the name of the copy, as cargo 1.101.0 names three directories by it: crates.io's are
+`index.crates.io-1949cf8c6b5b557f` under `registry/index`, `registry/cache` and `registry/src`, another index's have its host and another hash (seen
+2027-01-01). Those of git dependencies stay the same. Main's run writes a copy for each source that its jobs fetch from, through that source. So a job never
+downloads a copy of the wrong source: there is none by its name, which the log says ("cache level 0") after one request for a manifest, and
+the job fetches everything. That is so from the switch until main's next run has saved. After crates.io stood in, nothing is
+saved, and a job that had restored crates fetches them all again. The copy's git dependencies have their history: `mek tool shallow-fetch` comes after
+this fetch and finds them there. A version that was let through and is found bad later still comes out of the copy.
+
+**Compiled dependencies** depend on that directory too: cargo builds them again when the source changes. Measured on a busy Mac,
+2027-01-01, cargo 1.101.0 with 8 jobs, `cargo check --locked --offline --workspace --all-targets` of erk at 0fa0117 in one target directory,
+against a stand-in for muztazh on localhost:
+
+| | Crates checked | Seconds |
+| --- | --- | --- |
+| From crates.io, empty | 50 | 11.56 |
+| Again | 0 | 0.05 |
+| From muztazh | 49 | 9.59 |
+| Again | 0 | 0.05 |
+| From crates.io again | 49 | 9.75 |
+
+A warm slot stays with crates.io, so it throws nothing away. [Compiled dependencies](#compiled-dependencies) kept for clean machines name the source in
+their manifest (`source`), so a set of the other source is a miss. Main makes a set again only for other files or another image: after
+a repository's switch every job misses until then. A job that goes through muztazh downloads its set after the fetch and not beside it, as the
+fetch runs with no other process of the job's user.
+
+**The time it adds** is in the log of each job: the whole, and the part that went on the token. The `--offline` try is 0.04 s without
+crates and 0.14 to 0.28 s with them (same Mac, day and erk, 3 runs each). The token is asked for while the machine starts, so a
+job waits for one request to mek. Not measured yet: that request and muztazh's own speed, from a machine.
+
 ### Compiled dependencies
 
 A trial, off unless `MEK_BUILT_DEPS_TRIAL` names the repository ([hosting.md](hosting.md)). Main keeps what cargo compiled of the

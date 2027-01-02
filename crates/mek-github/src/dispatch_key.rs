@@ -18,6 +18,7 @@ use mek_machines::built::Built;
 use mek_machines::fetch::{Cache, Download, Fetch};
 use mek_machines::grotz::RemoteCache;
 use mek_machines::job::{Handoff, OverlayFile, Part, Source, Spec};
+use mek_machines::muztazh::Crates;
 use ring::digest::{Context, SHA256};
 
 /// Names the layout below. A change to what the key covers changes this, and [`legacy_key`] stays what the version
@@ -64,7 +65,7 @@ pub(crate) fn dispatch_key(spec: &Spec, place: &str, size: Size) -> String {
         parts,
     } = spec;
     let Source::Tarball { url, token: _, commit } = source;
-    let Fetch { downloads, cache, remote_cache, built } = fetch;
+    let Fetch { downloads, cache, remote_cache, built, muztazh } = fetch;
     let mut hash = Hash::new();
     hash.str(place);
     hash.str(size.name);
@@ -111,14 +112,7 @@ pub(crate) fn dispatch_key(spec: &Spec, place: &str, size: Size) -> String {
         let RemoteCache { upstream: _, headers: _, action_results } = remote;
         h.flag(*action_results);
     });
-    // Only when set, as above: a trial with a set is never taken for the job whose answer counts.
-    if let Some(Built { name, image, get, put }) = built {
-        hash.str("built");
-        hash.str(name);
-        hash.str(image);
-        hash.flag(get.is_some());
-        hash.flag(put.is_some());
-    }
+    hash_dependencies(&mut hash, muztazh.as_ref(), built.as_ref());
     // The archive a job builds or runs from is part of what it is: shares of other builds have the same command.
     hash.option(handoff.as_ref(), |h, handoff| {
         let Handoff { key, path, root, get: _, put: _, split: _, record: _ } = handoff;
@@ -151,6 +145,22 @@ pub(crate) fn dispatch_key(spec: &Spec, place: &str, size: Size) -> String {
         hash.str(tree);
     }
     format!("v2:{}", hash.finish())
+}
+
+/// Where a job's dependencies come from: only what is set, so every other job keeps the key it had.
+fn hash_dependencies(hash: &mut Hash, muztazh: Option<&Crates>, built: Option<&Built>) {
+    if let Some(Crates { index, repository: _ }) = muztazh {
+        hash.str("muztazh");
+        hash.str(index);
+    }
+    // A trial with a set is never taken for the job whose answer counts.
+    if let Some(Built { name, image, get, put }) = built {
+        hash.str("built");
+        hash.str(name);
+        hash.str(image);
+        hash.flag(get.is_some());
+        hash.flag(put.is_some());
+    }
 }
 
 /// The key the version before this one computed for `spec`, which left `env` out of a pipeline's jobs (#490). It is
@@ -360,6 +370,7 @@ mod tests {
             ("cache paths", with(&|s| s.fetch.cache.as_mut().expect("a cache").paths.push(".cache/y".to_owned()))),
             ("cache clean", with(&|s| s.fetch.cache.as_mut().expect("a cache").clean = true)),
             ("cache crates", with(&|s| s.fetch.cache.as_mut().expect("a cache").crates = true)),
+            ("muztazh", with(&|s| s.fetch.muztazh = Some(mek_machines::muztazh::Crates::at("https://example.invalid", "o/r")))),
             ("git", with(&|s| s.git = true)),
             ("tree", with(&|s| s.tree = Some("def".to_owned()))),
             ("no packages", with(&|s| s.packages = Some(Vec::new()))),

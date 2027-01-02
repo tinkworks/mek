@@ -39,8 +39,9 @@ pub(crate) type Tried = Arc<Mutex<BTreeMap<String, String>>>;
 /// The crate cache of one run.
 pub(crate) struct Crates {
     tried: Tried,
-    /// In main's own run, the call that writes each workspace's: the first that asked.
-    writers: Mutex<BTreeMap<String, String>>,
+    /// In main's own run, the call that writes each workspace's, from crates.io and from muztazh: the first that asked. The
+    /// jobs of one have no use for the other's ([`fetch::crates`]).
+    writers: Mutex<BTreeMap<(String, bool), String>>,
 }
 
 impl Crates {
@@ -73,11 +74,20 @@ impl Context<'_> {
             bucket,
             &self.repository,
             &workspace(arguments).ok()?,
+            self.through_muztazh(arguments, command).map(|crates| crates.index).as_deref(),
             // Main's job that only compiles dependencies can be another than the one that keeps the crates.
             self.push && may_write(function) && (!self.writes_built(function, arguments) || self.writes_crates(function, arguments)),
             self.clock.unix(),
             life,
         ))
+    }
+
+    /// How a job of `command` gets its crates through muztazh (`mek_machines::muztazh`): for the repositories
+    /// `MEK_MUZTAZH_REPOSITORIES` names, never for a fork's change. One that fetches another workspace's crates too goes on with
+    /// crates.io, as `mek job` fetches the job's own alone.
+    pub(crate) fn through_muztazh(&self, arguments: &Value, command: &Command) -> Option<mek_machines::muztazh::Crates> {
+        let fits = self.muztazh && self.own && matches!(place(arguments), Ok(None)) && commands::fetches_only_its_crates(&command.prepare);
+        fits.then(|| mek_machines::muztazh::Crates::at(mek_machines::muztazh::URL, &self.repository))
     }
 
     /// Whether main's own run has this call write its workspace's crates: the first call of the run that could.
@@ -93,7 +103,8 @@ impl Context<'_> {
         }
         // By what it runs: a call's arguments are looked at before and after they are put in order.
         let call = format!("{function} {command:?}");
-        *lock(&crates.writers).entry(workspace).or_insert_with(|| call.clone()) == call
+        let from = (workspace, self.through_muztazh(arguments, &command).is_some());
+        *lock(&crates.writers).entry(from).or_insert_with(|| call.clone()) == call
     }
 
     /// Whether main's run has no crates to keep under `key`: the copy is of main's `Cargo.lock`, a job was started for that
