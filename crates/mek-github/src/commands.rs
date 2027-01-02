@@ -1163,6 +1163,7 @@ mod tests {
             .expect("a script");
         std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).expect("executable");
         let path = format!("{}:/usr/bin:/bin", scratch.path().display());
+        #[expect(clippy::disallowed_methods, reason = "what a shell makes of the line is what is tested")]
         let ran = std::process::Command::new("/bin/sh").args(["-c", FETCH]).env("PATH", path).output().expect("sh");
         assert!(ran.status.success(), "{ran:?}");
         let said = String::from_utf8(ran.stdout).expect("text");
