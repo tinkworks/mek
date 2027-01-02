@@ -337,6 +337,10 @@ pub(super) fn run(root: &Path, dir: &str, limit: Duration, base: &str) -> anyhow
                     let level = if finding.is_error { "error" } else { "warning" };
                     println!("  {}: {level} [{}]: {}", finding.at, finding.what, finding.message);
                 }
+                // The title names the first, and may be cut before it.
+                for ignored in base.ignored.iter().take(MAX_SHOWN) {
+                    println!("  pgmig doesn't read {}", plain(ignored));
+                }
                 // pgmig takes a directive only from a comment that has these words, so none is without them.
                 let silences = |(name, text): &&(String, Vec<u8>)| {
                     (base.new.contains(name) || base.edited.contains(name)) && String::from_utf8_lossy(text).contains("pgmig:nolint")

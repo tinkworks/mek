@@ -14,11 +14,12 @@ use mek_runs::{Answer, Inputs, Kind, Outcome};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::api::{Error, File, TreeEntry};
+use crate::api::{Error, File};
 use crate::commands;
 use crate::pipeline::{Context, MEK_VERSION, SOURCE_RULES, digest, machine_tools, options_of, place};
 use crate::scrub::scrub;
 use crate::summary::small;
+use crate::trees::{Listing, TreeEntry};
 
 pub(crate) const NAME: &str = "pgmigLint";
 
@@ -58,9 +59,9 @@ pub struct Base {
 }
 
 impl Base {
-    fn between(base: &[(&str, &TreeEntry)], merge: &[(&str, &TreeEntry)], ignored: Vec<String>, config: Option<String>) -> Base {
-        let at = |entries: &[(&str, &TreeEntry)]| -> BTreeMap<String, String> {
-            entries.iter().map(|(name, entry)| ((*name).to_owned(), entry.sha.clone())).collect()
+    fn between(base: &[(&str, TreeEntry<'_>)], merge: &[(&str, TreeEntry<'_>)], ignored: Vec<String>, config: Option<String>) -> Base {
+        let at = |entries: &[(&str, TreeEntry<'_>)]| -> BTreeMap<String, String> {
+            entries.iter().map(|(name, entry)| ((*name).to_owned(), entry.sha.to_owned())).collect()
         };
         let (old, now) = (at(base), at(merge));
         Base {
@@ -92,14 +93,14 @@ pub fn git_id(bytes: &[u8]) -> String {
 }
 
 /// The migrations directly in `dir`, by name.
-fn migrations<'a>(entries: &'a [TreeEntry], dir: &str) -> Vec<(&'a str, &'a TreeEntry)> {
+fn migrations<'a>(entries: &'a Listing, dir: &str) -> Vec<(&'a str, TreeEntry<'a>)> {
     under(entries, dir).filter(|(path, _)| !path.contains('/') && is_migration(path)).collect()
 }
 
 /// The `.sql` files, in any case, in and below `dir` that pgmig passes over: every one in a subdirectory, and of those
 /// directly in it the ones that are no migration, but not a `.down.sql` beside its `.up.sql`, or beside the `.sql` that
 /// `pgmig migrate import` makes of that.
-fn passed_over<'a>(entries: &'a [TreeEntry], dir: &str) -> Vec<(&'a str, &'a TreeEntry)> {
+fn passed_over<'a>(entries: &'a Listing, dir: &str) -> Vec<(&'a str, TreeEntry<'a>)> {
     let read: BTreeSet<&str> = migrations(entries, dir).into_iter().map(|(name, _)| name).collect();
     let has_migration = |down: &str| {
         let stem = down.strip_suffix(".down.sql");
@@ -110,7 +111,7 @@ fn passed_over<'a>(entries: &'a [TreeEntry], dir: &str) -> Vec<(&'a str, &'a Tre
 }
 
 /// The entries in and below `dir`, by their path below it.
-fn under<'a>(entries: &'a [TreeEntry], dir: &str) -> impl Iterator<Item = (&'a str, &'a TreeEntry)> {
+fn under<'a>(entries: &'a Listing, dir: &str) -> impl Iterator<Item = (&'a str, TreeEntry<'a>)> {
     entries.iter().filter_map(move |entry| Some((entry.path.strip_prefix(dir)?.strip_prefix('/')?, entry)))
 }
 
@@ -151,15 +152,31 @@ pub fn plain(text: &str) -> String {
     text.chars().map(|c| if kept(c) { c } else { '?' }).collect()
 }
 
-/// What the machine said, before [`Done`] is turned into an answer.
+/// What the machine said, before [`Done`] is turned into an answer. A log that lost its end has no last line of the tool's:
+/// what is last there may be the SQL's own.
 pub(crate) fn said(done: &Result<Done, String>) -> (Option<Ending>, Option<Said>) {
-    done.as_ref().map_or((None, None), |done| (done.report.as_ref().map(|r| r.ending), Said::read(&done.log)))
+    let whole = |done: &Done| if done.dropped == 0 { Said::read(&done.log) } else { None };
+    done.as_ref().map_or((None, None), |done| (done.report.as_ref().map(|r| r.ending), whole(done)))
 }
 
-/// `answer`, the machine's, with what the tool `said` in its title and value.
+/// The title of a pass that doesn't say what it warns of.
+const UNSAID: &str = "Couldn't check: the end of the machine's log is missing";
+
+/// `answer`, the machine's, with what the tool `said` in its title and value. A pass without that fails: the change may have
+/// written so much that its warnings, or how many `-- pgmig:nolint` it has, were cut off.
 pub(crate) fn told(mut answer: Answer, (ending, said): (Option<Ending>, Option<Said>)) -> Answer {
     // Out of time, or no answer: the machine's own words say so.
-    let (Some(Ending::Passed | Ending::Failed), Some(said)) = (ending, said) else { return answer };
+    if !matches!(ending, Some(Ending::Passed | Ending::Failed)) || !matches!(answer.outcome, Outcome::Passed | Outcome::Failed) {
+        return answer;
+    }
+    let Some(said) = said else {
+        if answer.outcome == Outcome::Passed {
+            answer.outcome = Outcome::Failed;
+            answer.value["conclusion"] = "failure".into();
+            answer.value["title"] = UNSAID.into();
+        }
+        return answer;
+    };
     answer.value["title"] = said.title.into();
     if let Some(warning) = said.warning.filter(|_| answer.outcome == Outcome::Passed) {
         // Before the warning's words: a long title is cut at its end.
@@ -199,7 +216,7 @@ impl Context<'_> {
         if merge.is_empty() {
             return Ok(Err(format!("{NAME}: `{dir}` has no `.sql` migration, or isn't there")));
         }
-        let odd = |(name, entry): &&(&str, &TreeEntry)| {
+        let odd = |(name, entry): &&(&str, TreeEntry<'_>)| {
             !is_file(entry.kind) || name.contains(|c: char| c == char::REPLACEMENT_CHARACTER || c.is_control())
         };
         if let Some((name, _)) = merge.iter().find(odd) {
@@ -239,10 +256,10 @@ impl Context<'_> {
         for (slot, at) in [("base", self.base), ("merge", self.merge)] {
             let entries = self.tree_entries(at).await?;
             let sql = migrations(&entries, dir).into_iter().chain(passed_over(&entries, dir));
-            slots.extend(sql.map(|(_, e)| (format!("{slot}:{}", e.path), e.kind, e.sha.clone())));
+            slots.extend(sql.map(|(_, e)| (format!("{slot}:{}", e.path), e.kind, e.sha.to_owned())));
             if slot == "base" {
                 match entries.iter().find(|entry| entry.path == CONFIG) {
-                    Some(entry) => slots.push((format!("base:{CONFIG}"), entry.kind, entry.sha.clone())),
+                    Some(entry) => slots.push((format!("base:{CONFIG}"), entry.kind, entry.sha.to_owned())),
                     None => facts.push((format!("base:{CONFIG}"), "missing".to_owned())),
                 }
             }
@@ -255,22 +272,22 @@ impl Context<'_> {
 mod tests {
     use super::*;
 
-    fn entry(path: &str, sha: &str) -> TreeEntry {
-        TreeEntry { path: path.to_owned(), kind: Kind::File, sha: sha.to_owned() }
+    fn tree(files: &[(&str, &str)]) -> Listing {
+        files.iter().map(|&(path, sha)| TreeEntry { path, kind: Kind::File, sha }).collect()
     }
 
     #[test]
     fn the_base_is_what_differs_directly_in_the_directory() {
-        let base = [entry("m/1_a.up.sql", "1"), entry("m/1_a.down.sql", "2"), entry("m/2_b.sql", "3"), entry("m/3_c.sql", "4")];
-        let merge = [
-            entry("m/1_a.up.sql", "1"),
-            entry("m/1_a.down.sql", "9"),
-            entry("m/2_b.sql", "8"),
-            entry("m/4_d.sql", "5"),
-            entry("m/x/5_e.sql", "6"),
-            entry("mm/6_f.sql", "7"),
-            entry("m/README.md", "8"),
-        ];
+        let base = tree(&[("m/1_a.up.sql", "1"), ("m/1_a.down.sql", "2"), ("m/2_b.sql", "3"), ("m/3_c.sql", "4")]);
+        let merge = tree(&[
+            ("m/1_a.up.sql", "1"),
+            ("m/1_a.down.sql", "9"),
+            ("m/2_b.sql", "8"),
+            ("m/4_d.sql", "5"),
+            ("m/x/5_e.sql", "6"),
+            ("mm/6_f.sql", "7"),
+            ("m/README.md", "8"),
+        ]);
         let differs = Base::between(&migrations(&base, "m"), &migrations(&merge, "m"), Vec::new(), None);
         let names = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
         let files = [("1_a.up.sql", "1"), ("2_b.sql", "8"), ("4_d.sql", "5")].map(|(name, id)| (name.to_owned(), id.to_owned())).into();
@@ -282,22 +299,24 @@ mod tests {
 
     #[test]
     fn what_pgmig_passes_over_is_known() {
-        let tree = [
-            "m/1_a.sql",
-            "m/1_a.down.sql",
-            "m/2_b.up.sql",
-            "m/2_b.down.sql",
-            "m/3_c.down.sql",
-            "m/.4_d.sql",
-            "m/.4_d.down.sql",
-            "m/5_e.SQL",
-            "m/README.md",
-            "m/x/6_f.sql",
-            "m/x/y/7_g.down.sql",
-            "mm/8_h.SQL",
-        ]
-        .map(|path| entry(path, "1"));
-        let names = |found: Vec<(&str, &TreeEntry)>| found.into_iter().map(|(name, _)| name.to_owned()).collect::<Vec<_>>();
+        let tree = tree(
+            &[
+                "m/1_a.sql",
+                "m/1_a.down.sql",
+                "m/2_b.up.sql",
+                "m/2_b.down.sql",
+                "m/3_c.down.sql",
+                "m/.4_d.sql",
+                "m/.4_d.down.sql",
+                "m/5_e.SQL",
+                "m/README.md",
+                "m/x/6_f.sql",
+                "m/x/y/7_g.down.sql",
+                "mm/8_h.SQL",
+            ]
+            .map(|path| (path, "1")),
+        );
+        let names = |found: Vec<(&str, TreeEntry<'_>)>| found.into_iter().map(|(name, _)| name.to_owned()).collect::<Vec<_>>();
         assert_eq!(names(migrations(&tree, "m")), ["1_a.sql", "2_b.up.sql"]);
         assert_eq!(
             names(passed_over(&tree, "m")),
@@ -335,6 +354,42 @@ mod tests {
         assert_eq!((failed.outcome, failed.value), (Outcome::Failed, json!({"title": "Passed: 1 new migration"})));
         for (ending, said) in [(Some(Ending::TimedOut), Some(said())), (None, Some(said())), (Some(Ending::Failed), None)] {
             assert_eq!(told(answer(Outcome::Failed), (ending, said)).value["title"], "machine's");
+        }
+        let earlier = told(answer(Outcome::NoAnswer), (Some(Ending::Passed), Some(said())));
+        assert_eq!((earlier.outcome, &earlier.value["title"]), (Outcome::NoAnswer, &json!("machine's")));
+    }
+
+    /// The SQL may write until the log is full, and end it with a line like the tool's: that hides no warning.
+    #[test]
+    fn a_pass_whose_log_lost_its_end_fails() {
+        let ended = |log: String, dropped| {
+            let report = mek_machines::job::Report {
+                ending: Ending::Passed,
+                exit: Some(0),
+                summary: "ended".to_owned(),
+                phases: mek_machines::job::Phases::default(),
+                parts: None,
+                output_base: None,
+                compared: true,
+            };
+            let done = Done {
+                id: "job00001".to_owned(),
+                machine: mek_machines::MachineId("m1".to_owned()),
+                report: Some(report),
+                log: log.into_bytes(),
+                dropped,
+                cost: mek_machines::Cents(0),
+                over: None,
+                timing: mek_machines::dispatch::Timing::default(),
+            };
+            let machines = Answer::new(Outcome::Passed, json!({"title": "Passed", "conclusion": "success"}), "said").expect("an answer");
+            told(machines, said(&Ok(done)))
+        };
+        let line = Said { title: "Passed: 1 new migration".to_owned(), ..Said::default() }.line();
+        assert_eq!(ended(line.clone(), 0).outcome, Outcome::Passed);
+        for (log, dropped) in [(line, 1), ("no line of the tool's".to_owned(), 0)] {
+            let answer = ended(log, dropped);
+            assert_eq!((answer.outcome, answer.value), (Outcome::Failed, json!({"title": UNSAID, "conclusion": "failure"})));
         }
     }
 }

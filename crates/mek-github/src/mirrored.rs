@@ -6,7 +6,8 @@
 //! Anything the mirror can't answer falls back to the API in the caller, so a mirror that is missing or
 //! broken costs time, never an answer.
 
-use crate::api::{File, Sha, TreeEntry};
+use crate::api::{File, Sha};
+use crate::trees::{Listing, Tree, TreeEntry, Trees};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -47,15 +48,21 @@ impl Mirror {
         read
     }
 
-    /// Every file of `at`'s tree, as [`crate::api::InstallationApi::tree_entries`] lists them.
-    pub(crate) async fn tree(&self, at: &Sha) -> Result<Vec<TreeEntry>, mek_git::Error> {
-        let (store, name, at) = (self.store.clone(), self.name.clone(), at.as_str().to_owned());
-        let listed = self.noted(blocking(move || store.tree(&name, &at)).await)?;
-        Ok(listed
-            .into_iter()
-            .filter(|entry| matches!(entry.kind.as_str(), "blob" | "commit"))
-            .filter_map(|entry| mek_runs::Kind::from_mode(&entry.mode).map(|kind| TreeEntry { path: entry.path, kind, sha: entry.object }))
-            .collect())
+    /// The tree of `at` in `repository`, this mirror's, from `trees` or else listed here.
+    pub(crate) async fn tree(&self, trees: &Arc<Trees>, repository: &str, at: &Sha) -> Result<Tree, mek_git::Error> {
+        let (this, trees, repository, at) = (self.clone(), Arc::clone(trees), repository.to_owned(), at.as_str().to_owned());
+        blocking(move || trees.listed(&this, &repository, &at)).await
+    }
+
+    /// Every file of `at`'s tree, as [`crate::api::InstallationApi::tree_entries`] lists them. Blocks.
+    pub(crate) fn list(&self, at: &str) -> Result<Listing, mek_git::Error> {
+        let mut listing = Listing::default();
+        self.noted(self.store.each_file(&self.name, at, |entry| {
+            if let ("blob" | "commit", Some(kind)) = (entry.kind.as_str(), mek_runs::Kind::from_mode(&entry.mode)) {
+                listing.push(TreeEntry { path: &entry.path, kind, sha: &entry.object });
+            }
+        }))?;
+        Ok(listing)
     }
 
     /// What `head` changed since it met `base`, as [`crate::api::InstallationApi::changed_files`] lists it.
@@ -218,7 +225,7 @@ mod tests {
         let run = mirror.clone();
         assert_eq!(run.fell_back(), None);
         let at = Sha::of(&mek_runs::Commit::new(&"ab".repeat(20)).expect("a commit"));
-        run.tree(&at).await.expect_err("no mirror");
+        run.tree(&Arc::default(), "o/r", &at).await.expect_err("no mirror");
         assert_eq!(mirror.fell_back(), Some(FAILED_READ));
     }
 }

@@ -84,8 +84,11 @@ async fn mains_run_writes_crates_and_a_pull_requests_reads_them() {
 /// Main's run starts a machine for the crates only when what is kept is of another `Cargo.lock`, or isn't there.
 #[tokio::test]
 async fn mains_run_keeps_crates_again_only_for_another_lockfile() {
-    let of = |lock: &str| Some(manifest_of_lock(&[5], &lock_digest(lock.as_bytes())));
-    for (kept, machines_started) in [(of(&lockfile("three")), 0), (of(&lockfile("two")), 1), (Some(manifest(&[5])), 1), (None, 1)] {
+    let of = |lock: &str| Some(manifest_of_lock(5, &lock_digest(lock.as_bytes()), "5a"));
+    let no_sha256 = of(&lockfile("three")).map(|text| text.replace(" 5a", ""));
+    for (kept, machines_started) in
+        [(of(&lockfile("three")), 0), (of(&lockfile("two")), 1), (no_sha256, 1), (Some(manifest(&[5])), 1), (None, 1)]
+    {
         let machines = passing();
         let (mut app, _) = app(&machines, "await lint(); await test();", "octo/repo");
         app.worker.presence = Some(Arc::new(Says(kept.clone())));

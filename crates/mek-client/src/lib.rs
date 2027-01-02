@@ -4,6 +4,7 @@
 //! whole TLS stack stays on `ring` and HTTP/2 is negotiated by ALPN (or forced with h2c prior
 //! knowledge). [`loadgen`] drives concurrent load and reports latency percentiles live.
 
+mod dial;
 mod error;
 mod http_client;
 pub mod loadgen;

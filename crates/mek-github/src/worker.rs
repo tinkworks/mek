@@ -94,9 +94,12 @@ pub fn start<S: Sleeper>(settings: Settings, http: Arc<dyn Http>, clock: SharedC
         fetch_cache: None,
         crate_cache: std::collections::BTreeSet::new(),
         crates_tried: crate::crate_cache::Tried::default(),
+        built_deps: std::collections::BTreeSet::new(),
+        built_known: Arc::default(),
         presence: None,
         grotz: None,
         nagz: Arc::default(),
+        trees: Arc::default(),
         trust: None,
         packages: None,
         reruns: crate::rerun::Reruns::default(),
@@ -162,10 +165,15 @@ pub struct Worker<S> {
     /// The repositories whose crates and git dependencies are kept there, `owner/name` in lower case.
     crate_cache: std::collections::BTreeSet<String>,
     crates_tried: crate::crate_cache::Tried,
+    /// The repositories whose compiled dependencies main keeps there and pull requests try, as `crate_cache` has them.
+    built_deps: std::collections::BTreeSet<String>,
+    built_known: Arc<crate::built_deps::Known>,
     /// How a partitioned `test()` asks the store for its archive; `None`: over `github`'s HTTP client.
     presence: Option<Arc<dyn crate::archive::Presence>>,
     /// What `nagz()` found before, for each repository.
     nagz: Arc<crate::nagz_cache::NagzCache>,
+    /// The files of the commits its runs look at.
+    trees: Arc<crate::trees::Trees>,
     /// grotz, `bazel()`'s remote cache over Fly's private network, when it is configured.
     grotz: Option<Arc<mek_machines::grotz::Grotz>>,
     /// Where the `trust` setting is read; `None`: no change takes an answer from the owner's machine.
@@ -355,6 +363,14 @@ impl<S: Sleeper> Worker<S> {
     #[must_use]
     pub fn with_crate_cache(mut self, repositories: std::collections::BTreeSet<String>) -> Self {
         self.crate_cache = repositories;
+        self
+    }
+
+    /// Keeps the dependencies main compiles for these repositories (`crate_cache::parse`) in the fetch cache's bucket, and
+    /// tries them beside their pull requests' jobs.
+    #[must_use]
+    pub fn with_built_deps_trial(mut self, repositories: std::collections::BTreeSet<String>) -> Self {
+        self.built_deps = repositories;
         self
     }
 
@@ -991,6 +1007,12 @@ impl<S: Sleeper> Worker<S> {
         })
     }
 
+    /// The compiled dependencies of one run, when main keeps those of a job's repository.
+    fn built_deps_of(&self, job: &Job) -> Option<crate::built_deps::BuiltDeps> {
+        let named = self.built_deps.contains(&job.repository.to_string().to_ascii_lowercase());
+        named.then(|| crate::built_deps::BuiltDeps::new(self.built_known.clone()))
+    }
+
     /// How long run `id` took by the store's times: one that an earlier start of mek left open began then, not when this
     /// start queued it again.
     async fn took(&self, id: RunId) -> Option<i64> {
@@ -1089,7 +1111,8 @@ impl<S: Sleeper> Worker<S> {
             merge: &files.merge,
             head: subject.head,
             change: subject.change.clone(),
-            trees: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            trees: self.trees.clone(),
+            unlisted: std::sync::Mutex::default(),
             rules_file: std::sync::Mutex::new(None),
             tree: std::sync::OnceLock::new(),
             released: crate::release::Gathered::default(),
@@ -1105,6 +1128,7 @@ impl<S: Sleeper> Worker<S> {
             fetch_cache: self.fetch_cache.clone(),
             crates: self.crates_of(job),
             grotz: self.grotz.clone(),
+            built_deps: self.built_deps_of(job),
             nagz: self.nagz.clone(),
             presence: self.presence.clone().unwrap_or_else(|| Arc::new(crate::archive::HttpPresence(self.github.http.clone()))),
             mint: self.mint_for(job),

@@ -144,19 +144,21 @@ pub fn manifest(parts: &[u64]) -> String {
     out
 }
 
-/// The start of the line that names the `Cargo.lock` a cache of crates was made of.
+/// The start of the line that names the `Cargo.lock` a cache of crates was made of, and its one part's SHA-256.
 const OF_LOCK: &str = "lock ";
 
-/// [`manifest`], for the crates of the `Cargo.lock` whose [`lock_digest`] is `lock`.
+/// [`manifest`], for the crates of the `Cargo.lock` whose [`lock_digest`] is `lock`, in one part of `bytes` with this
+/// SHA-256. Both are on one line: a mek that knows no SHA-256 reads the lengths and finds the part, and saves it anew.
 #[must_use]
-pub fn manifest_of_lock(parts: &[u64], lock: &str) -> String {
-    format!("{}{OF_LOCK}{lock}\n", manifest(parts))
+pub fn manifest_of_lock(bytes: u64, lock: &str, sha256: &str) -> String {
+    format!("{}{OF_LOCK}{lock} {sha256}\n", manifest(&[bytes]))
 }
 
-/// The [`lock_digest`] a manifest names, if it does.
+/// The [`lock_digest`] a manifest names and its part's SHA-256, if it has both: crates without one are of no use, and
+/// main saves them again.
 #[must_use]
-pub fn manifest_lock(text: &str) -> Option<&str> {
-    text.lines().last().and_then(|line| line.strip_prefix(OF_LOCK))
+pub fn manifest_lock(text: &str) -> Option<(&str, &str)> {
+    text.lines().last()?.strip_prefix(OF_LOCK)?.split_once(' ')
 }
 
 /// The part lengths a manifest names, refused when it isn't one, names no part or more than [`MAX_PARTS`], or
@@ -192,12 +194,15 @@ pub struct Fetch {
     /// Bazel's remote cache, which `mek job` serves the command through a socket in its home ([`crate::grotz`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_cache: Option<crate::grotz::RemoteCache>,
+    /// Dependencies that main compiled ([`crate::built`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub built: Option<crate::built::Built>,
 }
 
 impl Fetch {
     /// Whether there is nothing to do.
     pub fn is_empty(&self) -> bool {
-        self.downloads.is_empty() && self.cache.is_none() && self.remote_cache.is_none()
+        self.downloads.is_empty() && self.cache.is_none() && self.remote_cache.is_none() && self.built.is_none()
     }
 }
 
@@ -472,7 +477,7 @@ pub fn key(files: &BTreeMap<String, Vec<u8>>, downloads: &[Download], prepare: &
     hex(ctx.finish().as_ref())
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -654,11 +659,12 @@ mod tests {
     }
 
     #[test]
-    fn a_manifest_of_crates_names_their_lockfile() {
-        let text = manifest_of_lock(&[5, 6], &lock_digest(b"abc"));
-        assert_eq!(parse_manifest(&text, 10), Ok(vec![5, 6]));
-        assert_eq!(manifest_lock(&text), Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
-        assert_eq!(manifest_lock(&manifest(&[5, 6])), None);
+    fn a_manifest_of_crates_names_their_lockfile_and_sha256() {
+        let text = manifest_of_lock(5, &lock_digest(b"abc"), "5a");
+        assert_eq!(parse_manifest(&text, 10), Ok(vec![5]));
+        assert_eq!(manifest_lock(&text), Some(("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "5a")));
+        assert_eq!(manifest_lock(&manifest(&[5])), None);
+        assert_eq!(manifest_lock("mek cache 2\n5\nlock ab\n"), None, "as it was before it had a SHA-256");
         assert!(parse_manifest("mek cache 2\nlock ab\n", 10).is_err(), "no part");
     }
 

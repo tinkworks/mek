@@ -1,11 +1,10 @@
-use super::super::checkout;
 use super::*;
 
-/// git itself, which the ids are checked against: the job's own, in `dir`, with no configuration but the repository's.
+/// git itself, in `dir` of `scratch`, with no configuration but the repository's.
+#[expect(clippy::disallowed_methods, reason = "git itself is what the ids are checked against")]
 fn git(dir: &Path, args: &[&str]) -> Vec<u8> {
-    let git_dir = dir.join(".git");
-    let mut git = checkout::Git { dir: &git_dir, work: Some(dir), token: "" }.command(args);
-    git.current_dir(dir);
+    let mut git = std::process::Command::new("git");
+    git.arg("-C").arg(dir).args(args).env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null").env("HOME", dir);
     for name in ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"] {
         git.env(name, "t@example.invalid");
     }
@@ -88,8 +87,8 @@ async fn a_known_file_that_changed_is_read_again() {
         (Known::of(&git_dir).0.len() == 2).then_some(())
     };
     let (clock, budget) = (mek_core::clock::System, mek_core::wait::Budget::TEST);
-    let waited = mek_core::wait::until(&clock, &mek_client::TokioSleeper, "the clock to pass the files' time", budget, recorded);
-    waited.await.expect("known");
+    let known = mek_core::wait::until(&clock, &mek_client::TokioSleeper, "the clock to pass the files' time", budget, recorded);
+    known.await.expect("known");
 
     let wrong = Known(Known::of(&git_dir).0.into_iter().map(|(path, (stamp, _))| (path, (stamp, [7; 20]))).collect());
     assert!(on_disk(&src, &wrong).expect("read").values().all(|e| e.id == [7; 20]), "not read, as its stamp is the same");

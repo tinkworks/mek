@@ -84,7 +84,7 @@ fn parse_df(text: &str) -> Option<Space> {
 /// The file system holding `dir`.
 #[expect(clippy::disallowed_methods, reason = "a few times per job on a slot: how full its volume is")]
 pub(super) fn space(dir: &Path) -> Option<Space> {
-    let out = Command::new("df").arg("-Pk").arg(dir).output().ok()?;
+    let out = Command::new(super::own("df")).arg("-Pk").arg(dir).output().ok()?;
     parse_df(&String::from_utf8_lossy(&out.stdout))
 }
 

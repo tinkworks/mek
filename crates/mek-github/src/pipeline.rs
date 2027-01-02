@@ -10,7 +10,7 @@
 //! work, with GitHub's token, is done by the worker that runs the program.
 
 use crate::amounts;
-use crate::api::{Error, File, InstallationApi, Sha, TreeEntry};
+use crate::api::{Error, File, InstallationApi, Sha};
 use crate::archive;
 use crate::commands;
 use crate::lock::{Conclusion, Halted, JUDGE, Judge, LockOptions, Verdict, alone, findings};
@@ -22,6 +22,7 @@ use crate::shown;
 use crate::summary;
 use crate::time;
 use crate::together;
+use crate::trees::{Listing, Tree, TreeEntry, Trees};
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use mek_core::clock::{Clock, lock};
@@ -938,9 +939,9 @@ fn reaching_paths(arguments: &Value, changed: &[String], until: Instant) -> Resu
 
 /// The workspace manifests to read for `reach`: every `Cargo.toml` that isn't in a directory with a
 /// `Cargo.lock` of its own (another workspace), by path and blob id, sorted by path.
-fn workspace_manifests(entries: &[TreeEntry]) -> Vec<&TreeEntry> {
+fn workspace_manifests(entries: &Listing) -> Vec<TreeEntry<'_>> {
     let others: BTreeSet<&str> = entries.iter().filter_map(|entry| entry.path.strip_suffix("/Cargo.lock")).collect();
-    let mut manifests: Vec<&TreeEntry> = entries
+    let mut manifests: Vec<TreeEntry<'_>> = entries
         .iter()
         .filter(|entry| entry.kind != Kind::Submodule && entry.kind != Kind::Link)
         .filter(|entry| entry.path == "Cargo.toml" || entry.path.ends_with("/Cargo.toml"))
@@ -950,7 +951,7 @@ fn workspace_manifests(entries: &[TreeEntry]) -> Vec<&TreeEntry> {
             !dir.match_indices('/').map(|(at, _)| at).chain([dir.len()]).any(|end| dir.get(..end).is_some_and(|d| others.contains(d)))
         })
         .collect();
-    manifests.sort_by(|a, b| a.path.cmp(&b.path));
+    manifests.sort_by(|a, b| a.path.cmp(b.path));
     manifests
 }
 
@@ -1419,7 +1420,7 @@ pub(crate) enum RulesFile {
     /// Over a limit of `repo_toml.rs`, so no library gets it.
     TooLarge,
     NotText,
-    Text(String),
+    Text(Arc<str>),
 }
 
 /// SHA-256 of what a machine's tools come from, as this mek was built: `ci/tools.txt` and `ci/tools.sha256` (the
@@ -1441,14 +1442,35 @@ pub(crate) fn machine_tools() -> String {
             include_bytes!("../machine/tool.rs"),
             include_bytes!("../machine/unnamed-package.sh"),
         ];
-        let mut context = ring::digest::Context::new(&ring::digest::SHA256);
-        for part in parts {
-            context.update(&(part.len() as u64).to_be_bytes());
-            context.update(part);
-        }
-        context.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect()
+        digest_parts(parts)
     });
     TOOLS.clone()
+}
+
+/// SHA-256 of what the machine image and its pinned tools are made from, without `mek tool`'s code: what a compiled
+/// dependency can depend on, which most changes of mek leave as it is.
+pub(crate) fn machine_image() -> String {
+    static IMAGE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        digest_parts(&[
+            include_bytes!("../machine/tools.txt"),
+            include_bytes!("../machine/tools.sha256"),
+            include_bytes!("../machine/Dockerfile"),
+            include_bytes!("../machine/listed-packages.txt"),
+            include_bytes!("../machine/packages.txt"),
+            include_bytes!("../machine/toolchains.txt"),
+            include_bytes!("../machine/unnamed-package.sh"),
+        ])
+    });
+    IMAGE.clone()
+}
+
+fn digest_parts(parts: &[&[u8]]) -> String {
+    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+    for part in parts {
+        context.update(&(part.len() as u64).to_be_bytes());
+        context.update(part);
+    }
+    context.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// What a [neutral](commands::is_neutral) function's answer depends on beside the files, where jobs see `packages`.
@@ -1465,9 +1487,9 @@ fn neutral_facts(packages: Option<&[&'static Package]>) -> Vec<(String, String)>
 }
 
 /// `entries` without the files that `shellLint` doesn't read.
-fn shell_kept(entries: Vec<TreeEntry>) -> Vec<TreeEntry> {
-    let input = |entry: &TreeEntry| !matches!(entry.kind, Kind::File | Kind::Executable) || !shell_inputs::is_left_out(&entry.path);
-    entries.into_iter().filter(input).collect()
+fn shell_kept(entries: &Listing) -> Tree {
+    let input = |entry: &TreeEntry<'_>| !matches!(entry.kind, Kind::File | Kind::Executable) || !shell_inputs::is_left_out(entry.path);
+    Arc::new(entries.iter().filter(input).collect())
 }
 
 /// [`Inputs::new`] over owned facts and files, as naming a job's inputs gathers them.
@@ -1480,18 +1502,21 @@ pub(crate) fn digest(function: &str, arguments: &Value, facts: &[(String, String
     )
 }
 
+/// [`digest`] of files of a tree.
+fn digest_of<'a>(function: &str, arguments: &Value, facts: &'a [(String, String)], files: impl Iterator<Item = TreeEntry<'a>>) -> Inputs {
+    let facts = facts.iter().map(|(name, value)| (name.as_str(), value.as_str()));
+    Inputs::new(function, arguments, facts, files.map(|entry| InputFile { path: entry.path, kind: entry.kind, id: entry.sha }))
+}
+
 /// The inputs of a `nagz()` call: every file nagz may read, symbolic link and submodule, by path, kind and blob id, and
 /// `nagz`, the one mek links, with the rules of mek's `nagz.rs`.
-fn nagz_digest(arguments: &Value, nagz: &str, entries: &[TreeEntry]) -> Inputs {
+fn nagz_digest(arguments: &Value, nagz: &str, entries: &Listing) -> Inputs {
     let facts = [
         ("mek".to_owned(), MEK_VERSION.to_owned()),
         ("nagz".to_owned(), nagz.to_owned()),
         ("rules".to_owned(), crate::nagz::RULES.to_owned()),
     ];
-    let read = |entry: &&TreeEntry| crate::nagz::is_input(&entry.path, entry.kind);
-    let slots: Vec<(String, Kind, String)> =
-        entries.iter().filter(read).map(|entry| (entry.path.clone(), entry.kind, entry.sha.clone())).collect();
-    digest("nagz", arguments, &facts, &slots)
+    digest_of("nagz", arguments, &facts, entries.iter().filter(|entry| crate::nagz::is_input(entry.path, entry.kind)))
 }
 
 /// What a run needs from the worker.
@@ -1539,9 +1564,10 @@ pub(crate) struct Context<'a> {
     /// A merge group's proof: the passed run of its pull request, with the group's tree, whose machine answers it takes
     /// ([`crate::group`]).
     pub(crate) proof: Option<mek_runs::RunId>,
-    /// Trees already listed in this run, by commit: naming inputs and doing the job list the same tree once.
-    /// One that is longer than mek reads is kept as why.
-    pub(crate) trees: Mutex<BTreeMap<String, Result<Vec<TreeEntry>, String>>>,
+    /// The trees that were listed last, in any run: naming inputs and doing the job mostly list the same tree once.
+    pub(crate) trees: Arc<Trees>,
+    /// The commits whose tree is longer than mek reads, each with why.
+    pub(crate) unlisted: Mutex<BTreeMap<String, String>>,
     /// `repo-rules.toml` as first read in this run, so naming `repoRules` inputs and checking them read it once.
     pub(crate) rules_file: Mutex<Option<RulesFile>>,
     /// The id of the merge's tree, once it was asked for ([`Self::learn_tree`]).
@@ -1571,6 +1597,8 @@ pub(crate) struct Context<'a> {
     pub(crate) fetch_cache: Option<Arc<mek_machines::store::Bucket>>,
     /// What cargo downloads is kept in `fetch_cache` for this repository (`MEK_CRATE_CACHE`); `None`: every job fetches it.
     pub(crate) crates: Option<crate::crate_cache::Crates>,
+    /// Main keeps the dependencies it compiles in `fetch_cache`, and pull requests' jobs try them (`MEK_BUILT_DEPS_TRIAL`).
+    pub(crate) built_deps: Option<crate::built_deps::BuiltDeps>,
     /// grotz, `bazel()`'s remote cache (#59); `None`: Bazel jobs build without one.
     pub(crate) grotz: Option<Arc<mek_machines::grotz::Grotz>>,
     /// What nagz found before in this repository's files.
@@ -1809,7 +1837,11 @@ impl Context<'_> {
     /// Whether main's own run leaves this call out: it writes nothing a pull request reads. `plan` runs, with every
     /// file as changed, so that what it gates (a `when` on a job that writes) opens.
     fn left_out(&self, function: &str, arguments: &Value) -> bool {
-        (self.push && function != "plan" && !writes_for_pulls(function, arguments) && !self.writes_crates(function, arguments))
+        (self.push
+            && function != "plan"
+            && !writes_for_pulls(function, arguments)
+            && !self.writes_crates(function, arguments)
+            && !self.writes_built(function, arguments))
             || (self.unpushed && crate::unpushed::waits_for_push(function))
     }
 
@@ -1828,6 +1860,13 @@ impl Context<'_> {
             return !self.records(job, &archived).await;
         }
         let Some(bucket) = self.fetch_cache.as_deref().filter(|_| self.push) else { return false };
+        let writes_built = self.writes_built(&job.function, &job.arguments);
+        if writes_built && !Box::pin(self.built_kept(&job.function, &job.arguments)).await {
+            return false;
+        }
+        if writes_built && !self.writes_crates(&job.function, &job.arguments) {
+            return true;
+        }
         let made = || {
             let command = commands::command(&job.function, options_of(&job.arguments)).ok()?;
             Some(self.spec(&job.function, &job.arguments, command))
@@ -1920,15 +1959,25 @@ impl Context<'_> {
         {
             return archive::dispatch(builds, &machines, &self.presence, tenant, job.id.to_string(), size, plan);
         }
-        let spec = prepared.unwrap_or_else(|| self.spec(&job.function, &job.arguments, command));
+        let trial = self.trial(job, &machines, &tenant);
+        let spec = prepared
+            .or_else(|| self.built_writer(&job.function, &job.arguments))
+            .unwrap_or_else(|| self.spec(&job.function, &job.arguments, command));
         // Only a build gains from a warm slot: anything else, a job that reads git too (its machine fetches the
         // commit with a `.git`, `Spec::git`), takes a spare or a clean machine and leaves the slots free.
-        // Main's job that keeps the crates uses nothing of a slot, so it leaves them free too.
+        // Main's job that keeps the crates or compiled dependencies uses nothing of a slot, so it leaves them free too.
         let pool = pool_for(&self.repository, &job.function, &job.arguments)
-            .filter(|_| !spec.fetch.cache.as_ref().is_some_and(|cache| cache.crates && cache.clean));
+            .filter(|_| spec.fetch.built.is_none() && !spec.fetch.cache.as_ref().is_some_and(|cache| cache.crates && cache.clean));
         let (mint, id) = (self.mint.clone(), job.id.to_string());
         // A token made now: the run's own may be near its end, and a second attempt's spec is the first's.
-        tokio::spawn(async move { crate::machines::answer(&*machines, tenant, pool, id, size, archive::minted(spec, &mint).await?).await })
+        tokio::spawn(async move {
+            let done = crate::machines::answer(&*machines, tenant, pool, id, size, archive::minted(spec, &mint).await?).await?;
+            // After the one that counts, which neither waits for it nor learns what it says.
+            if let Some(trial) = trial {
+                tokio::spawn(trial.run(done.clone()));
+            }
+            Ok(done)
+        })
     }
 
     /// A partitioned `test()` call as a build its shares take between them and its own run from the archive; `None`
@@ -2067,7 +2116,7 @@ impl Context<'_> {
             let at = spec.argv.iter().position(|a| a == "--").unwrap_or(spec.argv.len());
             spec.argv.splice(at..at, mek_machines::grotz::bazel_flags(remote));
         }
-        spec.fetch = fetch::Fetch { downloads: planned.downloads, cache, remote_cache };
+        spec.fetch = fetch::Fetch { downloads: planned.downloads, cache, remote_cache, built: None };
         Ok(spec)
     }
 
@@ -2166,6 +2215,15 @@ impl Context<'_> {
 
     /// What a machine's end means for `job`.
     async fn machine_answered(&self, job: &Job, done: Result<Done, String>) -> Result<Answer, Error> {
+        if self.writes_built(&job.function, &job.arguments) {
+            // It compiled and ran nothing: no word on the code, whether it passed or not.
+            let value = json!({"skipped": true, "conclusion": "neutral", "title": "Compiled for other jobs"});
+            let why = match done.as_ref().map(|done| done.report.as_ref().map(|r| r.ending)) {
+                Ok(Some(machine::Ending::Passed)) => "Main's run compiled this call's dependencies for other jobs, and ran nothing.",
+                _ => "Main's run didn't get to compile this call's dependencies for other jobs, which then do so themselves.",
+            };
+            return Answer::new(Outcome::Skipped, value, why).map_err(Error::Runs);
+        }
         let said = (job.function == crate::release_check::NAME).then(|| crate::release_check::said(&done));
         let linted = (job.function == crate::pgmig_lint::NAME).then(|| crate::pgmig_lint::said(&done));
         let answer = masked_answer(&job.function, done).await.map_err(Error::Runs)?;
@@ -2301,11 +2359,8 @@ impl Context<'_> {
 
     /// The spec of a call whose command isn't in its options alone: `bazel()`'s reads the repository's module files, and
     /// `pgmigLint()`'s looks for the migrations. A call mek can't run is refused here, where the verdict says why: that is
-    /// the inner error. First, the merge's tree for a machine's job ([`Self::learn_tree`]).
+    /// the inner error.
     async fn prepared(&self, function: &str, arguments: &Value) -> Result<Result<Option<Spec>, String>, Error> {
-        if self.own && commands::is_machine(function) && !when_false_args(arguments) && !self.left_out(function, arguments) {
-            self.learn_tree().await;
-        }
         match function {
             _ if when_false_args(arguments) => Ok(Ok(None)),
             "bazel" => Ok(self.bazel_spec(arguments).await.map(Some)),
@@ -2329,6 +2384,12 @@ impl Context<'_> {
             }
             Err(refused) => (Err(refused), None),
         };
+        if self.own
+            && commands::is_machine(function)
+            && checked.as_ref().is_ok_and(|args| !when_false_args(args) && !self.left_out(function, args))
+        {
+            self.learn_tree().await;
+        }
         let mut prepared = None;
         let checked = match checked {
             Ok(args) => match self.prepared(function, &args).await {
@@ -2594,7 +2655,8 @@ impl Context<'_> {
     /// call, or rules that cannot be read as rules): then nothing is reused. Naming them reads trees and,
     /// for `repoRules`, the rules file — never the contents a reused answer would have made work.
     async fn inputs(&self, function: &str, arguments: &Value) -> Result<Option<Inputs>, Error> {
-        if when_false_args(arguments) || self.left_out(function, arguments) {
+        // Main's job that only compiles isn't this call's answer, nor is another's answer a set.
+        if when_false_args(arguments) || self.left_out(function, arguments) || self.writes_built(function, arguments) {
             return Ok(None);
         }
         // `advisory` changes what the verdict counts, not what the job does: an advisory call and the same call
@@ -2634,17 +2696,17 @@ impl Context<'_> {
                     }
                     let entries = self.tree_entries(self.merge).await?;
                     for manifest in workspace_manifests(&entries) {
-                        slots.push((format!("merge:{}", manifest.path), manifest.kind, manifest.sha.clone()));
+                        slots.push((format!("merge:{}", manifest.path), manifest.kind, manifest.sha.to_owned()));
                     }
                     // `reach.platforms` reads the crates' sources, and which directory is a package's: every
                     // source and manifest of the tree, a superset of what it reads.
-                    for entry in entries.iter().filter(|entry| platform_input(&entry.path)) {
-                        slots.push((format!("platforms:{}", entry.path), entry.kind, entry.sha.clone()));
+                    for entry in entries.iter().filter(|entry| platform_input(entry.path)) {
+                        slots.push((format!("platforms:{}", entry.path), entry.kind, entry.sha.to_owned()));
                     }
                     for (slot, at) in [("base", self.base), ("merge", self.merge)] {
                         let entries = self.tree_entries(at).await?;
                         match entries.iter().find(|entry| entry.path == "Cargo.lock") {
-                            Some(entry) => slots.push((format!("{slot}:Cargo.lock"), entry.kind, entry.sha.clone())),
+                            Some(entry) => slots.push((format!("{slot}:Cargo.lock"), entry.kind, entry.sha.to_owned())),
                             None => facts.push((format!("{slot}:Cargo.lock"), "missing".to_owned())),
                         }
                     }
@@ -2670,8 +2732,7 @@ impl Context<'_> {
                 } else {
                     entries
                 };
-                let files: Vec<(String, Kind, String)> = entries.iter().map(|e| (e.path.clone(), e.kind, e.sha.clone())).collect();
-                Ok(Some(digest(function, arguments, &neutral_facts(self.packages.as_deref()), &files)))
+                Ok(Some(digest_of(function, arguments, &neutral_facts(self.packages.as_deref()), entries.iter())))
             }
             _ => Ok(None),
         }
@@ -2680,8 +2741,8 @@ impl Context<'_> {
     /// `shellLint`'s inputs of the merge's tree: all but the files `mek_core::shell_inputs` leaves out, which `mek tool
     /// shell-lint` keeps from its tools. All of them where a link or yamllint's configuration may send a tool to one:
     /// there the tools have the whole tree.
-    async fn shell_inputs(&self, entries: Vec<TreeEntry>) -> Result<Vec<TreeEntry>, Error> {
-        if entries.iter().any(|entry| entry.kind == Kind::Link && shell_inputs::link_widens(&entry.path)) {
+    async fn shell_inputs(&self, entries: Tree) -> Result<Tree, Error> {
+        if entries.iter().any(|entry| entry.kind == Kind::Link && shell_inputs::link_widens(entry.path)) {
             return Ok(entries);
         }
         for config in shell_inputs::YAMLLINT_CONFIGS {
@@ -2692,7 +2753,7 @@ impl Context<'_> {
                 }
             }
         }
-        Ok(shell_kept(entries))
+        Ok(shell_kept(&entries))
     }
 
     /// `lockRules` inputs: each judged lockfile at the target's commit and at the merge, by slot, path,
@@ -2716,7 +2777,7 @@ impl Context<'_> {
             for path in &paths {
                 let named = format!("{slot}:{path}");
                 match entries.iter().find(|entry| entry.path == *path) {
-                    Some(entry) => slots.push((named, entry.kind, entry.sha.clone())),
+                    Some(entry) => slots.push((named, entry.kind, entry.sha.to_owned())),
                     None => facts.push((named, "missing".to_owned())),
                 }
             }
@@ -2732,7 +2793,6 @@ impl Context<'_> {
     /// compares with it: its id fixes everything read there. No rules file: its absence is the fact, and the job is
     /// skipped — a skipped answer is not passed, so the store reuses nothing from it.
     async fn repo_inputs(&self, arguments: &Value) -> Result<Option<Inputs>, Error> {
-        let entries = self.tree_entries(self.merge).await?;
         let mut facts: Vec<(String, String)> = vec![
             ("mek".to_owned(), MEK_VERSION.to_owned()),
             ("repo-rules".to_owned(), REPO_RULES.to_owned()),
@@ -2746,14 +2806,12 @@ impl Context<'_> {
             }
             RulesFile::TooLarge | RulesFile::NotText => return Ok(None),
         };
-        let Some(read) = self.rules_read(text, &entries).await else { return Ok(None) };
-        let slots: Vec<(String, Kind, String)> = entries
-            .iter()
-            .zip(read)
-            .filter(|(_, read)| *read)
-            .map(|(entry, _)| (entry.path.clone(), entry.kind, entry.sha.clone()))
-            .collect();
-        Ok(Some(digest("repoRules", arguments, &facts, &slots)))
+        let arguments = arguments.clone();
+        let named = move |entries: &Listing, read: Vec<bool>| {
+            let read = entries.iter().zip(read).filter_map(|(entry, read)| read.then_some(entry));
+            digest_of("repoRules", &arguments, &facts, read)
+        };
+        self.rules_read(text, named).await
     }
 
     /// `nagz` inputs: [`nagz_digest`] of the merge's tree. Without a mirror there is no answer to reuse: the job is skipped.
@@ -2774,33 +2832,30 @@ impl Context<'_> {
         }
     }
 
-    /// The tree of `at`, listed once in this run.
-    pub(crate) async fn tree_entries(&self, at: &Sha) -> Result<Vec<TreeEntry>, Error> {
-        if let Some(listed) = lock(&self.trees).get(at.as_str()).cloned() {
-            return listed.map_err(Error::TooManyFiles);
+    /// The tree of `at`. It is large: don't hold it during a wait.
+    pub(crate) async fn tree_entries(&self, at: &Sha) -> Result<Tree, Error> {
+        if let Some(why) = lock(&self.unlisted).get(at.as_str()) {
+            return Err(Error::TooManyFiles(why.clone()));
+        }
+        if let Some(tree) = self.trees.get(&self.repository, at.as_str()) {
+            return Ok(tree);
         }
         let listed = self.list_tree(at).await;
-        let kept = match &listed {
-            Ok(entries) => Ok(entries.clone()),
-            Err(Error::TooManyFiles(why)) => Err(why.clone()),
-            Err(_) => return listed,
-        };
-        lock(&self.trees).insert(at.as_str().to_owned(), kept);
+        if let Err(Error::TooManyFiles(why)) = &listed {
+            lock(&self.unlisted).insert(at.as_str().to_owned(), why.clone());
+        }
         listed
     }
 
-    async fn list_tree(&self, at: &Sha) -> Result<Vec<TreeEntry>, Error> {
-        match &self.mirror {
-            Some(mirror) => match mirror.tree(at).await {
-                Ok(entries) => Ok(entries),
-                Err(error @ mek_git::Error::TooMany { .. }) => Err(Error::TooManyFiles(error.to_string())),
-                Err(error) => {
-                    tracing::warn!(%error, "the mirror couldn't list the tree; asking GitHub");
-                    self.github.tree_entries(at).await
-                }
-            },
-            None => self.github.tree_entries(at).await,
+    async fn list_tree(&self, at: &Sha) -> Result<Tree, Error> {
+        if let Some(mirror) = &self.mirror {
+            match mirror.tree(&self.trees, &self.repository, at).await {
+                Ok(tree) => return Ok(tree),
+                Err(error @ mek_git::Error::TooMany { .. }) => return Err(Error::TooManyFiles(error.to_string())),
+                Err(error) => tracing::warn!(%error, "the mirror couldn't list the tree; asking GitHub"),
+            }
         }
+        Ok(self.trees.keep(&self.repository, at.as_str(), self.github.tree_entries(at).await?))
     }
 
     /// The changed files, listed once in this run.
@@ -2810,7 +2865,7 @@ impl Context<'_> {
         }
         let changed = if self.push {
             // Main's run has no change to look at: every file is one, so every check that writes is needed.
-            self.tree_entries(self.merge).await?.into_iter().map(|entry| entry.path).collect()
+            self.tree_entries(self.merge).await?.iter().map(|entry| entry.path.to_owned()).collect()
         } else {
             self.compared().await?
         };
@@ -2862,7 +2917,7 @@ impl Context<'_> {
             File::TooLarge => RulesFile::TooLarge,
             File::Bytes(bytes) => match String::from_utf8(bytes.into()) {
                 Ok(text) if repo_toml::check(&text).is_err() => RulesFile::TooLarge,
-                Ok(text) => RulesFile::Text(text),
+                Ok(text) => RulesFile::Text(text.into()),
                 Err(_) => RulesFile::NotText,
             },
         };
@@ -2947,7 +3002,7 @@ impl Context<'_> {
     /// a `ci.yml` that runs it only when a lockfile changed. One tree listing of each commit, already made.
     async fn locks_changed(&self, second: &[String], stale: &[String]) -> Result<bool, Error> {
         let (base, merge) = (self.tree_entries(self.base).await?, self.tree_entries(self.merge).await?);
-        let id = |entries: &[TreeEntry], path: &str| entries.iter().find(|e| e.path == path).map(|e| e.sha.clone());
+        let id = |entries: &Listing, path: &str| entries.iter().find(|e| e.path == path).map(|e| e.sha.to_owned());
         Ok(std::iter::once("Cargo.lock")
             .chain(second.iter().map(String::as_str))
             .chain(stale.iter().map(String::as_str))
@@ -2970,7 +3025,7 @@ impl Context<'_> {
     }
 
     /// The workspace's manifests at the merge, within the limits on each and on all of them.
-    async fn manifests(&self, entries: &[TreeEntry]) -> Result<Manifests, Error> {
+    async fn manifests(&self, entries: &Listing) -> Result<Manifests, Error> {
         let manifests = workspace_manifests(entries);
         let mut packages: Vec<(String, String, String)> = Vec::new();
         let (mut unread, mut kept) = (None, 0usize);
@@ -2981,7 +3036,7 @@ impl Context<'_> {
             unread = Some(format!("the workspace has over {MAX_MANIFESTS} Cargo.toml files"));
         }
         for manifest in manifests.iter().take(MAX_MANIFESTS) {
-            match self.text_within(self.merge, &manifest.path, repo_toml::MAX_BYTES).await? {
+            match self.text_within(self.merge, manifest.path, repo_toml::MAX_BYTES).await? {
                 Text::Read(text) => {
                     kept = kept.saturating_add(text.len());
                     if kept > MAX_MANIFEST_TEXT {
@@ -3107,7 +3162,7 @@ impl Context<'_> {
     /// process of its own ([`crate::sources`]). For a fork's change, one that isn't pushed and a merge group of several,
     /// without a mirror, past [`MAX_REPO_FILES`] files, [`MAX_REPO_TEXT`] or a limit of the process, or when the mirror
     /// fails, every crate.
-    async fn platforms(&self, entries: &[TreeEntry], lock: String, packages: Vec<(String, String, String)>) -> crate::sources::Differing {
+    async fn platforms(&self, entries: &Listing, lock: String, packages: Vec<(String, String, String)>) -> crate::sources::Differing {
         use crate::sources::{LIMITS, Workspace};
         let everything = |why: String| (one_unit::platforms::Platforms::Everything(why), BTreeMap::new());
         if !self.scans_sources() {
@@ -3117,7 +3172,7 @@ impl Context<'_> {
             return everything("mek has no mirror of the repository, and doesn't read it file by file".to_owned());
         };
         let files = entries.iter().filter(|entry| entry.kind != Kind::Submodule && entry.kind != Kind::Link);
-        let listed: Vec<(String, String)> = files.map(|entry| (entry.path.clone(), entry.sha.clone())).collect();
+        let listed: Vec<(String, String)> = files.map(|entry| (entry.path.to_owned(), entry.sha.to_owned())).collect();
         let work = move |running: &crate::parser::Running| {
             let pairs: Vec<(&str, &str)> = listed.iter().map(|(path, id)| (path.as_str(), id.as_str())).collect();
             let dirs: Vec<&str> = packages.iter().map(|(_, dir, _)| dir.as_str()).collect();
@@ -3194,10 +3249,10 @@ impl Context<'_> {
             Err(error) => return Err(error),
         };
         if every_file {
-            let Some(open) = look(entries.into_iter().map(|entry| entry.path).collect()).await else { return Ok(Strict::TooLong) };
+            let Some(open) = look(entries.iter().map(|entry| entry.path.to_owned()).collect()).await else { return Ok(Strict::TooLong) };
             return Ok(Strict::Uncovered(open.into_iter().collect()));
         }
-        let there: BTreeSet<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
+        let there: BTreeSet<&str> = entries.iter().map(|entry| entry.path).collect();
         Ok(Strict::Uncovered(open.into_iter().filter(|path| there.contains(path.as_str())).collect()))
     }
 
@@ -3307,17 +3362,18 @@ impl Context<'_> {
         let (entries, kept) = tokio::join!(self.tree_entries(self.merge), self.nagz.get(&self.repository));
         let entries = entries?;
         let (mut first, mut held, mut links, mut submodules) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        for entry in entries {
+        for entry in entries.iter() {
             match entry.kind {
-                Kind::Link => links.push((entry.path, entry.sha)),
-                Kind::Submodule => submodules.push(entry.path),
-                kind if crate::nagz::wanted(&entry.path, kind) && crate::nagz::read_first(&entry.path) => {
-                    first.push((entry.path, entry.sha));
+                Kind::Link => links.push((entry.path.to_owned(), entry.sha.to_owned())),
+                Kind::Submodule => submodules.push(entry.path.to_owned()),
+                kind if crate::nagz::wanted(entry.path, kind) && crate::nagz::read_first(entry.path) => {
+                    first.push((entry.path.to_owned(), entry.sha.to_owned()));
                 }
-                kind if crate::nagz::wanted(&entry.path, kind) => held.push((entry.path, entry.sha)),
+                kind if crate::nagz::wanted(entry.path, kind) => held.push((entry.path.to_owned(), entry.sha.to_owned())),
                 _ => {}
             }
         }
+        drop(entries);
         let failed = |why: String| {
             let value = json!({"ok": false, "conclusion": "failure", "title": "Not linted"});
             Answer::new(Outcome::Failed, value, &findings(&[("Why", &[why])])).map_err(Error::Runs)
@@ -3545,16 +3601,16 @@ mod tests {
     /// `target/` among them; a file it never reads isn't.
     #[test]
     fn nagz_inputs_change_with_nagz_its_files_links_and_submodules() {
-        let entry = |path: &str, kind: Kind, sha: &str| TreeEntry { path: path.to_owned(), kind, sha: sha.to_owned() };
-        let tree = |lib: &str, link: &str, module: &str, readme: &str| {
-            [
-                entry("src/lib.rs", Kind::File, lib),
-                entry("tests", Kind::Link, link),
-                entry("third-party", Kind::Submodule, module),
-                entry("README.md", Kind::File, readme),
-            ]
+        let tree = |lib: &str, link: &str, module: &str, readme: &str| -> Listing {
+            let entries = [
+                ("src/lib.rs", Kind::File, lib),
+                ("tests", Kind::Link, link),
+                ("third-party", Kind::Submodule, module),
+                ("README.md", Kind::File, readme),
+            ];
+            entries.into_iter().map(|(path, kind, sha)| TreeEntry { path, kind, sha }).collect()
         };
-        let of = |arguments: &Value, nagz: &str, entries: &[TreeEntry]| nagz_digest(arguments, nagz, entries);
+        let of = |arguments: &Value, nagz: &str, entries: &Listing| nagz_digest(arguments, nagz, entries);
         let first = of(&json!([]), crate::nagz::NAGZ, &tree("1", "1", "1", "1"));
         assert_eq!(of(&json!([]), crate::nagz::NAGZ, &tree("1", "1", "1", "2")), first, "nagz never reads the README");
         assert_ne!(of(&json!([]), "nagz 0.1.0", &tree("1", "1", "1", "1")), first, "another nagz");
@@ -3563,7 +3619,11 @@ mod tests {
         assert_ne!(of(&json!([]), crate::nagz::NAGZ, &tree("1", "2", "1", "1")), first, "a link");
         assert_ne!(of(&json!([]), crate::nagz::NAGZ, &tree("1", "1", "2", "1")), first, "a submodule");
         // A file that nagz reads only when a crate needs it, such as for a `mod target;`.
-        let held = |sha: &str| [tree("1", "1", "1", "1").as_slice(), &[entry("src/target/mod.rs", Kind::File, sha)]].concat();
+        let held = |sha: &str| {
+            let mut tree = tree("1", "1", "1", "1");
+            tree.push(TreeEntry { path: "src/target/mod.rs", kind: Kind::File, sha });
+            tree
+        };
         assert_ne!(of(&json!([]), crate::nagz::NAGZ, &held("1")), of(&json!([]), crate::nagz::NAGZ, &held("2")), "a held file");
     }
 
@@ -4341,17 +4401,17 @@ mod tests {
 
     #[test]
     fn reach_reads_the_manifests_of_this_workspace_only() {
-        let entry = |path: &str| TreeEntry { path: path.to_owned(), kind: Kind::File, sha: "s".to_owned() };
         let entries = [
-            entry("Cargo.toml"),
-            entry("crates/a/Cargo.toml"),
-            entry("desktop/Cargo.lock"),
-            entry("desktop/Cargo.toml"),
-            entry("desktop/sub/Cargo.toml"),
-            entry("desktopx/Cargo.toml"),
-            entry("crates/a/Cargo.toml.orig"),
+            "Cargo.toml",
+            "crates/a/Cargo.toml",
+            "desktop/Cargo.lock",
+            "desktop/Cargo.toml",
+            "desktop/sub/Cargo.toml",
+            "desktopx/Cargo.toml",
+            "crates/a/Cargo.toml.orig",
         ];
-        let paths: Vec<&str> = workspace_manifests(&entries).iter().map(|e| e.path.as_str()).collect();
+        let entries: Listing = entries.into_iter().map(|path| TreeEntry { path, kind: Kind::File, sha: "s" }).collect();
+        let paths: Vec<&str> = workspace_manifests(&entries).iter().map(|e| e.path).collect();
         assert_eq!(paths, ["Cargo.toml", "crates/a/Cargo.toml", "desktopx/Cargo.toml"]);
         assert_eq!(package_name("[package]\nname = \"a\"\n").as_deref(), Some("a"));
         assert_eq!(package_name("[workspace]\nmembers = []\n"), None, "a virtual manifest names no package");
