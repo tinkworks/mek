@@ -77,9 +77,9 @@ impl Base {
 /// Whether pgmig reads a file of this name as a migration: it passes over the `.down.sql` beside an `.up.sql`, a name that
 /// starts with a dot, and `.SQL`.
 #[must_use]
-#[expect(clippy::case_sensitive_file_extension_comparisons, reason = "pgmig compares them so")]
 pub fn is_migration(name: &str) -> bool {
-    name.ends_with(".sql") && !name.ends_with(".down.sql") && !name.starts_with('.')
+    // pgmig compares both endings by case.
+    name.strip_suffix(".sql").is_some() && name.strip_suffix(".down.sql").is_none() && !name.starts_with('.')
 }
 
 /// Git's id of a file with these bytes.

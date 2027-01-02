@@ -279,6 +279,12 @@ fn unsourced(e: &anyhow::Error, phases: Phases, spec: &Spec, host: &Host) -> Rep
     }
 }
 
+/// `SIGKILL` to every process of the `job` user. Exit code 1: it matched none.
+#[expect(clippy::disallowed_methods, reason = "a few times per job: pkill ends what its commands left")]
+fn pkill_job() -> std::io::Result<std::process::ExitStatus> {
+    Command::new("pkill").args(["-KILL", "-u", "job"]).status()
+}
+
 /// Whether the files of a job that ran are the commit's, as [`source`] saw to: what comes by git always is, and a tarball
 /// where mek named the commit's tree.
 fn compared(spec: &Spec) -> bool {
@@ -1317,24 +1323,19 @@ impl Host {
 
     /// Ends every process of the `job` user, so none is left to change the files about to be cached or dropped:
     /// a build server `prepare` started, or anything a command left behind.
-    #[expect(clippy::disallowed_methods, reason = "a few times per job: pkill ends what its commands left")]
     fn end_job_processes(&self) {
         if self.switches_user() {
-            let _ = Command::new("pkill").args(["-KILL", "-u", "job"]).status();
+            let _ = pkill_job();
         }
     }
 
     /// Ends every process of the `job` user and sees that none is left: an error if one stays.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "once per job, where there is another user to run it as: pkill says whether any was left"
-    )]
     fn no_job_process(&self) -> anyhow::Result<()> {
         if !self.switches_user() {
             return Ok(());
         }
         for _ in 0..PKILLS {
-            let ended = Command::new("pkill").args(["-KILL", "-u", "job"]).status().context("starting pkill")?;
+            let ended = pkill_job().context("starting pkill")?;
             // 1: it matched none.
             if ended.code() == Some(1) {
                 return Ok(());

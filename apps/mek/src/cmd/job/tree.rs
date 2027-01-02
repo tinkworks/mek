@@ -370,9 +370,9 @@ fn executable(_meta: &std::fs::Metadata) -> bool {
 
 /// A path of a tree, as the file system has it.
 #[cfg(unix)]
-#[expect(clippy::unnecessary_wraps, reason = "a path that isn't UTF-8 has no name elsewhere")]
 fn name(path: &[u8]) -> anyhow::Result<&Path> {
     use std::os::unix::ffi::OsStrExt as _;
+    anyhow::ensure!(!path.contains(&0), "a path with a NUL byte names no file");
     Ok(Path::new(std::ffi::OsStr::from_bytes(path)))
 }
 

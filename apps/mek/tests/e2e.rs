@@ -6810,7 +6810,6 @@ fn mek_pgmig_lint(
     std::fs::write(source.join("pgmig.toml"), PGMIG_RULES_OFF).expect("a file");
     let mut path = vec![bin];
     path.extend(std::env::split_paths(&std::env::var_os("PATH").expect("PATH")));
-    #[expect(clippy::disallowed_methods, reason = "runs the built `mek tool pgmig-lint`, which runs pgmig, as a machine would")]
     let mut mek = std::process::Command::new(mek_bin());
     mek.args(["tool", "pgmig-lint", "--dir", "m", "--limit-secs", &limit_secs.to_string(), "--base"]);
     mek.arg(serde_json::json!(base).to_string()).current_dir(&source);
@@ -6922,6 +6921,34 @@ fn mek_tool_pgmig_lint_holds_a_hostile_migration() {
     }
     let (code, title, text) = lint("DO $$ BEGIN LOOP END LOOP; END $$;", 2);
     assert_eq!((code, title.as_str()), (Some(1), "Stopped after 2 s: the migrations didn't end"), "{text}");
+}
+
+/// `-- pgmig:nolint` in a new migration is no pass unless the base allows it, whatever the change's own `pgmig.toml` says,
+/// and a rule that the base forces stays forced. A file that pgmig passes over changes none of it.
+#[cfg(unix)]
+#[test]
+#[ignore = "needs pgmig: docs/development.md#tests-that-need-pgmig"]
+fn mek_tool_pgmig_lint_refuses_a_nolint_that_the_base_does_not_allow() {
+    let files = [("1_a.sql", "CREATE TABLE a (x int);"), ("2_b.sql", "-- pgmig:nolint\nDROP TABLE a;"), (".x.sql", "SELECT 1;")];
+    let lint = |config: Option<&str>| {
+        let base = mek_github::pgmig_lint::Base {
+            config: config.map(str::to_owned),
+            ignored: vec![".x.sql".to_owned()],
+            ..pgmig_base(&["2_b.sql"], &[])
+        };
+        let (code, said, text) = mek_pgmig_lint(&files, &base, 60);
+        (code, said.title, said.nolint, text)
+    };
+    for refuses in [None, Some("[lint.rules]\n\"destructive/drop-table\" = \"error\"\n")] {
+        let (code, title, nolint, text) = lint(refuses);
+        let said = "1 migration with pgmig:nolint, which the base's pgmig.toml doesn't allow: 2_b.sql";
+        assert_eq!((code, title.as_str(), nolint), (Some(1), said, 1), "{text}");
+    }
+    let (code, title, nolint, text) = lint(Some("[lint.rules]\n\"*\" = { force = false }\n"));
+    assert_eq!((code, title.as_str(), nolint), (Some(0), "Passed: 1 new migration, 1 with pgmig:nolint", 1), "{text}");
+    let forced = "[lint.rules]\n\"*\" = { force = false }\n\"destructive/drop-table\" = { force = true }\n";
+    let (code, title, _, text) = lint(Some(forced));
+    assert_eq!((code, title.as_str()), (Some(1), "destructive/drop-table at m/2_b.sql:2:1"), "{text}");
 }
 
 /// The oldest of mek's own pairs: pgmig takes each up and ignores the down beside it. Not all of them: its time grows with

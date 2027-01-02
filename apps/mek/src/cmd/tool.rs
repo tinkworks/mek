@@ -229,6 +229,15 @@ pub(crate) fn run(command: Command) -> anyhow::Result<()> {
     std::process::exit(code)
 }
 
+/// A new name for a function's own directory, which nothing can guess: the caller makes it, and removes it.
+#[expect(clippy::disallowed_methods, reason = "a scratch directory with an unguessable name, removed on drop")]
+fn scratch_path(tag: &str) -> anyhow::Result<PathBuf> {
+    let unguessable: [u8; 16] =
+        ring::rand::generate(&ring::rand::SystemRandom::new()).map_err(|_| anyhow::anyhow!("no random bytes"))?.expose();
+    let suffix: String = unguessable.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(std::env::temp_dir().join(format!("{tag}-{suffix}")))
+}
+
 /// Every child here: the tools a function runs, which are what this command is for.
 #[expect(clippy::disallowed_methods, reason = "the tools a machine function runs: the children this command is for")]
 fn process(program: &str) -> Process {

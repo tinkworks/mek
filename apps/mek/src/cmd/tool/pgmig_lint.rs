@@ -21,7 +21,7 @@ use anyhow::{Context as _, bail};
 use mek_github::pgmig_lint::{Base, CONFIG, Said, git_id, is_migration, plain};
 use serde_json::Value;
 
-use super::process;
+use super::{process, scratch_path};
 
 /// The most memory that pgmig may map, and the largest file that the SQL may write, in bytes.
 const MAX_MEMORY: u64 = 4 << 30;
@@ -50,12 +50,8 @@ impl Drop for Scratch {
 }
 
 impl Scratch {
-    #[expect(clippy::disallowed_methods, reason = "a scratch directory with an unguessable name, removed on drop")]
     fn new() -> anyhow::Result<Scratch> {
-        let unguessable: [u8; 16] =
-            ring::rand::generate(&ring::rand::SystemRandom::new()).map_err(|_| anyhow::anyhow!("no random bytes"))?.expose();
-        let suffix: String = unguessable.iter().map(|b| format!("{b:02x}")).collect();
-        let scratch = Scratch(std::env::temp_dir().join(format!("mek-pgmig-lint-{suffix}")));
+        let scratch = Scratch(scratch_path("mek-pgmig-lint")?);
         std::fs::create_dir(&scratch.0).with_context(|| format!("making {}", scratch.0.display()))?;
         Ok(scratch)
     }
@@ -253,8 +249,29 @@ fn first_of(places: &[&Place], what: &str) -> Option<String> {
     })
 }
 
-/// What the check says of `findings`, and whether it passes.
-fn judged(findings: &[Place], base: &Base, silenced: usize) -> (Said, bool) {
+/// Whether the base's `pgmig.toml` lets a migration silence a rule with `-- pgmig:nolint`: only `force = false`, said for
+/// `"*"` in `[lint.rules]`, does. pgmig itself takes that as it takes no word at all, and a rule that the base forces stays
+/// forced. No file, one that can't be read, or anything else there permits nothing.
+fn permits_nolint(config: Option<&str>) -> bool {
+    let config = config.and_then(|text| toml::from_str::<toml::Table>(text).ok());
+    let force = config.as_ref().and_then(|table| table.get("lint")?.get("rules")?.get("*")?.get("force")?.as_bool());
+    force == Some(false)
+}
+
+/// What the check says of `findings`, and whether it passes. `silenced` are the new and edited migrations that have a
+/// `-- pgmig:nolint`.
+fn judged(findings: &[Place], base: &Base, silenced: &[&str]) -> (Said, bool) {
+    let nolint = silenced.len();
+    // Before what pgmig found: it left out what these silence.
+    if let Some(first) = silenced.first().filter(|_| !permits_nolint(base.config.as_deref())) {
+        let more = match nolint.saturating_sub(1) {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        let what = count(nolint, "migration");
+        let title = format!("{what} with pgmig:nolint, which the base's {CONFIG} doesn't allow: {}{more}", plain(first));
+        return (Said { title, warning: None, nolint }, false);
+    }
     let (errors, warnings): (Vec<&Place>, Vec<&Place>) = findings.iter().partition(|finding| finding.is_error);
     if let Some(title) = first_of(&errors, "error") {
         return (Said { title, ..Said::default() }, false);
@@ -271,15 +288,15 @@ fn judged(findings: &[Place], base: &Base, silenced: usize) -> (Said, bool) {
         0 => "Passed: no new migration".to_owned(),
         new => format!("Passed: {}", count(new, "new migration")),
     };
-    if silenced > 0 {
-        title.push_str(&format!(", {silenced} with pgmig:nolint"));
+    if nolint > 0 {
+        title.push_str(&format!(", {nolint} with pgmig:nolint"));
     }
     let ignored = base.ignored.first().map(|first| match base.ignored.len() {
         1 => format!("pgmig doesn't read {}", plain(first)),
         n => format!("pgmig doesn't read {n} files, {} first", plain(first)),
     });
     let warning: Vec<String> = first_of(&warnings, "warning").into_iter().chain(ignored).collect();
-    (Said { title, warning: (!warning.is_empty()).then(|| warning.join("; ")), nolint: silenced }, true)
+    (Said { title, warning: (!warning.is_empty()).then(|| warning.join("; ")), nolint }, true)
 }
 
 /// The title for a lint that couldn't be done.
@@ -320,10 +337,15 @@ pub(super) fn run(root: &Path, dir: &str, limit: Duration, base: &str) -> anyhow
                     let level = if finding.is_error { "error" } else { "warning" };
                     println!("  {}: {level} [{}]: {}", finding.at, finding.what, finding.message);
                 }
+                // pgmig takes a directive only from a comment that has these words, so none is without them.
                 let silences = |(name, text): &&(String, Vec<u8>)| {
                     (base.new.contains(name) || base.edited.contains(name)) && String::from_utf8_lossy(text).contains("pgmig:nolint")
                 };
-                judged(&findings, &base, files.iter().filter(silences).count())
+                let silenced: Vec<&str> = files.iter().filter(silences).map(|(name, _)| name.as_str()).collect();
+                if !silenced.is_empty() && !permits_nolint(base.config.as_deref()) {
+                    println!("  To allow -- pgmig:nolint, the base's {CONFIG} needs, under [lint.rules]: \"*\" = {{ force = false }}");
+                }
+                judged(&findings, &base, &silenced)
             }
             Some(Report::Failure { code, sqlstate, place }) => {
                 println!("  {}: {}", plain(&code), place.message);
@@ -405,26 +427,55 @@ mod tests {
     }
 
     #[test]
+    fn only_the_bases_own_word_allows_a_nolint() {
+        for allows in [
+            "[lint.rules]\n\"*\" = { force = false }",
+            "[lint.rules.\"*\"]\nforce = false",
+            "lint = { rules = { \"*\" = { level = \"error\", force = false } } }",
+        ] {
+            assert!(permits_nolint(Some(allows)), "{allows}");
+        }
+        assert!(!permits_nolint(None));
+        for refuses in [
+            "",
+            "not toml [",
+            "[lint.rules]\n\"*\" = \"warn\"",
+            "[lint.rules]\n\"*\" = { level = \"warn\" }",
+            "[lint.rules]\n\"*\" = { force = true }",
+            "[lint.rules]\n\"*\" = { force = \"false\" }",
+            "[lint.rules]\n\"destructive/drop-table\" = { force = false }",
+            "[lint.rules]\n\"*/*\" = { force = false }",
+            "[env.dev.lint.rules]\n\"*\" = { force = false }",
+            "# \"*\" = { force = false }",
+        ] {
+            assert!(!permits_nolint(Some(refuses)), "{refuses}");
+        }
+    }
+
+    #[test]
     fn a_title_says_what_and_where() {
         let places = |levels: &[&str]| -> Vec<Place> {
             levels.iter().map(|level| Place::of(&serde_json::from_str(&finding(level)).expect("JSON"))).collect()
         };
         let base = Base { new: vec!["2_b.sql".to_owned()], ..Base::default() };
-        let said = |levels: &[&str], base: &Base, silenced| {
+        let said = |levels: &[&str], base: &Base, silenced: &[&str]| {
             let (said, passed) = judged(&places(levels), base, silenced);
             (said.title, said.warning, passed)
         };
         let passed = "Passed: 1 new migration".to_owned();
-        assert_eq!(said(&["warn", "error", "error"], &base, 0), ("a/b at m/2_b.sql:3:1 and 1 more error".to_owned(), None, false));
-        assert_eq!(said(&["warn"], &base, 0), (passed.clone(), Some("a/b at m/2_b.sql:3:1".to_owned()), true));
-        assert_eq!(said(&[], &base, 1), (format!("{passed}, 1 with pgmig:nolint"), None, true));
+        assert_eq!(said(&["warn", "error", "error"], &base, &[]), ("a/b at m/2_b.sql:3:1 and 1 more error".to_owned(), None, false));
+        assert_eq!(said(&["warn"], &base, &[]), (passed.clone(), Some("a/b at m/2_b.sql:3:1".to_owned()), true));
+        let permits = Base { config: Some("[lint.rules]\n\"*\" = { force = false }\n".to_owned()), ..base.clone() };
+        assert_eq!(said(&[], &permits, &["2_b.sql"]), (format!("{passed}, 1 with pgmig:nolint"), None, true));
         let gone = Base { gone: vec!["1_a.sql".to_owned()], ..Base::default() };
-        assert_eq!(said(&["warn"], &gone, 0), ("A merged migration is gone: 1_a.sql".to_owned(), None, false));
+        assert_eq!(said(&["warn"], &gone, &[]), ("A merged migration is gone: 1_a.sql".to_owned(), None, false));
         let ignored = Base { ignored: vec![".1_a.sql".to_owned()], ..Base::default() };
-        assert_eq!(said(&[], &ignored, 0).1, Some("pgmig doesn't read .1_a.sql".to_owned()));
-        let (said_both, passes) = judged(&[], &ignored, 2);
-        assert_eq!((said_both.title.as_str(), said_both.nolint, passes), ("Passed: no new migration, 2 with pgmig:nolint", 2, true));
-        assert!(said_both.warning.is_some(), "told() has both to put in the title");
+        assert_eq!(said(&[], &ignored, &[]).1, Some("pgmig doesn't read .1_a.sql".to_owned()));
+        // A file that pgmig passes over, which alone only warns, changes nothing for a nolint that the base doesn't allow.
+        let refused = "2 migrations with pgmig:nolint, which the base's pgmig.toml doesn't allow: 2_b.sql and 1 more";
+        assert_eq!(said(&["warn"], &ignored, &["2_b.sql", "3_c.sql"]), (refused.to_owned(), None, false));
+        let (both, passes) = judged(&[], &Base { ignored: ignored.ignored.clone(), ..permits }, &["2_b.sql"]);
+        assert_eq!((both.nolint, both.warning.is_some(), passes), (1, true, true), "told() has both to put in the title");
         assert_eq!(places(&["warn"])[0].message, "x y");
         let place = |file: &str| Place { at: file.to_owned(), what: String::new(), message: String::new(), is_error: true };
         assert_eq!(failed("load", Some("42P01"), &place("m/2_b.sql:1:1"), "m"), "A migration can't be run: m/2_b.sql:1:1 (SQLSTATE 42P01)");
