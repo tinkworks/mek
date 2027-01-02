@@ -7019,7 +7019,9 @@ async fn handover(db: Option<&TestDb>) {
         Some(db) => match *db {},
     };
     // The seeded row has no holder: what runs beside a version that never writes it takes at once.
+    assert_eq!(holder.another("new").await, Ok(false), "nobody holds");
     assert_eq!(holder.take("old").await, Ok(true));
+    assert_eq!((holder.another("new").await, holder.another("old").await), (Ok(true), Ok(false)));
     assert_eq!(holder.take("new").await, Ok(false), "held");
     assert_eq!(holder.take("old").await, Ok(true), "the same machine again");
     assert_eq!(holder.release("new").await, Ok(false), "only the holder releases");
@@ -7051,6 +7053,7 @@ async fn handover(db: Option<&TestDb>) {
     // Still the old mek's run: its write is taken, not refused as lost.
     store.end(held, Ending::Done, "done").await.expect("the old mek's last write");
     assert_eq!(holder.release("old").await, Ok(true));
+    assert_eq!(holder.another("new").await, Ok(false), "released");
     polls.go.add_permits(1);
     assert_eq!(new.await.expect("joined"), (Some(Took::Free), 0), "nothing was left to take over");
     assert_eq!(holder.take("old").await, Ok(false), "the new mek holds");
