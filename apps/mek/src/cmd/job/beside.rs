@@ -279,7 +279,9 @@ fn unpack_into(config: &Path, dir: &Path, tar: &[String], limits: &[String], sto
         Ok((zstd, out.context("zstd's stdout")?, listen(said)))
     });
     let unpacked = zstd.and_then(|(zstd, out, zstd_said)| {
-        let tar = stop.start(Command::new(program).args(args).arg(dir).stdin(out).stdout(Stdio::null()).stderr(Stdio::piped()));
+        let mut tar = Command::new(program);
+        tar.args(args).arg(dir).env_clear().envs(std::env::var_os("PATH").map(|path| ("PATH", path)));
+        let tar = stop.start(tar.stdin(out).stdout(Stdio::null()).stderr(Stdio::piped()));
         let tar = tar.context("starting tar").map(|tar| (listen(pipes(&tar).1), tar));
         let zstd = (heard(zstd_said), lock(&zstd).wait()?);
         let (said, tar) = tar?;
@@ -440,6 +442,28 @@ mod tests {
             assert!(why.starts_with(HANDOFF_FAILED) && why.contains("zstd failed"), "{why}");
             assert_eq!(sleeper.recorded(), [AGAIN_AFTER], "once more, and then it's given up");
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tar_has_path_alone_of_this_programs_variables() {
+        use mek_cli::fake::{FakeServer, Reply};
+        let scratch = Scratch::new("job-beside-vars");
+        let (from, dir) = (scratch.path().join("from"), scratch.path().join("to"));
+        unpacked(&from);
+        std::fs::create_dir_all(&dir).expect("a directory");
+        let archive = packed(&scratch, &from);
+        let store = FakeServer::start(move |_, _| Reply::text(archive.clone())).await;
+        let config = config(scratch.path(), "vars", &format!("http://{}/archive", store.address)).expect("a config");
+        let tar = ["/bin/sh", "-c", "cat >/dev/null; env > \"$0/vars\""].map(str::to_owned);
+        let to = dir.clone();
+        let done = tokio::task::spawn_blocking(move || unpack_into(&config, &to, &tar, &[], &Stop::default())).await;
+        done.expect("join").expect("unpacked");
+        let vars = std::fs::read_to_string(dir.join("vars")).expect("its variables");
+        // The shell that says it sets the others.
+        let mut rest: Vec<&str> = vars.lines().filter_map(|line| line.split_once('=')).map(|(name, _)| name).collect();
+        rest.retain(|name| !["PWD", "OLDPWD", "SHLVL", "_"].contains(name));
+        assert_eq!(rest, ["PATH"], "{vars}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

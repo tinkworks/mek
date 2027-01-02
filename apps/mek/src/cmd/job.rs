@@ -1637,7 +1637,7 @@ async fn execute(spec: &Spec, dir: &Path, home: &Path, host: &Host, mek: &Mek) -
     };
     // A listed tier (#288): loopback only, and mek's proxy outside as the one way out.
     let net = home.join(".mek-net");
-    // Made anew for each command, with nothing that `prepare` or an earlier one left there or left running.
+    // Made anew for each command.
     host.end_job_processes();
     remove_any(&net)?;
     std::fs::create_dir_all(&net).with_context(|| format!("making {}", net.display()))?;
@@ -1929,15 +1929,15 @@ mod tests {
     }
 
     /// A host that runs commands as another user, with stand-ins for its tools in `own`: each says its name and what it has
-    /// of `MARK`, then runs what follows it. Every one of them is in `other` too, where it says so.
+    /// of `MARK`, then runs what follows it. `second` has a second set, each of which says so.
     #[cfg(unix)]
-    pub(super) fn host_of_stand_ins(own: &Path, other: &Path) -> Host {
+    pub(super) fn host_of_stand_ins(own: &Path, second: &Path) -> Host {
         use std::os::unix::fs::PermissionsExt as _;
         let script = |at: PathBuf, text: &str| {
             std::fs::write(&at, format!("#!/bin/sh\n{text}\n")).expect("a script");
             std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o755)).expect("executable");
         };
-        for dir in [own, other] {
+        for dir in [own, second] {
             std::fs::create_dir_all(dir).expect("a directory");
         }
         let here = std::env::var_os("PATH");
@@ -1955,9 +1955,9 @@ mod tests {
         script(own.join("ip"), "case \"$*\" in *del*) exit 1;; esac\necho ip ${MARK-none}");
         script(own.join("mek"), "while [ \"$1\" != --ready ]; do shift; done\n: > \"$2\"");
         for tool in ["unshare", "setpriv", "sh", "env", "sleep", "id", "ip"] {
-            script(other.join(tool), &format!("echo other {tool}"));
+            script(second.join(tool), &format!("echo second {tool}"));
         }
-        script(other.join("cargo"), "echo cargo $MARK $1\nid");
+        script(second.join("cargo"), "echo cargo $MARK $1\nid");
         Host { path: Some(own.into()), linux_root: true, unshare: true, ip: true, setpriv: true, job_user: true, ..Host::default() }
     }
 
@@ -1966,13 +1966,14 @@ mod tests {
     #[tokio::test]
     async fn what_runs_before_a_command_has_this_programs_path_and_the_command_the_jobs() {
         let scratch = mek_testkit::Scratch::new("job-tools");
-        let (own, home) = (scratch.join("own"), scratch.join("home"));
-        let host = host_of_stand_ins(&own, &home.join("bin"));
+        let (own, second, home) = (scratch.join("own"), scratch.join("second"), scratch.join("home"));
+        let host = host_of_stand_ins(&own, &second);
         let mek = Mek::new("http://127.0.0.1:1", "aaaaaaa1", "t").expect("mek");
         let cmd = argv(&["cargo", "~/x"]);
-        let mark = BTreeMap::from([("MARK".to_owned(), "the job's".to_owned())]);
+        let vars = [("MARK", "the job's".to_owned()), ("PATH", second.display().to_string())];
+        let vars = BTreeMap::from(vars.map(|(name, value)| (name.to_owned(), value)));
         let listed = host.proxied(&cmd, &own.join("mek"), &scratch.join("socket"), &scratch.join("ready")).expect("runs").0;
-        let end = format!("setpriv none\ncargo the job's {}/x\nother id\n", home.display());
+        let end = format!("setpriv none\ncargo the job's {}/x\nsecond id\n", home.display());
         for (wrapped, first) in [
             (host.as_job(&cmd), ""),
             (host.jailed(&cmd).0, "unshare none\nip none\n"),
@@ -1981,7 +1982,7 @@ mod tests {
         ] {
             assert!(Path::new(&wrapped.before[0]).starts_with(&own), "{wrapped:?}");
             let limit = Duration::from_mins(1);
-            let ran = run_logged(&wrapped, &cmd, scratch.path(), &mark, &home, "", limit, &mek, Flush::Later, None).await;
+            let ran = run_logged(&wrapped, &cmd, scratch.path(), &vars, &home, "", limit, &mek, Flush::Later, None).await;
             let log = String::from_utf8(std::mem::take(&mut *mek_core::clock::lock(&mek.held))).expect("text");
             assert_eq!(ran.expect("started").exit, Some(0), "{log}");
             assert_eq!(log.split("mek job: ").next(), Some(&*format!("{first}{end}")));
