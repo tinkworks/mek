@@ -13,8 +13,9 @@ use crate::amounts;
 use crate::api::{Error, File, InstallationApi, Sha, TreeEntry};
 use crate::archive;
 use crate::commands;
-use crate::lock::{Conclusion, JUDGE, Judge, LockOptions, Verdict, findings};
+use crate::lock::{Conclusion, Halted, JUDGE, Judge, LockOptions, Verdict, alone, findings};
 use crate::machines::Machines;
+use crate::repo_toml;
 use crate::rerun::{Again, KEPT, with_round, without_round};
 use crate::scrub::{UNJUDGED, Unjudged, scrub, scrub_tail_and_errors};
 use crate::shown;
@@ -37,9 +38,9 @@ use psychoscript::{Data, DurableFunction, HostError, HostValue, Limits, ProgramO
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
-use tokio::sync::{mpsc, oneshot};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 
 pub mod local;
 
@@ -127,6 +128,21 @@ const LOG_GONE: &str = "The job's log is gone: mek keeps logs for 7 days.";
 
 /// The most `Cargo.toml` files `plan({ reach: true })` reads: past them it answers every crate.
 const MAX_MANIFESTS: usize = 300;
+/// The most text it keeps of them: past it too it answers every crate. simee's 104 manifests have 183 KB together
+/// (`git ls-tree -r -l origin/main`, 2027-01-01).
+const MAX_MANIFEST_TEXT: usize = 2 << 20;
+/// The most of each manifest's directory times its tokens, all together: one-unit writes the directory before each path
+/// that `reads` lists. simee's have under 1.3 MB.
+const MAX_PLACED: usize = 16 << 20;
+/// The longest `Cargo.lock` that `reach` reads, in bytes and in lines: simee's has 129,306 and 5,667 (`wc`, 2027-01-02).
+const MAX_REACH_LOCK: usize = 2 << 20;
+const MAX_REACH_LOCK_LINES: usize = 1 << 16;
+/// The most pairs of a package and one that it may use, by name: a name can be that of many packages.
+const MAX_USES: usize = 1 << 18;
+/// How long `reach` waits for one-unit, and for its turn: then it answers every crate.
+const REACH_LIMIT: Duration = Duration::from_secs(10);
+/// One `reach` at a time may use the CPU, also one that nobody waits for any more.
+static REACHING: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(1)));
 
 /// The longest file `repoRules()` reads, and the most it reads in one call. A generated source file can be
 /// several MiB (simee's method table is 680 KiB), and a large workspace's Rust is tens of MiB: read from the
@@ -888,11 +904,38 @@ fn workspace_manifests(entries: &[TreeEntry]) -> Vec<&TreeEntry> {
     manifests
 }
 
+/// What `reach` read of the workspace's manifests.
+struct Manifests {
+    /// Each package by path: its name, its directory and its manifest.
+    packages: Vec<(String, String, String)>,
+    /// The root's text.
+    root: Option<String>,
+    /// Why not every manifest was read.
+    unread: Option<String>,
+    /// How many weren't.
+    missing: usize,
+}
+
 /// The packages by path of the workspace whose `Cargo.lock` is `lock`: a manifest of any other name belongs to no
 /// member, such as a standalone crate with no lockfile. `None` when the lockfile can't be read.
 fn locked_by_path(lock: &str) -> Option<BTreeSet<String>> {
     let graph = one_unit::deps::graph(lock)?;
     Some(graph.into_iter().filter(|uses| uses.package.source.is_none()).map(|uses| uses.package.name).collect())
+}
+
+/// Whether `lock` is within what `reach` reads of a `Cargo.lock`. One that isn't a lockfile is: one-unit says so itself.
+fn lock_within(lock: &str) -> bool {
+    if lock.lines().count() > MAX_REACH_LOCK_LINES {
+        return false;
+    }
+    let Some(graph) = one_unit::deps::graph(lock) else { return true };
+    let mut named: BTreeMap<&str, usize> = BTreeMap::new();
+    for uses in &graph {
+        let count = named.entry(&uses.package.name).or_default();
+        *count = count.saturating_add(1);
+    }
+    let fits = |entry: &String| named.get(entry.split(' ').next().unwrap_or_default()).copied().unwrap_or_default();
+    graph.iter().flat_map(|uses| &uses.dependencies).map(fits).fold(0, usize::saturating_add) <= MAX_USES
 }
 
 /// Whether `reach.platforms` can depend on the file at `path`: a source one-unit's `platforms` reads or names, or a
@@ -938,7 +981,7 @@ fn elsewhere(path: &str) -> bool {
 impl Excluded {
     /// From the text of the root manifest; one that isn't TOML excludes nothing.
     fn of(root: &str) -> Excluded {
-        let Ok(table) = root.parse::<toml::Table>() else { return Excluded::default() };
+        let Ok(table) = repo_toml::parse::<toml::Table>(root) else { return Excluded::default() };
         let paths = |key: &str| -> Vec<&str> {
             let list = table.get("workspace").and_then(|w| w.get(key)).and_then(toml::Value::as_array);
             list.into_iter().flatten().filter_map(toml::Value::as_str).collect()
@@ -990,7 +1033,7 @@ pub fn excluded_from_workspace(root: &str, dir: &str) -> bool {
 
 /// A manifest's `[package] name`, or `None` for a virtual manifest or one that isn't TOML.
 fn package_name(text: &str) -> Option<String> {
-    let table: toml::Table = text.parse().ok()?;
+    let table: toml::Table = repo_toml::parse(text).ok()?;
     table.get("package")?.get("name")?.as_str().map(str::to_owned)
 }
 
@@ -1291,6 +1334,7 @@ pub(crate) fn timed(function: &str, arguments: &Value) -> Option<commands::Archi
 #[derive(Clone)]
 pub(crate) enum RulesFile {
     Missing,
+    /// Over a limit of `repo_toml.rs`, so no library gets it.
     TooLarge,
     NotText,
     Text(String),
@@ -2612,10 +2656,11 @@ impl Context<'_> {
         if let Some(file) = lock(&self.rules_file).clone() {
             return Ok(file);
         }
-        let file = match self.file("reading repo-rules.toml", self.merge, "repo-rules.toml", MAX_TEXT).await? {
+        let file = match self.file("reading repo-rules.toml", self.merge, "repo-rules.toml", repo_toml::MAX_BYTES).await? {
             File::Missing => RulesFile::Missing,
             File::TooLarge => RulesFile::TooLarge,
             File::Bytes(bytes) => match String::from_utf8(bytes.into()) {
+                Ok(text) if repo_toml::check(&text).is_err() => RulesFile::TooLarge,
                 Ok(text) => RulesFile::Text(text),
                 Err(_) => RulesFile::NotText,
             },
@@ -2720,42 +2765,41 @@ impl Context<'_> {
         let (Some(lock), Some(root)) = (lock, root) else {
             return Ok(Verdict::new(Conclusion::Failure, "Can't be compared", format!("`{path}` or `Cargo.lock` can't be read as text.")));
         };
-        let parsed = lock_rules::Lock::parse(&lock).and_then(|lock| Ok((lock, lock_rules::Lock::parse(&root)?)));
-        let found = parsed.and_then(|(lock, root)| lock_rules::stale(&lock, &root, "Cargo.lock"));
-        Ok(match found {
-            Err(error) => Verdict::new(Conclusion::Failure, "Can't be compared", format!("lock-rules: {error}")),
-            Ok(found) if found.problems.is_empty() => Verdict::new(
-                Conclusion::Success,
-                format!("`{path}` in step"),
-                format!("The {} crates of ours that both lockfiles have are in step.", found.shared),
-            ),
-            Ok(found) => Verdict::new(
-                Conclusion::Failure,
-                format!("`{path}` out of step"),
-                findings(&[("Out of step with `Cargo.lock`", &found.problems)]),
-            ),
-        })
+        self.judge.stale(path, lock, root).await
     }
 
-    /// The crates the change of `reaching` reaches, from one-unit's `reach_reading`, with no checkout: the workspace's
-    /// manifests and `Cargo.lock` at the merge, and `Cargo.lock` at the base when the change edits it. A changed file
-    /// that a package's `reads` names reaches that package. Whatever can't be read answers every crate, never none. Beside them, `platforms`: the workspace's crates that can
-    /// behave differently on macOS than on Linux ([`platforms_value`]).
-    async fn reach(&self, reaching: &[String]) -> Result<(Value, Vec<String>), Error> {
-        let entries = self.tree_entries(self.merge).await?;
-        let manifests = workspace_manifests(&entries);
-        // Each package by path: its name, its directory and its manifest.
+    /// The workspace's manifests at the merge, within the limits on each and on all of them.
+    async fn manifests(&self, entries: &[TreeEntry]) -> Result<Manifests, Error> {
+        let manifests = workspace_manifests(entries);
         let mut packages: Vec<(String, String, String)> = Vec::new();
-        let mut unread = None;
-        let mut root_manifest = None;
+        let (mut unread, mut kept) = (None, 0usize);
+        // How many were read, what they hold, and what their directories add.
+        let (mut read, mut size, mut placed) = (0usize, repo_toml::Size::default(), 0usize);
+        let mut root = None;
         if manifests.len() > MAX_MANIFESTS {
             unread = Some(format!("the workspace has over {MAX_MANIFESTS} Cargo.toml files"));
         }
         for manifest in manifests.iter().take(MAX_MANIFESTS) {
-            match self.text_at(self.merge, &manifest.path).await? {
+            match self.text_within(self.merge, &manifest.path, repo_toml::MAX_BYTES).await? {
                 Text::Read(text) => {
+                    kept = kept.saturating_add(text.len());
+                    if kept > MAX_MANIFEST_TEXT {
+                        unread = Some(format!("the workspace's Cargo.toml files are over {} MiB", MAX_MANIFEST_TEXT >> 20));
+                        break;
+                    }
+                    let Ok(holds) = repo_toml::check(&text) else {
+                        unread.get_or_insert_with(|| format!("{} is over what mek reads of a Cargo.toml", manifest.path));
+                        continue;
+                    };
+                    size = size.plus(holds);
+                    placed = placed.saturating_add(manifest.path.len().saturating_mul(holds.tokens));
+                    if !size.within(repo_toml::MAX_TOGETHER) || placed > MAX_PLACED {
+                        unread = Some("the workspace's Cargo.toml files hold more than mek reads of them".to_owned());
+                        break;
+                    }
+                    read = read.saturating_add(1);
                     if manifest.path == "Cargo.toml" {
-                        root_manifest = Some(text.clone());
+                        root = Some(text.clone());
                     }
                     if let Some(name) = package_name(&text) {
                         let dir = manifest.path.strip_suffix("Cargo.toml").unwrap_or_default().trim_end_matches('/');
@@ -2767,19 +2811,45 @@ impl Context<'_> {
                 }
             }
         }
-        let lock = match self.text_at(self.merge, "Cargo.lock").await? {
-            Text::Read(text) => Some(text),
-            Text::Missing | Text::Unreadable(_) => None,
+        Ok(Manifests { packages, root, unread, missing: manifests.len().saturating_sub(read) })
+    }
+
+    /// The crates the change of `reaching` reaches, from one-unit's `reach_reading`, with no checkout: the workspace's
+    /// manifests and `Cargo.lock` at the merge, and `Cargo.lock` at the base when the change edits it. A changed file
+    /// that a package's `reads` names reaches that package. Whatever can't be read, or is past a limit, answers every crate, never none. The inner error is why there is no list of
+    /// every crate. Beside them, `platforms`: the workspace's crates that can
+    /// behave differently on macOS than on Linux ([`platforms_value`]).
+    async fn reach(&self, reaching: &[String]) -> Result<Result<(Value, Vec<String>), String>, Error> {
+        let entries = self.tree_entries(self.merge).await?;
+        let Manifests { mut packages, root: root_manifest, unread, missing } = self.manifests(&entries).await?;
+        let lock = match self.text_within(self.merge, "Cargo.lock", MAX_REACH_LOCK).await? {
+            Text::Read(text) if lock_within(&text) => Some(text),
+            Text::Read(_) | Text::Missing | Text::Unreadable(_) => None,
         };
-        // A lockfile that names none of the manifests' packages (cut down to `version = 4`) says nothing about which
-        // are ours: all of them stay, and one-unit says it can't tell.
-        if let Some(members) = lock.as_deref().and_then(locked_by_path)
+        let members = lock.as_deref().and_then(locked_by_path);
+        // Whose manifest wasn't read: "every crate" has them too, so `Cargo.lock` has to name them.
+        let mut nameless = BTreeSet::new();
+        if let Some(why) = &unread {
+            let refused = |lock: &str| Ok(Err(format!("{why}, and {lock}: mek has no list of every crate.")));
+            let Some(members) = &members else { return refused("neither can Cargo.lock") };
+            nameless.clone_from(members);
+            for (name, _, _) in &packages {
+                nameless.remove(name);
+            }
+            // Cut short, or of other crates: who knows which it leaves out.
+            if nameless.len() < missing || packages.iter().any(|(name, _, _)| !members.contains(name)) {
+                return refused("Cargo.lock doesn't name them all");
+            }
+        } else if let Some(members) = &members
             && packages.iter().any(|(name, _, _)| members.contains(name))
         {
+            // A lockfile that names none of the manifests' packages (cut down to `version = 4`) says nothing about which
+            // are ours: all of them stay, and one-unit says it can't tell.
             packages.retain(|(name, _, _)| members.contains(name));
         }
         let excluded = root_manifest.as_deref().map_or_else(Excluded::default, Excluded::of);
         let mut all: Vec<String> = packages.iter().filter(|(_, dir, _)| !excluded.contains(dir)).map(|(name, _, _)| name.clone()).collect();
+        all.extend(nameless);
         all.sort();
         all.dedup();
         let everything = |why: String| {
@@ -2790,30 +2860,40 @@ impl Context<'_> {
             (value, lines)
         };
         if let Some(why) = unread {
-            return Ok(everything(why));
+            return Ok(Ok(everything(why)));
         }
-        let Some(lock) = lock else { return Ok(everything("Cargo.lock can't be read".to_owned())) };
+        let Some(lock) = lock else { return Ok(Ok(everything("Cargo.lock can't be read".to_owned()))) };
         let old_lock = if reaching.iter().any(|path| path == "Cargo.lock") {
-            match self.text_at(self.base, "Cargo.lock").await? {
-                Text::Read(text) => Some(text),
-                Text::Missing | Text::Unreadable(_) => None,
+            match self.text_within(self.base, "Cargo.lock", MAX_REACH_LOCK).await? {
+                Text::Read(text) if lock_within(&text) => Some(text),
+                Text::Read(_) | Text::Missing | Text::Unreadable(_) => None,
             }
         } else {
             None
         };
-        let placed: Vec<one_unit::reach::Package<'_>> =
-            packages.iter().map(|(name, dir, _)| one_unit::reach::Package { name, dir }).collect();
-        // Each manifest, for the files its package's tests and build read (`reads` in `[package.metadata.one-unit]`).
-        let manifests: Vec<one_unit::reach::Manifest<'_>> =
-            packages.iter().map(|(name, _, text)| one_unit::reach::Manifest { name, text }).collect();
-        let paths: Vec<&str> = reaching.iter().map(String::as_str).collect();
-        let reach = one_unit::reach::reach_reading(&lock, old_lock.as_deref(), &placed, &manifests, &paths);
+        let paths = reaching.to_vec();
+        let reached = alone(&REACHING, REACH_LIMIT, move || {
+            let placed: Vec<one_unit::reach::Package<'_>> =
+                packages.iter().map(|(name, dir, _)| one_unit::reach::Package { name, dir }).collect();
+            // Each manifest, for the files its package's tests and build read (`reads` in `[package.metadata.one-unit]`).
+            let manifests: Vec<one_unit::reach::Manifest<'_>> =
+                packages.iter().map(|(name, _, text)| one_unit::reach::Manifest { name, text }).collect();
+            let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+            let reach = one_unit::reach::reach_reading(&lock, old_lock.as_deref(), &placed, &manifests, &paths);
+            (reach, lock, packages)
+        });
+        let (reach, lock, packages) = match reached.await {
+            Ok(reached) => reached,
+            Err(Halted::Slow) => return Ok(Ok(everything(format!("one-unit took over {} s", REACH_LIMIT.as_secs())))),
+            Err(Halted::Busy) => return Ok(Ok(everything("mek was busy with what other changes reach".to_owned()))),
+            Err(Halted::Crashed) => return Ok(Ok(everything("one-unit had no answer".to_owned()))),
+        };
         let (mut value, mut lines) = reach_value(&reach, &all);
         let (platforms, tests) = self.platforms(&entries, lock, packages).await;
         let (platforms, line) = platforms_value(&platforms, &tests, &all);
         value["platforms"] = platforms;
         lines.push(line);
-        Ok((value, lines))
+        Ok(Ok((value, lines)))
     }
 
     /// Whether `plan` scans the sources: for a pushed change of the repository's own.
@@ -2928,11 +3008,16 @@ impl Context<'_> {
             lines.push(format!("{name}: {} ({})", if check.run { "runs" } else { "doesn't run" }, check.why));
         }
         value.insert("why".to_owned(), Value::Object(why));
+        let mut unreached = None;
         if plan_reach(&job.arguments) {
             let reaching = reaching_paths(&job.arguments, &changed).map_err(refused)?;
-            let (reach, line) = self.reach(&reaching).await?;
-            value.insert("reach".to_owned(), reach);
-            lines.extend(line);
+            match self.reach(&reaching).await? {
+                Ok((reach, line)) => {
+                    value.insert("reach".to_owned(), reach);
+                    lines.extend(line);
+                }
+                Err(why) => unreached = Some(why),
+            }
         }
         // A refused plan still says which checks the change needs: a file without a rule runs them all, so the
         // jobs that wait on them run, and only `plan` and the verdict are red.
@@ -2960,6 +3045,12 @@ impl Context<'_> {
             refusal = findings(&[(&heading, &why)]);
             // A check of that name keeps its value.
             value.entry("title").or_insert_with(|| json!(title));
+        }
+        // With no `reach` in the value, a program that acts on it stops.
+        if let Some(why) = unreached {
+            outcome = Outcome::Failed;
+            refusal.push_str(&findings(&[("No answer for `reach`", &[why])]));
+            value.entry("title").or_insert_with(|| json!("The crates can't be listed"));
         }
         let summary = refusal + &findings(&[("Plan", &lines)]);
         Answer::new(outcome, Value::Object(value), &summary).map_err(Error::Runs)
@@ -3146,9 +3237,14 @@ impl Context<'_> {
 
     /// A file's text at `at`, within [`MAX_TEXT`].
     async fn text_at(&self, at: &Sha, path: &str) -> Result<Text, Error> {
-        Ok(match self.file("reading a changed file", at, path, MAX_TEXT).await? {
+        self.text_within(at, path, MAX_TEXT).await
+    }
+
+    /// A file's text at `at`, if it has at most `max` bytes.
+    async fn text_within(&self, at: &Sha, path: &str, max: usize) -> Result<Text, Error> {
+        Ok(match self.file("reading a changed file", at, path, max).await? {
             File::Missing => Text::Missing,
-            File::TooLarge => Text::Unreadable(format!("it is over {} KiB", MAX_TEXT >> 10)),
+            File::TooLarge => Text::Unreadable(format!("it is over {} KiB", max >> 10)),
             File::Bytes(bytes) => match String::from_utf8(bytes.into()) {
                 Ok(text) => Text::Read(text),
                 Err(_) => Text::Unreadable("it isn't UTF-8 text".to_owned()),
@@ -3306,7 +3402,7 @@ mod tests {
         };
         // Three components, one lookup each of two kinds, and the workspace's own directory: 8 a package.
         assert_eq!(steps(10), 300 * 8);
-        assert_eq!(steps(100_000), 300 * 8, "a longer list costs nothing more");
+        assert_eq!(steps(20_000), 300 * 8, "a longer list costs nothing more");
     }
 
     #[test]
@@ -3948,6 +4044,23 @@ mod tests {
         assert_eq!(value["macos"]["crates"], json!(["a", "b"]));
         assert_eq!(value["macos"]["why"], json!({"a": "why", "b": "why"}));
         assert_eq!(value["macos"]["tests"], json!({"a": "package(=a)"}), "a crate the workspace excludes has no filter");
+    }
+
+    #[test]
+    fn a_lockfile_within_the_limits_of_reach() {
+        let package = |name: &str, version: usize, uses: usize| {
+            format!("[[package]]\nname = \"{name}\"\nversion = \"{version}\"\ndependencies = [\n{}]\n", " \"a\",\n".repeat(uses))
+        };
+        let lock = |packages: usize, uses: usize| {
+            let all: String = (0..packages).map(|version| package("a", version, uses)).collect();
+            format!("version = 4\n{all}")
+        };
+        assert!(lock_within(&lock(512, 1)), "each can be any of the 512");
+        assert!(!lock_within(&lock(513, 1)));
+        assert!(lock_within(&lock(1, 60_000)));
+        assert!(!lock_within(&lock(1, MAX_REACH_LOCK_LINES)), "too many lines");
+        assert!(lock_within("not a lockfile\n"), "one-unit says so");
+        assert!(lock_within(include_str!("../workspace-Cargo.lock")));
     }
 
     #[test]

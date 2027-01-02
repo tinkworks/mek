@@ -788,6 +788,11 @@ every crate). On simee's 1,613 Rust files (34.5 MB) that is about 0.3 s of readi
 Linux VM, 2026-12-19, `git cat-file --batch` and one-unit's `platforms` in a release build). mek also uses one-unit
 after main goes red, to find the merge that broke a test.
 
+mek reads a repository's TOML up to 512 KiB a file, 64 keys and brackets inside each other, and a number of keys and values over ten
+times what the largest manifest of ours has (`repo_toml.rs`). Over that `repoRules()`, `nagz()` and `release()` fail and say so, and `reach` answers
+every crate, as it does past 300 manifests, 2 MiB of them or 10 s, or with a `Cargo.lock` over 2 MiB or 65,536 lines. When a manifest isn't read
+and `Cargo.lock` doesn't name every crate, `plan` has no answer and fails.
+
 There is no function that runs the repository's own code besides its tests and `shellTest`'s scripts, which could download a tool:
 that is one reason why [jobs have no network](#what-a-job-can-touch). A function refuses an option it doesn't
 have and a `verify` without a known `check`.
