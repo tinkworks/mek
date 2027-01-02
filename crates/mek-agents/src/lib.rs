@@ -15,6 +15,7 @@
 
 use mek_settings::store::Scope;
 use serde_json::{Value as JsonValue, json};
+use std::borrow::Cow;
 use std::fmt;
 
 #[cfg(any(test, feature = "conformance"))]
@@ -51,7 +52,7 @@ pub const MAX_CLAIM_MINUTES: u64 = 240;
 pub enum Refused {
     #[error("agents work on a repository, as OWNER/NAME")]
     NotARepository,
-    #[error("a claim's subject is 1 to {MAX_SUBJECT} lowercase letters, digits, `.`, `_` and `-`, such as `red-main` or `issue-42`")]
+    #[error("a claim's subject is 1 to {MAX_SUBJECT} lowercase letters, digits, `.`, `_` and `-`, such as `red-main` or `gh-42`")]
     Subject,
     #[error("a claim lasts 1 to {MAX_CLAIM_MINUTES} minutes")]
     Minutes,
@@ -106,12 +107,37 @@ impl Subject {
     pub fn new(text: &str) -> Result<Subject, Refused> {
         let plain = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-');
         let ok = text.len() <= MAX_SUBJECT && text.starts_with(|c: char| c.is_ascii_alphanumeric()) && text.bytes().all(plain);
-        if ok { Ok(Subject(text.to_owned())) } else { Err(Refused::Subject) }
+        if !ok {
+            return Err(Refused::Subject);
+        }
+        // `gh-42` is kept as `issue-42`, the name the version before reads, so one issue has one holder across a rollback.
+        Ok(Subject(numbered(text, "gh-").map_or_else(|| numbered(text, "issue-").map_or_else(|| text.to_owned(), kept), kept)))
     }
 
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+/// The number in `name`, if it is `prefix` and then digits, from 1.
+fn numbered(name: &str, prefix: &str) -> Option<u64> {
+    name.strip_prefix(prefix).filter(|d| d.bytes().all(|b| b.is_ascii_digit()))?.parse().ok().filter(|n| *n > 0)
+}
+
+fn kept(issue: u64) -> String {
+    format!("issue-{issue}")
+}
+
+/// A kept subject, or what an event is about, as people and agents read it: GitHub's issue 42 is `gh-42`.
+pub fn shown_name(kept: &str) -> Cow<'_, str> {
+    numbered(kept, "issue-").map_or(Cow::Borrowed(kept), |n| Cow::Owned(format!("gh-{n}")))
+}
+
+/// The names `name`'s claims and events may be kept under: GitHub's issue 42 is `issue-42`, and `gh-42` where that
+/// was kept as it stands, by the version before this one. For one release.
+fn kept_as(name: &str) -> Vec<String> {
+    let issue = numbered(name, "issue-").or_else(|| numbered(name, "gh-"));
+    issue.map_or_else(|| vec![name.to_owned()], |n| vec![kept(n), format!("gh-{n}")])
 }
 
 /// A claim to make.
@@ -464,6 +490,19 @@ mod tests {
         }
         for bad in ["", "-a", ".", "..", "Red", "a b", "a/b", "é", &"a".repeat(MAX_SUBJECT.saturating_add(1))] {
             assert_eq!(Subject::new(bad), Err(Refused::Subject), "{bad}");
+        }
+    }
+
+    /// GitHub's issue has one name, however it is asked for.
+    #[test]
+    fn a_githubs_issue_is_one_subject_by_either_name() {
+        for name in ["gh-42", "issue-42", "gh-042"] {
+            let subject = Subject::new(name).expect("a subject");
+            assert_eq!((subject.as_str(), shown_name(subject.as_str()).as_ref()), ("issue-42", "gh-42"), "{name}");
+        }
+        for plain in ["red-main", "pull-42", "gh-0", "issue-x", "gh-42a"] {
+            let subject = Subject::new(plain).expect("a subject");
+            assert_eq!((subject.as_str(), shown_name(subject.as_str()).as_ref()), (plain, plain));
         }
     }
 

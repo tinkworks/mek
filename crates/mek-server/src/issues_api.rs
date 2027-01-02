@@ -190,7 +190,7 @@ pub(crate) async fn issue(
 ) -> Response {
     read(&state, async {
         let (api, scope) = (api(&state)?, scope(&owner, &repo)?);
-        let number = number(&issue).ok_or_else(missing)?;
+        let number = wire::github_number(&issue).ok_or_else(missing)?;
         let sync = api.sync(&state, &format!("{owner}/{repo}"), &scope).await?;
         let entry = api.store.one(&scope, number).await.map_err(|error| unread(&error))?.ok_or_else(|| uncopied(&sync))?;
         Ok(issue_detail(&entry, sync))

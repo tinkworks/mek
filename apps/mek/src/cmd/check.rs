@@ -39,9 +39,9 @@ use std::time::{Duration, Instant};
 /// a key that can't be used), 3 an answer wasn't sent or wouldn't count, 8 a job couldn't run here or a changed file was left out, 129, 130 or 143 stopped.
 #[derive(clap::Args)]
 pub(crate) struct Args {
-    /// Send the answers for a pull request: N, or without it the open one of the branch HEAD is pushed to, which GitHub is
+    /// Send the answers for a pull request: gh-N (or N), or without it the open one of the branch HEAD is pushed to, which GitHub is
     /// asked for as `mek pr` does. Without --pr nothing leaves this machine.
-    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+    #[arg(long, value_name = "gh-N", value_parser = pull_number)]
     #[expect(clippy::option_option, reason = "clap's way to say: an option whose value may be left out")]
     pr: Option<Option<u64>>,
     /// The branch or commit the change goes to. Default: the remote's default branch, as last fetched.
@@ -193,11 +193,11 @@ async fn check(a: Args, children: Arc<Children>) -> anyhow::Result<ExitCode> {
             let refused = match terms {
                 // mek said nothing about the answers.
                 Err(send::No::Answer(why)) => Some(why),
-                Err(send::No::Counts(why)) => Some(format!("an answer for #{number} wouldn't count, as {why}")),
+                Err(send::No::Counts(why)) => Some(format!("an answer for gh-{number} wouldn't count, as {why}")),
                 Ok(terms) => {
                     packages = terms.packages.as_deref().and_then(mek_core::packages::parse);
                     let moved = moved.then(|| format!("{} has moved since you fetched it: `git fetch` first", tree.onto));
-                    elsewhere.or(moved).map(|why| format!("an answer for #{number} wouldn't count, as {why}"))
+                    elsewhere.or(moved).map(|why| format!("an answer for gh-{number} wouldn't count, as {why}"))
                 }
             };
             if let Some(why) = refused {
@@ -251,6 +251,11 @@ async fn check(a: Args, children: Arc<Children>) -> anyhow::Result<ExitCode> {
     Ok(finish(&planned, &ended, began.elapsed(), sent, tree.left_out.len()))
 }
 
+/// `--pr`'s value.
+fn pull_number(text: &str) -> Result<u64, &'static str> {
+    mek_cli::github_number(text).ok_or("not a pull request, as gh-12")
+}
+
 /// The pull request `given`, else the open one of the branch that HEAD is pushed to, which is shown. With it, why these
 /// files aren't what mek tests for it, if so.
 async fn pull(given: Option<u64>, worktree: &Path, repository: &str, tree: &tree::Tree) -> anyhow::Result<(u64, Option<String>)> {
@@ -259,12 +264,12 @@ async fn pull(given: Option<u64>, worktree: &Path, repository: &str, tree: &tree
     }
     let to = tree::pushed(worktree)?;
     let pull = mek_cli::pull_of_branch(repository, &to.url, &to.branch, &mek_cli::Machine).await?;
-    say(&format!("For #{}: {}", pull.number, pull.title.as_str()));
+    say(&format!("For gh-{}: {}", pull.number, pull.title.as_str()));
     let (into, number) = (pull.base.as_str(), pull.number);
     let elsewhere = if !pull.tested {
-        Some(format!("#{number} goes to {into}, which is neither the default branch nor a layer of a stack on it"))
+        Some(format!("gh-{number} goes to {into}, which is neither the default branch nor a layer of a stack on it"))
     } else if !tree::is_at(worktree, into, &tree.base) {
-        Some(format!("#{number} goes to {into}, and these files are merged with {}: name its branch with --base", tree.onto))
+        Some(format!("gh-{number} goes to {into}, and these files are merged with {}: name its branch with --base", tree.onto))
     } else {
         None
     };
@@ -437,7 +442,7 @@ async fn send_all(
         }
     }
     let answers = if receipts.len() == 1 { "1 answer".to_owned() } else { format!("{} answers", receipts.len()) };
-    Some(Ok(format!("Sent {answers} for #{number}: for a push of these files, while {} is at {}.", tree.onto, short(&tree.base))))
+    Some(Ok(format!("Sent {answers} for gh-{number}: for a push of these files, while {} is at {}.", tree.onto, short(&tree.base))))
 }
 
 /// The signing key; `None` without a file at the default place, unless it is `needed`.

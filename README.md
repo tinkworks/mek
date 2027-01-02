@@ -116,7 +116,7 @@ Server, with the token `gh` has; only `rerun`, `cancel` and `pr land` change any
 | Command | |
 | --- | --- |
 | `mek run list\|view\|why\|wait\|log\|rerun\|cancel` | runs on GitHub, one run, why it is red, waiting for it, a job's log; starting one again, stopping one |
-| `mek pr checks` | a pull request's checks, and whether they are green |
+| `mek pr checks` | a pull request's checks, and whether they are green (`mek pr checks gh-12`) |
 | `mek pr stack\|land` | a stack of pull requests, each layer's verdict; landing all of it at once, with no push and no check run again ([docs/stacks.md](docs/stacks.md)) |
 | `mek pr list\|view\|diff\|create\|merge\|close`, `mek review view\|approve\|comment\|claim\|handoff\|resolve` | changes and review on mek: designed, and not served yet |
 | `mek inbox list\|done\|snooze\|delegate`, `mek queue list`, `mek flaky list`, `mek pipeline view` | what needs you, main and the queue, flaky tests, the pipeline: designed, not served yet |
@@ -147,7 +147,7 @@ Server, with the token `gh` has; only `rerun`, `cancel` and `pr land` change any
 | `mek trust list\|set\|agent\|undo\|log` | the trust ladder on mek's server for a tenant (`--owner OWNER`, else the repository's): who is at which level, change a person's level or an agent's, undo a change, who changed what; a person's, never an agent's; the token is `MEK_TOKEN` ([docs/platform.md](docs/platform.md)) |
 | `mek vouch add\|report\|retract\|list\|queue\|hide\|unhide\|log\|limit\|lift` | vouches and reports about people in a repository (`-R OWNER/NAME`): vouch if vetted, report if you can sign in (a stranger's or an agent's goes to a queue; a report by someone vetted or above limits the reported person for 24 hours), retract your own, read what was said and the queue as a maintainer, hide a report and who did, read a limit (your own, or a maintainer's) and lift it as a maintainer; an agent only reports, never reads ([docs/vouching.md](docs/vouching.md)) |
 | `mek session list\|view` | your app sessions on mek's server: where each window was, and the address that opens it, to pick up where you left off; the token is `MEK_TOKEN` |
-| `mek check` | run the pipeline's checks that answer the same on every machine (`format`, `goFormat`, `shellLint`, `textLint`) on your tracked files before the push, with no script of the repository; `--pr N` signs each pass with your reseetz key and sends it, so the push finds its answer (`--base`, `--fresh`, `--key`, `--server`, `--repo`; [docs/cli.md](docs/cli.md#mek-check)) |
+| `mek check` | run the pipeline's checks that answer the same on every machine (`format`, `goFormat`, `shellLint`, `textLint`) on your tracked files before the push, with no script of the repository; `--pr gh-N` signs each pass with your reseetz key and sends it, so the push finds its answer (`--base`, `--fresh`, `--key`, `--server`, `--repo`; [docs/cli.md](docs/cli.md#mek-check)) |
 | `mek daemon` | watch a worktree and send each tracked change to mek, before the push (`--once`, `--poll`, `--server`, `--repo`, `--send-redacted`, `--erk-state-dir`) |
 | `mek job` | run the job a machine was started for (`MEK_JOB`, `MEK_JOB_TOKEN`): fetch its source, run its command with no shell and no network where the host allows, send the log and the report to mek (`--server`, `--dir`) |
 | `mek tool shell-lint\|shell-test\|python-test\|go-format\|go-test\|python-lint\|clippy\|coverage\|features\|fmt\|keep-lock\|with-cfg\|locked\|once\|bridge\|release-check\|rustdoc` | on a machine: what a pipeline function runs when one command isn't enough, with only the tools mek's image pins (docs/design.md) |
@@ -162,6 +162,10 @@ Server, with the token `gh` has; only `rerun`, `cancel` and `pr land` change any
 The public listener (`--addr`) answers anyone. The internal one (`--internal-addr`, off by default)
 must not be reachable from the internet. Unserved GitHub API paths (`/repos/…`, `/graphql`, `/user`,
 `/rate_limit`) answer 501, not 404: [docs/github-api.md](docs/github-api.md). Any other path is a 404.
+
+Under `/api/app/` and `/daemon/`, the `{number}` of a pull request, issue or milestone is GitHub's and is written
+`gh-12` ([docs/issues.md](docs/issues.md#numbers)); the bare `12` of before means the same. The `/repos/…` routes are
+GitHub's own shape, with its bare numbers.
 
 | Route | Listener | |
 | --- | --- | --- |
@@ -257,7 +261,7 @@ must not be reachable from the internet. Unserved GitHub API paths (`/repos/…`
 | `POST /api/repos/{owner}/{repo}/requests/deletions/{id}/undo` | public | restores what a deletion hid, or hides again what a restoring showed: who did it, for 7 days after a deletion, and an admin always |
 | `GET /api/repos/{owner}/{repo}/agents/events` | public | what agents said of a repository, from `?after=N` on, oldest first, with `next` to ask from (`?limit=`, `?kind=`, `?about=`; [crates/mek-agents](crates/mek-agents/README.md)); a token from `MEK_API_TOKENS`, a person's or an agent's with `agents:read` or `agents:write`, for a repository of `MEK_GITHUB_REPOSITORIES`; a 404 until it is set |
 | `GET /api/repos/{owner}/{repo}/agents/claims` | public | who is working on what now; the same token |
-| `PUT, DELETE /api/repos/{owner}/{repo}/agents/claims/{subject}` | public | `PUT {"minutes": 30, "note": "..."}` claims `red-main` or `issue-42`, one holder at a time, else a 409 that names them; `{"claim": ID}` renews it, `DELETE ?claim=ID` releases it. `agents:write`, or a person's `write` or more |
+| `PUT, DELETE /api/repos/{owner}/{repo}/agents/claims/{subject}` | public | `PUT {"minutes": 30, "note": "..."}` claims `red-main` or `gh-42` (`issue-42`, its name before, means the same), one holder at a time, else a 409 that names them; `{"claim": ID}` renews it, `DELETE ?claim=ID` releases it. `agents:write`, or a person's `write` or more |
 | `POST /api/repos/{owner}/{repo}/agents/reviews` | public | `{"pull": 1, "commit": "...", "decision": "ship", "summary": "...", "findings": []}`: a review of a pull request at a commit; decides nothing yet; as for a claim |
 | `POST /api/repos/{owner}/{repo}/agents/verdicts` | public | `{"commit": "...", "name": "...", "conclusion": "pass", "summary": "..."}`: a check an agent made of a commit; decides nothing yet; as for a claim |
 | `GET /api/sessions` | public | your app sessions, newest first ([docs/sessions.md](docs/sessions.md)): what each window showed, to pick up where you left off; a person's token from `MEK_API_TOKENS` or an account's from `mek auth login`, never an agent's; a 404 until `MEK_API_TOKENS` is set |

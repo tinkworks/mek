@@ -28,7 +28,7 @@ impl Caps {
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum StoreError {
     /// Someone holds it: the claim they have.
-    #[error("{} holds `{}`", .0.by, .0.subject)]
+    #[error("{} holds `{}`", .0.by, crate::shown_name(&.0.subject))]
     Held(Box<Claim>),
     /// No claim by that id is held: it lapsed, was released, or someone else took it after.
     #[error("that claim is over")]

@@ -147,7 +147,7 @@ pub(crate) async fn terms(
 /// `POST /daemon/local/{owner}/{repo}/pulls/{number}`.
 pub(crate) async fn report(
     State(state): State<AppState>,
-    Path((owner, repo, number)): Path<(String, String, u64)>,
+    Path((owner, repo, pull)): Path<(String, String, String)>,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
@@ -159,6 +159,9 @@ pub(crate) async fn report(
     if !daemon.limiter.allow() {
         return daemon::rate_limited();
     }
+    let Some(number) = mek_ux::wire::github_number(&pull) else {
+        return daemon::malformed("a pull request is `gh-N`, from 1");
+    };
     if daemon::content_length(&headers).is_some_and(|length| length > MAX_CHECK_RECEIPT_BYTES) {
         return daemon::too_large("the check receipt");
     }
@@ -183,9 +186,6 @@ pub(crate) async fn report(
     let name = format!("{owner}/{repo}").to_ascii_lowercase();
     if receipt.body.repository != name {
         return daemon::unprocessable(format!("the receipt is for {}, not {name}", receipt.body.repository));
-    }
-    if number == 0 {
-        return daemon::malformed("a pull request's number starts at 1");
     }
     let known = match intake.runs.history(Some(&name), None, 1).await {
         Ok(runs) => runs.into_iter().next().map(|(run, _)| run.about.repository),
@@ -292,7 +292,7 @@ mod tests {
 
     /// Posts `body`, signed by the key `1` for the pull request in `path`.
     async fn post(app: &axum::Router, path: &str, body: Vec<u8>, token: Option<&str>) -> (StatusCode, Value) {
-        let number = path.rsplit('/').next().expect("a number").parse().expect("a number");
+        let number = mek_ux::wire::github_number(path.rsplit('/').next().expect("a number")).unwrap_or(0);
         let signature = pull_signature(1, number, &body);
         post_signed(app, path, body, token, Some(&signature)).await
     }
@@ -317,7 +317,7 @@ mod tests {
         (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
     }
 
-    const PATH: &str = "/daemon/local/tinkworks/simee/pulls/1";
+    const PATH: &str = "/daemon/local/tinkworks/simee/pulls/gh-1";
 
     #[tokio::test]
     async fn a_listed_signers_receipt_answers_a_trusting_job_of_its_pull_request() {
@@ -375,6 +375,15 @@ mod tests {
             let (status, body) = post(&app, path, body, Some("secret")).await;
             assert_eq!(status, want, "{case}: {body}");
         }
+    }
+
+    /// A `mek check` from before `gh-` sends the bare number.
+    #[tokio::test]
+    async fn the_bare_number_of_before_still_takes_an_answer() {
+        let (app, _, _) = app().await;
+        let body = receipt(1, "tinkworks/simee", format_inputs().digest(), OUTCOME_PASSED);
+        let (status, said) = post(&app, "/daemon/local/tinkworks/simee/pulls/1", body, Some("secret")).await;
+        assert_eq!(status, StatusCode::OK, "{said}");
     }
 
     /// The receipt is the same for every pull request (mek#432): only its key says which one it is for.

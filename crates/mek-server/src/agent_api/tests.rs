@@ -197,6 +197,22 @@ async fn one_fixer_at_a_time() {
     assert_eq!(app.call("DELETE", "claims/red-main?claim=4", MAYA, "").await.0, 204);
 }
 
+/// GitHub's issue is one claim by either name, and is read as `gh-N`.
+#[tokio::test]
+async fn githubs_issue_has_one_holder_by_either_name() {
+    let app = app();
+    let (status, taken) = app.call("PUT", "claims/issue-42", FIXER, "{}").await;
+    assert_eq!((status, taken["subject"].as_str()), (201, Some("gh-42")));
+    let (status, held) = app.call("PUT", "claims/gh-42", WES, "{}").await;
+    assert_eq!((status, held["claim"]["subject"].as_str()), (409, Some("gh-42")));
+    assert!(held["error"]["message"].as_str().is_some_and(|said| said.contains("`gh-42`")), "{held}");
+    for about in ["gh-42", "issue-42"] {
+        let (_, log) = app.call("GET", &format!("events?about={about}"), SCOUT, "").await;
+        assert_eq!(log["events"][0]["about"], "gh-42", "{about}: {log}");
+    }
+    assert_eq!(app.call("DELETE", "claims/gh-42?claim=1", FIXER, "").await.0, 204);
+}
+
 /// Who acted is the token's holder; an agent with its person's token is their agent, and may no more than they do.
 #[tokio::test]
 async fn what_is_posted_is_read_back_with_who_said_it() {
